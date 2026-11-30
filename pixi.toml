@@ -1,0 +1,46 @@
+# Project-local environment for the optional FEM backend (hydrogen.fem).
+#
+# DOLFINx/PETSc/MPI are not pip-installable, so this env comes from conda-forge
+# and lives in ./.pixi (git-ignored).  The plain pip `venv/` keeps working for
+# everything that does not need FEM.
+#
+#   pixi install                 # create / update the env
+#   pixi run test                # full test suite inside the env
+#   pixi run test-fem            # FEM tests only
+#   pixi run mpirun -n 4 python script.py
+[workspace]
+name = "hydrogen"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.13.*"
+# core hydrogen deps (conda builds, so they share BLAS/MPI with the FEM stack)
+numpy = ">=2"
+scipy = ">=1.10"
+sympy = ">=1.12"
+numba = ">=0.58"
+
+plotly = "*"
+line_profiler = "*"
+pyside6 = ">=6.5"
+pytest = ">=7"
+matplotlib = ">=3.7"
+# FEM stack
+fenics-dolfinx = "0.11.*"
+mpich = "*"
+mpi4py = "*"
+petsc4py = "*"
+adios2 = { version = "*", build = "mpi_mpich*" }
+io4dolfinx = "*"
+python-gmsh = "*"
+gmsh = "*"
+
+[pypi-dependencies]
+# same CoolProp as the pip venv (conda-forge lags behind for py3.13)
+coolprop = "==8.1.0"
+hydrogen = { path = ".", editable = true }
+
+[tasks]
+test = "pytest"
+test-fem = "pytest tests/fem"

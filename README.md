@@ -226,6 +226,93 @@ are available too. Finish with `service.shutdown()` (or use
 A complete live example — a matplotlib window with Pause/Resume/Stop buttons fed by
 a variable stream — is `tutorials/host_client/run_client.py`.
 
+## FEM field models (`hydrogen.fem`, optional)
+
+`hydrogen.fem.FEMModel` is a finite-element (FEniCSx / dolfinx) model that is an
+ordinary hydrogen `Model`: it has ports, parameters and recorded outputs, and it
+is solved **in the same Newton iteration** as the 1-D components around it.
+By default (`coupling="monolithic"`) the field DOFs join hydrogen's Newton step:
+each iteration solves one bordered linear system
+
+    [ A  C ] [dx]   [R]     A  field Jacobian (dolfinx)
+    [ B  J ] [dy] = [r]     C  dR/d(1-D unknowns), B  d(1-D rows)/dx (patch averages,
+                            probes, functionals), J  hydrogen's own Jacobian
+
+so there is no inner FEM Newton loop and no sensitivity solve -- the cost per
+iteration does not grow with the number of couplings.  hydrogen's reducers,
+lambdify and all time steppers (CN, Richardson, TR-BDF2, predictor-corrector)
+apply unchanged; TR-BDF2 / predictor-corrector also control the error on the
+field DOFs.  Models without any FEM block never touch this path.
+`coupling="nested"` keeps the older scheme (field converged per evaluation,
+coupled through Schur sensitivities `dOut/du = L A^-1 dR/du`).
+
+```python
+import ufl
+from hydrogen.fem import FEMModel, FEMMesh, Field, Material, AlongPath, PointProbe
+
+class Sand(Material):
+    rho = 1600.0
+    def k(self, T):  return 0.25 + 3e-4 * (T - 273.15)      # any UFL expression of
+    def cp(self, T): return 750.0 + 0.4 * (T - 273.15)      # fields, t, x, inputs
+
+class Battery(FEMModel):
+    def declare_mesh(self, comm):             # gmsh physical names -> regions/surfaces
+        return FEMMesh.from_msh("battery.msh", comm)
+    def declare_materials(self):
+        return {"sand": Sand(), "insulation": Material(k=0.04, rho=120, cp=840)}
+    def declare_fields(self):
+        return {"T": Field(initial=293.15)}   # Field(dynamic=False, region=...) too
+    def declare_components(self):             # hydrogen side
+        self.add_parameter("h_ext", 8.0)
+        self.add_input("P_heat")              # RealSignal port
+        self.add_interface_bundle("bore", surface="bore",          # one ThermalPort_TQ
+                                  partition=AlongPath([[0,0,0],[0,0,1]], 8))   # per patch
+    def declare_residual(self, f, v, m, D, dx, p):
+        T = f.T
+        return ((m.rho * D(m.H(T)) * v.T + m.k(T) * ufl.inner(ufl.grad(T), ufl.grad(v.T))) * dx()
+                - p.P_heat / V_SAND * v.T * dx("sand")
+                + self.robin(T, v.T, h=p.h_ext, T_inf=293.15, on="outer"))
+    def declare_outputs(self, f, m, dx):
+        return {"T_core": PointProbe(f.T, (0.1, 0, 0.5)), "E": m.rho * m.H(f.T) * dx()}
+
+# wire it like any component:
+#   for a, b in zip(pipe.segment_wall_ports, battery.bundle_ports("bore")): self.connect(a, b)
+#   self.connect(battery.ports["T_core"], pid.ports["feedback"])
+```
+
+* **Physics** is any UFL weak form: several fields (dynamic or algebraic), fields
+  restricted to a region (submesh), Dirichlet values from hydrogen variables,
+  Neumann/Robin helpers, nonlinear materials; `D(T)` or the energy-conserving
+  `D(m.H(T))` (H derived from `cp` automatically).
+* **Linear solvers** (`linear_solver=`): `"direct"` (default; MUMPS LU of the
+  bordered matrix, factorisation kept between Newton iterations and reused as a
+  GMRES preconditioner) or `"krylov"` (FGMRES + Schur-complement fieldsplit: AMG
+  on the field block, `selfp` Schur preconditioner on the 1-D block -- robust
+  also when an interface flux acts as a Lagrange multiplier).  Override PETSc
+  options with `ksp_options={...}`.
+* **Performance levers**: `jacobian="newton" | "step" | "frozen"` (Jacobian /
+  factorisation reuse), automatic quadrature degree `2p`, per-region kernels,
+  `model.stats_summary()`.  Sand-battery tutorial (7.5k DOFs, 8 h, 128 steps):
+  nested 103 s; monolithic direct 60 s (36 s on 4 ranks); monolithic Krylov
+  40 s (23 s on 4 ranks).
+* **Static / quasi-steady**: 1-D sides without any `DifferentialVariable` (static
+  pipes) run with every adaptive stepper, driven by the field error;
+  `Field(dynamic=False)` gives fully static coupled solves (`initialise()` is the
+  steady solution; re-solve after parameter changes with `solve_dae_step`).
+* **MPI**: run the same script under `OMP_NUM_THREADS=1 pixi run mpirun -n 4 python
+  script.py` -- the mesh and the coupled linear system are distributed, the 1-D
+  system is evaluated on every rank (its rows live on rank 0), and results match
+  the serial run (direct and Krylov).
+* **Output**: probes/outputs are recorded like any variable; `FieldStore` writes
+  fields over time (io4dolfinx + ParaView VTX, `index.json` maps snapshots to
+  `record` rows); `save_checkpoint` / `load_checkpoint` restart a run, also on a
+  different number of ranks.
+* **Install**: dolfinx is not pip-installable -- use the project-local pixi env
+  (`pixi install`, `pixi run test-fem`).  Core hydrogen does not import it.
+
+See `tutorials/fem_sand_battery.py` (sand battery + air pipe + PID heater) and
+`tests/fem/` (analytic, energy-conservation, MPI and restart checks).
+
 ## Tutorials
 
 Practical, self-validating worked guides in `tutorials/` (each writes artifacts
@@ -247,6 +334,7 @@ under the git-ignored `local_results/tutorials/`, overridable via
 | `data_structures_info.py` | Inspect the component catalogue (UI tooling view) |
 | `host_client/run_client.py` | Drive a host from a separate (UI) process, live chart |
 | `h2_permeation_pressurize/` | Author a model, save JSON, run it locally and via a host |
+| `fem_sand_battery.py` | 3-D FEM sand battery coupled to a 1-D air pipe and a PID heater (pixi env) |
 
 ## Benchmarks
 
@@ -369,6 +457,7 @@ hydrogen/
 │   ├── components/         # fluid / thermal / power / control libraries
 │   ├── serialization/      # to_dict/from_dict/to_json/from_json + component registry
 │   ├── service/            # out-of-process host + client (start_host, SystemProxy)
+│   ├── fem/                # optional FEniCSx field models (FEMModel, FieldStore, checkpoints)
 │   └── utilities/          # Interpolation1D / Interpolation2D
 ├── tutorials/              # practical, self-validating worked guides
 ├── benchmarks/             # scaling / speed / analytical-correctness harnesses

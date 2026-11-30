@@ -105,6 +105,12 @@ def _cheap_minmax_simplification():
         MinMaxBase._is_connected = orig
 
 
+class ExternalSolveError(RuntimeError):
+    """Raised by an external block's coupled linear solve (e.g. the
+    monolithic FEM Newton step) when it fails; `custom_solve` treats it like
+    a singular Jacobian (non-convergence at the current step size)."""
+
+
 class NewtonConvergenceFailure(RuntimeError):
     """Raised by `custom_solve(..., raise_on_no_convergence=True)` when Newton
     hits `max_iter` without reducing the residual norm below `tol`.
@@ -332,6 +338,22 @@ def _lambdify_worker_task(task_idx):
     if _WORKER_CACHE_DIR is not None:
         save_lambdified_source(_WORKER_CACHE_DIR, key, func, _WORKER_MODULES_SIG)
     return task_idx, label, key
+
+
+def _find_external_blocks(model):
+    """All components in ``model``'s tree that are external numeric blocks
+    (they set ``_is_external_block = True``, e.g. `hydrogen.fem.FEMModel`)."""
+    found = []
+
+    def walk(node):
+        if getattr(node, "_is_external_block", False):
+            found.append(node)
+        for child in getattr(node, "components", {}).values():
+            if isinstance(child, Model):
+                walk(child)
+
+    walk(model)
+    return found
 
 
 def match_name_index(names, req):
@@ -2237,6 +2259,17 @@ class Model:
         # instantiation).  Set a fresh dict on entry and reset on exit
         # regardless of whether `instantiate()` returns or raises.
         _eq_cache_token = _eq_cache_var.set({})
+        # External numeric blocks (e.g. `hydrogen.fem.FEMModel`) contribute
+        # opaque SymPy callables to the DAE; their numeric implementations ride
+        # along as an extra lambdify module dict.  Under MPI they also force
+        # sequential lambdify (no fork() inside an MPI process).
+        ext_blocks = _find_external_blocks(self)
+        if ext_blocks:
+            aditional_modules = list(aditional_modules or [])
+            for blk in ext_blocks:
+                aditional_modules.append(blk._ext_lambdify_modules())
+            if any(blk._ext_comm_size() > 1 for blk in ext_blocks):
+                os.environ["HYDROGEN_PARALLEL_LAMBDIFY"] = "1"
         try:
             # Patch `Min`/`Max` canonicalisation to skip its costly
             # `factor_terms` domination retry for the whole call.  All Min/Max
@@ -2245,7 +2278,7 @@ class Model:
             # consistently, so structural template invariants hold while the
             # per-`xreplace` re-canonicalisation cost collapses.
             with _cheap_minmax_simplification():
-                return self._instantiate_impl(
+                result = self._instantiate_impl(
                     cse=cse,
                     aditional_modules=aditional_modules,
                     max_remove_trival_passes=max_remove_trival_passes,
@@ -2257,8 +2290,18 @@ class Model:
                     eliminate_param_linear=eliminate_param_linear,
                     numba=numba,
                 )
+            self._ext_blocks_list = ext_blocks
+            for blk in ext_blocks:
+                blk._ext_bind(self)
+            return result
         finally:
             _eq_cache_var.reset(_eq_cache_token)
+
+    # --- external numeric blocks (FEM) ------------------------------------ #
+    def _ext_call(self, hook, *args):
+        """Invoke ``hook`` on every external block bound at instantiate."""
+        for blk in getattr(self, "_ext_blocks_list", ()):
+            getattr(blk, hook)(*args)
 
     @line_profiler.profile
     def _instantiate_impl(self, cse=True, aditional_modules=None,
@@ -2367,6 +2410,7 @@ class Model:
         _t0_collect_conn = time.time()
         connections = self.collect_connections()
         _timings.append(("collect_connections", time.time() - _t0_collect_conn, []))
+        merged_atols = {}
         if connections:
             uf_start = time.time()
             uf_parent = {}
@@ -2472,11 +2516,20 @@ class Model:
                 )
 
             current_to_prev = {var.symbol: var.prev_symbol for var in self.raw_vars_references}
+            sym_to_var = {var.symbol: var for var in self.raw_vars_references}
             connection_subs = {}
             for s in list(uf_parent.keys()):
                 rep, sign_to_rep = find(s)
                 if rep is s:
                     continue
+                # A representative without its own `atol` inherits the tightest
+                # one among the variables merged into it, so a per-variable
+                # tolerance set on either side of a wire is not lost.
+                v_s = sym_to_var.get(s)
+                if v_s is not None and v_s.atol is not None:
+                    prev_atol = merged_atols.get(rep)
+                    merged_atols[rep] = (v_s.atol if prev_atol is None
+                                         else min(prev_atol, v_s.atol))
                 # `s -> sign_to_rep * rep`.  sympy's xreplace handles the
                 # `-rep` case via a `Mul(-1, rep)` rewrite, so downstream
                 # consumers (trivial reducer, dedup pass, lambdify) need no
@@ -3327,6 +3380,7 @@ class Model:
         _improved_var_set = set(self.improved_vars)
         self.active_vars_references = [var for var in self.raw_vars_references
                                        if var.symbol in _improved_var_set]
+        self._merged_atols = merged_atols
         _timings.append(("active vars references", time.time() - _t0_active, []))
 
         # Per-variable scale vector for the Newton convergence metric.
@@ -3411,6 +3465,14 @@ class Model:
         # that are still consulted at runtime (`improved_vars` -> n_v ordering,
         # `all_improved_symbols` -> nothing reads it post-instantiate but we
         # zero it explicitly).
+        # External blocks (FEM) that join the Newton system directly need the
+        # reduced equations / substitutions symbolically -- hand them over
+        # before the AST is released.
+        self._ext_newton = None
+        for _blk in _find_external_blocks(self):
+            _cap = getattr(_blk, "_ext_capture", None)
+            if _cap is not None:
+                _cap(self)
         gc_targets = [
             "all_raw_equations", "improved_equations",
             "all_raw_symbols", "all_improved_symbols",
@@ -3839,6 +3901,9 @@ class Model:
         # Note: `solve_dae_step` already advanced `t` by `dt`. Advancing here too would
         # double-count, so we deliberately do not call `set_t` again.
         self.record_state(step_wall_time=step_wall_time, step_error=step_error)
+        # External blocks (FEM) advance their own field history to the state
+        # just accepted.
+        self._ext_call("_ext_commit")
 
     # --- recorded-state access (shared with the service layer) ------------
 
@@ -4143,6 +4208,7 @@ class Model:
         solution.
         """
         self.set_t_values([0.0, 0.0, 0.0])
+        self._ext_call("_ext_reset")
         init_values = np.array([var.value for var in self.active_vars_references])
         init_params = np.array([param.value for param in self.raw_param_references])
         self.set_vars_values(init_values)
@@ -4163,6 +4229,13 @@ class Model:
             self.next_step()
 
     def update_delta(self):
+        # Monolithic external coupling (FEM fields solved inside this Newton
+        # step): the external solver assembles and solves the bordered system
+        # [[J, B], [C, A]] and fills `delta_values` (plus its own field step).
+        ext = getattr(self, "_ext_newton", None)
+        if ext is not None:
+            ext.update_delta(self)
+            return
         # BLT path: per-block forward substitution.  For feed-forward
         # topologies (linear pipe chain, pipe tree) this is much faster
         # than a whole-system splu because most blocks are 1x1 (single
@@ -4398,6 +4471,14 @@ class Model:
                 if raise_on_no_convergence:
                     raise NewtonConvergenceFailure(np.inf, i, max_iter, tol) from exc
                 return guess
+            except ExternalSolveError as exc:
+                # The coupled (monolithic FEM) linear solve failed -- treat it
+                # like a singular Jacobian: non-convergence at this dt.
+                self._last_solve_error_norm = np.inf
+                self._last_solve_iters = i
+                if raise_on_no_convergence:
+                    raise NewtonConvergenceFailure(np.inf, i, max_iter, tol) from exc
+                return guess
             except RuntimeError as exc:
                 # SuperLU (`splu`) raises `RuntimeError("Factor is exactly
                 # singular")` when the Jacobian is degenerate -- most often
@@ -4423,6 +4504,9 @@ class Model:
                 full_step_norm = fast_error_norm(buf)
             else:
                 full_step_norm = fast_error_norm(delta)
+            ext = getattr(self, "_ext_newton", None)
+            if ext is not None:
+                full_step_norm = max(full_step_norm, ext.step_norm())
             if line_search:
                 x0 = guess.copy()
                 f0 = self._safe_residual_norm()
@@ -4442,6 +4526,8 @@ class Model:
                 for _ls in range(ls_max_backtracks):
                     guess[:] = x0
                     guess -= lam * delta
+                    if ext is not None:
+                        ext.apply_step(lam)
                     f_try = self._safe_residual_norm()
                     if np.isfinite(f_try) and f_try <= f_cap:
                         break
@@ -4453,6 +4539,8 @@ class Model:
                 delta *= relaxation
                 error_norm = relaxation * full_step_norm
                 guess -= delta
+                if ext is not None:
+                    ext.apply_step(relaxation)
             i += 1
         # Expose the last solve's outcome so `solve_adaptive_step` (and any
         # diagnostic tooling) can inspect convergence without re-evaluating
@@ -4492,13 +4580,17 @@ class Model:
         previous vars (used by CN), the time triplet, and the snapshotted
         `der_x` value of every active `DifferentialVariable` (used by the
         predictor-corrector strategy)."""
-        return {
+        snap = {
             "values": self.values[:self.n_v].copy(),
             "prev_values": self.values[self.n_v:2 * self.n_v].copy(),
             "t": self.get_t_value(),
             "t_prev": self.get_t_prev_value(),
             "dt": self.get_dt_value(),
         }
+        blocks = getattr(self, "_ext_blocks_list", ())
+        if blocks:
+            snap["ext"] = [blk._ext_snapshot() for blk in blocks]
+        return snap
 
     def _restore_state(self, snap):
         self.set_vars_values(snap["values"])
@@ -4506,6 +4598,8 @@ class Model:
         self.set_t(snap["t"])
         self.set_t_prev(snap["t_prev"])
         self.set_dt(snap["dt"])
+        for blk, s in zip(getattr(self, "_ext_blocks_list", ()), snap.get("ext", ())):
+            blk._ext_restore(s)
 
     def _get_diff_var_index_pairs(self):
         """Returns `[(state_idx, der_idx), ...]` into `active_vars_references`,
@@ -4563,8 +4657,9 @@ class Model:
         """Per-variable absolute tolerance vector aligned with `active_vars_references`.
         Falls back to `fallback_atol` (the strategy's global value) for any
         variable that didn't override it via `Variable(..., atol=...)`."""
+        merged = getattr(self, "_merged_atols", {})
         return np.array(
-            [v.atol if v.atol is not None else fallback_atol
+            [v.atol if v.atol is not None else merged.get(v.symbol, fallback_atol)
              for v in self.active_vars_references],
             dtype=float,
         )
@@ -5128,6 +5223,9 @@ class Model:
         # Closure with (p0,p1,a,b) = (1, 0, d, 0) is  x = x_prev + d*dt*der;
         # writing x_prev := c2*x_n + c1*x_gamma reproduces the BDF2 update
         # x = c2*x_n + c1*x_gamma + d*dt*f_{n+1} for every diff state.
+        # External blocks (FEM) fold their field history the same way; called
+        # while the model still holds the stage-1 time/scheme values.
+        self._ext_call("_ext_fold", _TRBDF2_C2, _TRBDF2_C1)
         self.set_scheme_coeffs(1.0, 0.0, _TRBDF2_D, 0.0)
         self.values[nv + diff_state_idx] = _TRBDF2_C2 * x_n + _TRBDF2_C1 * x_gamma
         self.set_t_prev(t_n)                          # whole step starts at t_n
@@ -5784,15 +5882,16 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
     in the active set (the predictor would have nothing to compare to).
     """
     pairs = model._get_diff_var_index_pairs()
-    if not pairs:
+    ext_blocks = getattr(model, "_ext_blocks_list", ())
+    if not pairs and not ext_blocks:
         return _strategy_derivative_limit(
             model, dt_target=dt_target, dt_min=dt_min, dt_max=dt_max,
             grow=grow, shrink=shrink, max_retries=max_retries,
             relaxation=relaxation, tol=tol, max_iter=max_iter,
             line_search=line_search,
             params={"rel_tol": params["tol_local"], "atol": params["atol"]})
-    state_idx = np.array([p[0] for p in pairs])
-    der_idx = np.array([p[1] for p in pairs])
+    state_idx = np.array([p[0] for p in pairs], dtype=int)
+    der_idx = np.array([p[1] for p in pairs], dtype=int)
     tol_local = params["tol_local"]
     atol_global = params["atol"]
     atols = model._get_var_atols(atol_global)
@@ -5816,7 +5915,11 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
         x_new_diff = x_new_full[state_idx]
         x_pred = x_pre + dt * der_pre
         scale = _adaptive_scale(x_pre, x_new_diff, atols_diff)
-        metric = float(np.max(np.abs(x_new_diff - x_pred) / scale))
+        metric = float(np.max(np.abs(x_new_diff - x_pred) / scale)) if state_idx.size else 0.0
+        # External blocks (FEM fields): same explicit-Euler predictor on the
+        # hidden field DOFs.
+        for blk in ext_blocks:
+            metric = max(metric, float(blk._ext_predictor_error(dt)))
         if metric <= tol_local:
             dt_hint = min(dt * grow, dt_max) if metric < 0.25 * tol_local else dt
             model._dt_hint = dt_hint
@@ -5880,6 +5983,8 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
         mid_snap = model._snapshot_state()
         model.set_prev_vars_values(mid_snap["values"])
         model.set_t_prev(mid_snap["t"])
+        # External blocks advance their field history to the mid state too.
+        model._ext_call("_ext_commit", False)
         ok2 = False
         try:
             model.solve_dae_step(dt / 2, relaxation=relaxation, tol=tol,
@@ -5937,7 +6042,8 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
     Requires at least one `DifferentialVariable`.
     """
     diff_state_idx = model._get_diff_state_indices()
-    if diff_state_idx.size == 0:
+    ext_blocks = getattr(model, "_ext_blocks_list", ())
+    if diff_state_idx.size == 0 and not ext_blocks:
         raise RuntimeError(
             "tr_bdf2 requires at least one DifferentialVariable in the active "
             "set; use 'predictor_corrector' or 'richardson' for purely "
@@ -5971,7 +6077,11 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
             x_pre = snap["values"][est_idx]
             x_new = model.get_vars_values()[est_idx]
             scale = _adaptive_scale(x_pre, x_new, atols[est_idx])
-            err = float(np.max(np.abs(est) / scale))
+            err = float(np.max(np.abs(est) / scale)) if est.size else 0.0
+            # External blocks (FEM fields) contribute their own embedded
+            # TR-BDF2 estimate on the hidden field DOFs.
+            for blk in ext_blocks:
+                err = max(err, float(blk._ext_trbdf2_error(dt)))
             ratio = (tol_local / err) ** (1.0 / (p + 1)) if err > 0 else grow
             dt_next = max(dt_min, min(dt_max, dt * safety * ratio))
             if err <= tol_local:

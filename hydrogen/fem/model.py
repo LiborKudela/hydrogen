@@ -1,0 +1,1802 @@
+"""`FEMModel` -- a finite-element field model that is a first-class hydrogen `Model`.
+
+The model exposes a few *interface* variables (patch temperatures, heat flows,
+probe values, input signals) and adds one residual row per output::
+
+    y_o - Out_o(u, t-block) = 0
+
+``Out_o`` is an opaque SymPy function (see `hydrogen.fem.symbolic`), so
+hydrogen's reducers / BLT / lambdify run unchanged.  Two couplings:
+
+* ``coupling="monolithic"`` (default): ``Out_o`` is the output functional at
+  the CURRENT fields and the field DOFs ``x`` join hydrogen's Newton step --
+  `hydrogen.fem.monolithic` solves ``[[A, C], [B, J]] [dx; dy] = [R; r]`` once
+  per iteration (``A = dR/dx``, ``C = dR/du du/dy``, ``B = dr/dOut dOut/dx``).
+* ``coupling="nested"``: ``Out_o`` solves ``R(x; u) = 0`` for the given inputs
+  and its partials are the condensed Schur block
+  ``dOut/du = L * dx/du + dJ/du``, ``A dx/du = -dR/du``.
+
+Both are Newton on the same coupled (1-D + FEM) system.
+
+Time integration uses hydrogen's global one-step closure
+``x = p0*x_prev + dt*a*der + (p1 + dt*b)*der_prev`` for every dynamic field, so
+Crank-Nicolson, implicit Euler and TR-BDF2 (and the adaptive controllers built
+on them) apply to the fields too.  At ``dt == 0`` (``initialise``) dynamic
+fields are pinned and their rates (plus every algebraic field) are solved for
+-- the FEM analogue of hydrogen's consistency solve.
+
+Subclass hooks (all optional except mesh/fields/residual)::
+
+    declare_mesh(comm)                -> FEMMesh
+    declare_regions()                 -> {group: [regions...]}
+    declare_materials()               -> {region: Material}
+    declare_fields()                  -> {name: Field}
+    declare_components()              -> hydrogen side: add_parameter / add_input /
+                                         add_interface_bundle
+    declare_residual(f, v, m, D, dx, ds, p, x, n, t)   -> UFL form (sum over fields)
+    declare_dirichlet(p)              -> [(field, surface, value), ...]
+    declare_outputs(f, m, dx, ds, p)  -> {name: scalar UFL form | PointProbe}
+
+Hook arguments are bound by *name*, so declare only what you use.
+"""
+
+from __future__ import annotations
+
+import inspect
+import itertools
+import os
+import time
+import warnings
+
+import numpy as np
+import scipy.sparse as sps
+import sympy as sp
+from mpi4py import MPI
+from petsc4py import PETSc
+
+import basix
+import dolfinx
+import ufl
+from dolfinx import fem
+from dolfinx import mesh as dmesh
+from dolfinx.fem import petsc as fpetsc
+
+from ..components.control.control_components import RealSignal
+from ..components.thermofluid.ports import ThermalPort_TQ
+from ..model import Model, NewtonConvergenceFailure, Parameter, Variable
+from .materials import Material, MaterialView
+from .mesh import FEMMesh
+from .partition import Partition, Whole
+from .symbolic import build_output_functions
+
+__all__ = ["FEMModel", "Field", "PointProbe", "FEMSolveError"]
+
+_SCALAR = PETSc.ScalarType
+_T_BLOCK = ("t", "t_prev", "dt", "sch_p0", "sch_p1", "sch_a", "sch_b")
+_uid = itertools.count()
+
+
+class FEMSolveError(RuntimeError):
+    pass
+
+
+class Field:
+    """An FEM unknown -- the field analogue of `Variable` / `DifferentialVariable`.
+
+    ``dynamic=True`` fields carry a time derivative (``D(T)`` in the residual)
+    and are advanced by hydrogen's integration scheme; ``dynamic=False`` fields
+    are algebraic (solved at every instant, e.g. an electric potential).
+    ``region`` restricts the field to a named region (a submesh).
+    ``initial`` is a number, a callable ``f(x) -> array`` or the name of a
+    model parameter.
+    """
+
+    def __init__(self, element=("Lagrange", 1), *, dynamic: bool = True,
+                 initial=0.0, region: str | None = None, atol: float = 1e-6):
+        self.element = element
+        self.dynamic = bool(dynamic)
+        self.initial = initial
+        self.region = region
+        #: absolute tolerance used by adaptive step control on this field
+        self.atol = float(atol)
+
+    def __repr__(self):
+        kind = "dynamic" if self.dynamic else "algebraic"
+        where = f", region={self.region!r}" if self.region else ""
+        return f"Field({self.element!r}, {kind}{where})"
+
+
+class PointProbe:
+    """Value of a scalar field at a point (an FEM output)."""
+
+    def __init__(self, field, point):
+        self.field = field
+        self.point = np.asarray(point, dtype=float)
+
+
+class _NeedQuadrature(Exception):
+    """Internal: D(expression) needs a fixed quadrature degree -> rebuild forms."""
+
+
+class _NS:
+    """Attribute namespace (``f.T``, ``v.T``, ``p.T_amb``)."""
+
+    def __init__(self, items: dict):
+        self.__dict__.update(items)
+
+    def __getitem__(self, k):
+        return self.__dict__[k]
+
+    def __contains__(self, k):
+        return k in self.__dict__
+
+    def __iter__(self):
+        return iter(self.__dict__)
+
+
+class _NamedMeasure:
+    """``dx("sand")`` / ``ds("outer")`` / ``dx()`` resolved through `FEMMesh` names."""
+
+    def __init__(self, base: ufl.Measure, lookup, whole_names=("all",)):
+        self._base, self._lookup, self._whole = base, lookup, whole_names
+
+    def __call__(self, name=None, **kw):
+        if name is None or name in self._whole:
+            return self._base(**kw) if kw else self._base
+        if isinstance(name, (list, tuple)):
+            tags = tuple(t for n in name for t in self._lookup(n))
+        else:
+            tags = self._lookup(name)
+        return self._base(tags, **kw)
+
+    def __rmul__(self, integrand):
+        return integrand * self._base
+
+
+def _bind_hook(fn, available: dict, hook: str):
+    sig = inspect.signature(fn)
+    kw = {}
+    for name, prm in sig.parameters.items():
+        if prm.kind in (prm.VAR_POSITIONAL, prm.VAR_KEYWORD):
+            continue
+        if name in available:
+            kw[name] = available[name]
+        elif prm.default is prm.empty:
+            raise TypeError(f"{hook}(): unknown argument {name!r}; available: "
+                            f"{sorted(available)}")
+    return fn(**kw)
+
+
+def _lowered(e):
+    from ufl.algorithms.apply_algebra_lowering import apply_algebra_lowering
+    return apply_algebra_lowering(e)
+
+
+def _diff_wrt(expr, target):
+    """d expr / d target for an expression (``target`` a Function or Constant)."""
+    from ufl.algorithms.apply_derivatives import apply_derivatives
+    var = ufl.variable(target)
+    e = ufl.replace(_lowered(expr), {target: var})
+    return apply_derivatives(ufl.diff(e, var))
+
+
+def _diff_form_wrt_constant(form, const):
+    """Form derivative w.r.t. a `fem.Constant` (UFL's `derivative` refuses
+    Constants); returns ``None`` when ``const`` does not appear."""
+    if form is None or const not in form.constants():
+        return None
+    out = []
+    for itg in form.integrals():
+        d = _diff_wrt(itg.integrand(), const)
+        if isinstance(d, ufl.constantvalue.Zero):
+            continue
+        out.append(itg.reconstruct(integrand=d))
+    return ufl.Form(out) if out else None
+
+
+def _nonempty(form):
+    if form is None:
+        return None
+    from ufl.algorithms import expand_derivatives
+    form = expand_derivatives(form)
+    return None if form.empty() else form
+
+
+class FEMModel(Model):
+    """Base class for FEM field models (see module docstring)."""
+
+    _is_external_block = True
+
+    #: default PETSc options (direct LU, plain Newton); override per model
+    default_petsc_options = {
+        "snes_type": "newtonls",
+        "snes_linesearch_type": "basic",
+        "snes_rtol": 1e-10,
+        "snes_atol": 1e-12,
+        "snes_stol": 1e-14,
+        "snes_max_it": 50,
+        "ksp_type": "preonly",
+        "pc_type": "lu",
+        # MUMPS when PETSc has it (works in serial and under MPI)
+        **({"pc_factor_mat_solver_type": "mumps"}
+           if PETSc.Sys.hasExternalPackage("mumps") else {}),
+    }
+
+    def __init__(self, *, comm=None, petsc_options: dict | None = None,
+                 jacobian: str = "newton", quadrature_degree: int | None = None,
+                 linear="auto", coupling: str = "monolithic",
+                 linear_solver: str = "direct", ksp_options: dict | None = None):
+        """Options:
+
+        ``coupling``  ``"monolithic"`` (default): the field unknowns join
+                      hydrogen's Newton system -- one coupled linear solve per
+                      Newton iteration, no inner FEM Newton loop and no
+                      sensitivity solves (cost independent of the number of
+                      couplings).  ``"nested"``: the field is converged for every
+                      evaluation and coupled through Schur sensitivities.
+        ``linear_solver``  monolithic only: ``"direct"`` (LU, MUMPS) or
+                      ``"krylov"`` (FGMRES + Schur fieldsplit: AMG on the field block,
+                      LU on the 1-D block).  ``ksp_options`` overrides PETSc
+                      options of that solver (names without prefix, e.g.
+                      ``{"ksp_rtol": 1e-8, "fieldsplit_fem_pc_type": "gamg"}``).
+
+        ``jacobian``  ``"newton"`` (exact, every inner iteration), ``"step"``
+                      (assembled once per time step) or ``"frozen"`` (assembled
+                      only when ``dt`` / the scheme changes -- exact for linear
+                      problems).
+        ``linear``    ``"auto"`` detects problems that are linear in the fields
+                      and affine in the interface inputs (constant properties,
+                      flux coupling); for those every evaluation after the first
+                      of a step is the exact update ``x0 + X du`` -- one field
+                      solve per step instead of one per Newton iteration.
+                      ``False`` disables, ``True`` asserts it.
+        ``quadrature_degree``  fixed degree for all integrals (``None``: automatic,
+                      fixed to ``2p`` only when ``D(expression)`` needs it --
+                      the usual rule for degree-``p`` Lagrange elements).
+        """
+        if jacobian not in ("newton", "step", "frozen"):
+            raise ValueError("jacobian must be 'newton', 'step' or 'frozen'")
+        if linear not in ("auto", True, False):
+            raise ValueError("linear must be 'auto', True or False")
+        if coupling not in ("monolithic", "nested"):
+            raise ValueError("coupling must be 'monolithic' or 'nested'")
+        if linear_solver not in ("direct", "krylov"):
+            raise ValueError("linear_solver must be 'direct' or 'krylov'")
+        self._coupling = coupling
+        self._linear_solver = linear_solver
+        self._ksp_user = dict(ksp_options or {})
+        self._xver = 0
+        self._linear_opt = linear
+        self.comm = comm if comm is not None else MPI.COMM_WORLD
+        if self.comm.size > 1 and "OMP_NUM_THREADS" not in os.environ:
+            warnings.warn(
+                "running FEM under MPI without OMP_NUM_THREADS set: threaded "
+                "BLAS/MUMPS on every rank oversubscribes the cores (often ~10x "
+                "slower); launch with OMP_NUM_THREADS=1", RuntimeWarning, stacklevel=2)
+        self._petsc_user = dict(petsc_options or {})
+        self._jac_policy = jacobian
+        self._qdeg = quadrature_degree
+        self._uid = next(_uid)
+        self._inputs: list[tuple[str, object]] = []      # (name, Parameter|Variable)
+        self._bundles: list[dict] = []
+        self._user_output_vars: dict[str, Variable] = {}
+        self._fem_modules: dict = {}
+        self._root = None
+        self._store = None
+        self.reset_stats()
+        super().__init__()
+        self._build()
+
+    # ================================================================== #
+    # user-facing declaration helpers (call from declare_components)
+    # ================================================================== #
+    def add_parameter(self, name, value, unit=None, description=None):
+        """A hydrogen `Parameter` visible to the FEM forms as ``p.<name>``."""
+        self.add_component(name, Parameter(value, unit, description))
+        self._inputs.append((name, self.components[name]))
+        return self.components[name]
+
+    def add_input(self, name, value=0.0, unit=None, require_connection=True):
+        """An input signal (``RealSignal`` port ``name``) visible as ``p.<name>``."""
+        var = Variable(value, unit)
+        self.add_component(name, var)
+        self.add_port(name, RealSignal.as_input(self, var, name=name,
+                                                require_connection=require_connection))
+        self._inputs.append((name, var))
+        return var
+
+    def add_interface_bundle(self, name, surface, n=None, partition=None,
+                             field="T", T_init=293.15, Q_atol=1e-6):
+        """``n`` thermal ports ``{name}_{i}`` on the patches of ``surface``.
+
+        Per patch ``i``: ``Q_dot`` (flow into the solid) is an *input* applied as a
+        uniform Neumann flux ``Q_i / A_i`` over the patch; ``T`` is an *output*,
+        the patch-average of ``field``.  ``partition`` defaults to `Whole` for
+        ``n in (None, 1)``; otherwise pass e.g. ``AlongPath(path, n)``.
+        ``Q_atol`` [W] is the absolute tolerance the adaptive step controllers
+        use for the patch heat flows (they start from zero).
+        """
+        if partition is None:
+            if n not in (None, 1):
+                raise ValueError("add_interface_bundle: n > 1 needs a partition "
+                                 "(e.g. AlongPath(path, n))")
+            partition = Whole()
+        if not isinstance(partition, Partition):
+            raise TypeError("partition must be a hydrogen.fem partition")
+        n = partition.n if n is None else int(n)
+        if n != partition.n:
+            raise ValueError(f"add_interface_bundle: n={n} but partition has {partition.n}")
+        ports, T_vars, Q_vars = [], [], []
+        for i in range(n):
+            T = Variable(T_init, "K")
+            Q = Variable(0.0, "W", atol=Q_atol)
+            self.add_component(f"{name}_T_{i}", T)
+            self.add_component(f"{name}_Q_{i}", Q)
+            port = ThermalPort_TQ(self, channels={"T": T, "Q_dot": Q},
+                                  flow_orientation="in")
+            self.add_port(f"{name}_{i}", port)
+            ports.append(port)
+            T_vars.append(T)
+            Q_vars.append(Q)
+            self._inputs.append((f"{name}_Q_{i}", Q))
+        self._bundles.append({"name": name, "surface": surface, "partition": partition,
+                              "field": field, "ports": ports, "T": T_vars, "Q": Q_vars})
+
+    def bundle_ports(self, name):
+        """The list of `ThermalPort_TQ` of bundle ``name`` (patch order)."""
+        for b in self._bundles:
+            if b["name"] == name:
+                return list(b["ports"])
+        raise KeyError(f"no interface bundle {name!r}")
+
+    # residual helpers ------------------------------------------------- #
+    def robin(self, u, v, h, T_inf, on):
+        """Robin / Newton-cooling term ``h (u - T_inf) v ds(on)``."""
+        return h * (u - T_inf) * v * self._ds(on)
+
+    def neumann(self, v, q, on):
+        """Prescribed flux ``q`` INTO the domain on ``on`` (``-q v ds``)."""
+        return -q * v * self._ds(on)
+
+    # default (empty) hooks -------------------------------------------- #
+    def declare_mesh(self, comm):
+        raise NotImplementedError("FEMModel subclasses must implement declare_mesh(comm)")
+
+    def declare_regions(self):
+        return {}
+
+    def declare_materials(self):
+        return {}
+
+    def declare_fields(self):
+        raise NotImplementedError("FEMModel subclasses must implement declare_fields()")
+
+    def declare_residual(self):
+        raise NotImplementedError("FEMModel subclasses must implement declare_residual(...)")
+
+    def declare_dirichlet(self):
+        return []
+
+    def declare_outputs(self):
+        return {}
+
+    # ================================================================== #
+    # build
+    # ================================================================== #
+    def _build(self):
+        comm = self.comm
+        fm = self.declare_mesh(comm)
+        if not isinstance(fm, FEMMesh):
+            raise TypeError("declare_mesh must return a hydrogen.fem.FEMMesh")
+        for gname, members in (self.declare_regions() or {}).items():
+            fm.add_group(gname, members)
+        self.fmesh = fm
+        msh = fm.mesh
+        self.mesh = msh
+        tdim, fdim = fm.tdim, fm.fdim
+
+        # ---- constants: inputs + time block --------------------------
+        self._consts = {}
+        for name, comp in self._inputs:
+            self._consts[name] = fem.Constant(msh, _SCALAR(comp.value))
+        self._tconst = {k: fem.Constant(msh, _SCALAR(0.0)) for k in _T_BLOCK}
+        for k, v in zip(("sch_p0", "sch_p1", "sch_a", "sch_b"), (1.0, 0.0, 0.5, 0.5)):
+            self._tconst[k].value = v
+
+        # ---- fields ---------------------------------------------------
+        specs = self.declare_fields()
+        if not specs:
+            raise ValueError("declare_fields() returned no fields")
+        self._field_names = list(specs)
+        self._fields = specs
+        self._submeshes = {}
+        self._entity_maps = []
+        self._V, self._u, self._uprev, self._udotprev = {}, {}, {}, {}
+        self._W, self._ph = {}, {}
+        for name, spec in specs.items():
+            if spec.region is None:
+                dom = msh
+            else:
+                if spec.region not in self._submeshes:
+                    cells = fm.region_cells(spec.region)
+                    sub, emap, _vmap, _gmap = dmesh.create_submesh(msh, tdim, cells)
+                    self._submeshes[spec.region] = (sub, emap)
+                    self._entity_maps.append(emap)
+                dom = self._submeshes[spec.region][0]
+            V = fem.functionspace(dom, spec.element)
+            self._V[name] = V
+            self._u[name] = fem.Function(V, name=name)
+            if spec.dynamic:
+                self._uprev[name] = fem.Function(V, name=f"{name}_prev")
+                self._udotprev[name] = fem.Function(V, name=f"{name}_rate_prev")
+                self._W[name] = fem.Function(V, name=f"{name}_rate")
+                self._ph[name] = fem.Function(V, name=f"__D_{name}")
+        if not any(s.dynamic for s in specs.values()):
+            self._dynamic = False
+        else:
+            self._dynamic = True
+
+        # ---- interface patches (re-tag facets before measures exist) ----
+        self._patch_measures = {}
+        for b in self._bundles:
+            self._split_patches(b)
+
+        try:
+            self._build_forms()
+        except _NeedQuadrature:
+            deg = max((spec.element[1] if isinstance(spec.element, tuple) else 1)
+                      for spec in self._fields.values())
+            self._qdeg = 2 * deg
+            self._build_forms()
+
+    def _build_forms(self):
+        fm, msh = self.fmesh, self.mesh
+        specs = self._fields
+        # ---- measures --------------------------------------------------
+        md = {"quadrature_degree": self._qdeg} if self._qdeg else {}
+        self._dx_base = ufl.Measure("dx", domain=msh, subdomain_data=fm.cell_tags, metadata=md)
+        self._ds_base = ufl.Measure("ds", domain=msh, subdomain_data=fm.facet_tags, metadata=md)
+        self._dS_base = ufl.Measure("dS", domain=msh, subdomain_data=fm.facet_tags, metadata=md)
+        self._dx = _NamedMeasure(self._dx_base, fm.region_tags)
+        self._ds = _NamedMeasure(self._ds_base, fm.surface_tags, whole_names=())
+        self._dS = _NamedMeasure(self._dS_base, fm.surface_tags, whole_names=())
+
+        # ---- materials ---------------------------------------------------
+        mats = self.declare_materials() or {}
+        DG0 = fem.functionspace(msh, ("DG", 0))
+        self._chi = {}
+        self._region_sig = None
+        for region in mats:
+            chi = fem.Function(DG0, name=f"chi_{region}")
+            if region == "all":
+                chi.x.array[:] = 1.0
+            else:
+                cells = fm.region_cells(region)
+                chi.x.array[:] = 0.0
+                chi.x.array[DG0.dofmap.list[cells].reshape(-1)] = 1.0
+            self._chi[region] = chi
+        x = ufl.SpatialCoordinate(msh)
+        self._x = x
+        ctx = {"t": self._tconst["t"], "x": x}
+        ctx.update(self._consts)
+        ctx.update(self._u)
+        self._mview = MaterialView(mats, self._chi, ctx)
+
+        # ---- patch areas ------------------------------------------------------
+        for b in self._bundles:
+            self._patch_areas(b)
+
+        # ---- D() machinery -------------------------------------------------
+        self._qexprs = []        # [(placeholder, expr)]
+        p_ns = _NS(dict(self._consts, t=self._tconst["t"], dt=self._tconst["dt"]))
+        self._p = p_ns
+
+        def D(expr):
+            for name, u in self._u.items():
+                if expr is u:
+                    if name not in self._ph:
+                        raise ValueError(f"D({name}): field {name!r} is algebraic "
+                                         "(Field(dynamic=False)); it has no time derivative")
+                    return self._ph[name]
+            return self._quadrature_rate(expr)
+
+        f_ns = _NS(dict(self._u))
+        multi = len(self._V) > 1
+        v_ns = _NS({k: (ufl.TestFunction(V, part=i) if multi else ufl.TestFunction(V))
+                    for i, (k, V) in enumerate(self._V.items())})
+        self._v = v_ns
+        n_vec = ufl.FacetNormal(msh)
+        available = {"f": f_ns, "v": v_ns, "m": self._mview, "D": D, "dx": self._dx,
+                     "ds": self._ds, "dS": self._dS, "p": p_ns, "x": x, "n": n_vec,
+                     "t": self._tconst["t"], "model": self}
+        self._n = n_vec
+        F = _bind_hook(self.declare_residual, available, "declare_residual")
+        # interface Neumann terms (Q_i into the solid over patch i)
+        for b in self._bundles:
+            vb = v_ns[b["field"]]
+            ds_b = self._patch_measures[b["name"]]
+            for i, (Q, A) in enumerate(zip(b["Q"], b["areas"])):
+                F = F - (self._consts[f"{b['name']}_Q_{i}"] / A) * vb * ds_b(i)
+
+        # ---- step / init residuals ----------------------------------------
+        tc = self._tconst
+        step_map, init_map = {}, {}
+        for name, ph in self._ph.items():
+            u = self._u[name]
+            step_map[ph] = (u - tc["sch_p0"] * self._uprev[name]
+                            - (tc["sch_p1"] + tc["dt"] * tc["sch_b"]) * self._udotprev[name]
+                            ) / (tc["dt"] * tc["sch_a"])
+            init_map[ph] = self._W[name]
+        for q in self._qexprs:
+            step_map[q["ph"]] = (q["expr"] - tc["sch_p0"] * q["prev"]
+                                 - (tc["sch_p1"] + tc["dt"] * tc["sch_b"]) * q["rate_prev"]
+                                 ) / (tc["dt"] * tc["sch_a"])
+            init_map[q["ph"]] = q["chain"]
+        # per-region kernels after the D() substitution (H(T) carries materials)
+        F_step = self._specialise_regions(ufl.replace(F, step_map))
+        F_init = self._specialise_regions(ufl.replace(F, init_map)) if self._dynamic else None
+
+        self._unknowns = {
+            "step": [self._u[n] for n in self._field_names],
+            "init": [self._W[n] if specs[n].dynamic else self._u[n]
+                     for n in self._field_names],
+        }
+        self._F = {"step": self._split_blocks(F_step)}
+        if F_init is not None:
+            self._F["init"] = self._split_blocks(F_init)
+        self._J = {mode: self._jacobian_blocks(Fb, self._unknowns[mode])
+                   for mode, Fb in self._F.items()}
+
+        # ---- Dirichlet BCs ---------------------------------------------------
+        self._build_bcs()
+
+        # ---- nonlinear problems ------------------------------------------------
+        opts = dict(self.default_petsc_options)
+        opts.update(self._petsc_user)
+        self._problems = {}
+        self._compiled_F, self._compiled_J = {}, {}
+        for mode in self._F:
+            prefix = f"hfem{self._uid}_{mode}_"
+            prob = fpetsc.NonlinearProblem(
+                self._F[mode], self._unknowns[mode], petsc_options_prefix=prefix,
+                bcs=self._bcs[mode], J=self._J[mode], kind="mpi",
+                petsc_options=opts, entity_maps=self._entity_maps or None)
+            self._wrap_jacobian(mode, prob)
+            self._problems[mode] = prob
+            self._compiled_F[mode] = prob.F
+            self._compiled_J[mode] = prob.J
+
+        # ---- outputs -----------------------------------------------------------
+        self._build_outputs()
+        self._affine = self._detect_affine() if self._coupling == "nested" else False
+        if self._linear_opt is True and not self._affine:
+            raise ValueError(f"{type(self).__name__}(linear=True): the problem is not "
+                             "linear in the fields / affine in the interface inputs")
+        if self._affine and self._jac_policy == "newton":
+            # the Jacobian only changes with dt / scheme / parameters: keep it
+            self._jac_policy = "frozen"
+        self._memo = None
+        self._base = None
+        self._step_counter = 0
+        self._apply_initial()
+
+    def _variable_input_idx(self):
+        return [j for j, (_, c) in enumerate(self._inputs) if not isinstance(c, Parameter)]
+
+    def _detect_affine(self):
+        """Linear in the unknowns and affine in the *variable* inputs (signals /
+        interface flows)?  Parameters, dt and the scheme may enter anyhow: they
+        only change between bases."""
+        if self._linear_opt is False:
+            return False
+        var_consts = [self._consts[self._inputs[j][0]] for j in self._variable_input_idx()]
+        for mode, unk in self._unknowns.items():
+            for row in self._J[mode]:
+                for Jij in row:
+                    if Jij is None:
+                        continue
+                    coeffs = Jij.coefficients()
+                    if any(u in coeffs for u in unk):
+                        return False
+                    consts = Jij.constants()
+                    if any(c in consts for c in var_consts):
+                        return False
+            for Fi in self._F[mode]:
+                for c in var_consts:
+                    d = _diff_form_wrt_constant(Fi, c)
+                    if d is None:
+                        continue
+                    if any(u in d.coefficients() for u in unk) or \
+                            any(c2 in d.constants() for c2 in var_consts):
+                        return False
+            for o in self._outputs:
+                if "form" in o:
+                    if not o["linear"][mode]:
+                        return False
+                    if any(c in o["form"].constants() for c in var_consts):
+                        return False
+        for q in self._qexprs:
+            return False   # quadrature histories make the update nonlinear in general
+        return True
+
+    # ------------------------------------------------------------------ #
+    def _wrap_jacobian(self, mode, prob):
+        """Route SNES Jacobian evaluations through the reuse policy.
+
+        When the policy keeps the current Jacobian, assembly is skipped and the
+        KSP is told to reuse its factorisation (no refactor)."""
+        snes = prob.solver
+        J, P, (func, fargs, fkargs) = snes.getJacobian()
+        fargs = fargs or ()
+        fkargs = fkargs or {}
+        ksp = snes.getKSP()
+
+        def assemble(x):
+            _t0 = time.perf_counter()
+            func(snes, x, J, P, *fargs, **fkargs)
+            self._jac_version += 1
+            self.stats["jacobians"] += 1
+            self.stats["t_jacobian"] += time.perf_counter() - _t0
+            ksp.getPC().setReusePreconditioner(False)
+            self._jac_valid[mode] = self._cur_jkey
+
+        def callback(_snes, x, _J, _P):
+            if self._jac_policy == "newton" or self._jac_want.get(mode, True):
+                assemble(x)
+                self._jac_want[mode] = False
+            else:
+                ksp.getPC().setReusePreconditioner(True)
+
+        snes.setJacobian(callback, J, P)
+        self._jac_assemble = getattr(self, "_jac_assemble", {})
+        self._jac_assemble[mode] = assemble
+
+    def _quadrature_rate(self, expr):
+        """``D(expr)`` for a non-field expression (e.g. enthalpy ``H(T)``):
+        history lives at quadrature points."""
+        if not self._qdeg:
+            raise _NeedQuadrature
+        msh = self.mesh
+        qe = basix.ufl.quadrature_element(msh.basix_cell(), value_shape=(),
+                                          degree=self._qdeg)
+        Q = fem.functionspace(msh, qe)
+        ph = fem.Function(Q, name=f"__Dq{len(self._qexprs)}")
+        prev = fem.Function(Q, name=f"q{len(self._qexprs)}_prev")
+        rate_prev = fem.Function(Q, name=f"q{len(self._qexprs)}_rate_prev")
+        # chain rule for the dt = 0 (rate) problem: d expr/dt = sum_f dexpr/df * W_f
+        chain = None
+        for name, u in self._u.items():
+            if name not in self._W:
+                continue
+            if u not in ufl.algorithms.extract_coefficients(expr):
+                continue
+            term = _diff_wrt(expr, u) * self._W[name]
+            chain = term if chain is None else chain + term
+        if chain is None:
+            chain = 0.0 * ph
+        pts = Q.element.interpolation_points
+        self._qexprs.append({
+            "ph": ph, "expr": expr, "prev": prev, "rate_prev": rate_prev,
+            "Q": Q, "chain": chain,
+            "expr_c": fem.Expression(expr, pts),
+            "chain_c": fem.Expression(chain, pts),
+        })
+        return ph
+
+    def _split_blocks(self, F):
+        blocks = ufl.extract_blocks(F) if len(self._field_names) > 1 else [F]
+        if isinstance(blocks, ufl.Form):
+            blocks = [blocks]
+        out = []
+        for name in self._field_names:
+            V = self._V[name]
+            match = None
+            for blk in blocks:
+                if blk is None or blk.empty():
+                    continue
+                args = blk.arguments()
+                if len(args) == 1 and args[0].ufl_function_space() == V:
+                    match = blk
+                    break
+            if match is None:
+                raise ValueError(f"residual has no equation for field {name!r} "
+                                 f"(no term with v.{name})")
+            out.append(match)
+        return out
+
+    def _jacobian_blocks(self, F_blocks, unknowns):
+        J = []
+        for Fi in F_blocks:
+            row = []
+            for uj in unknowns:
+                du = ufl.TrialFunction(uj.function_space)
+                row.append(_nonempty(ufl.derivative(Fi, uj, du)))
+            J.append(row)
+        return J
+
+    def _split_patches(self, b):
+        fm, msh = self.fmesh, self.mesh
+        facets = fm.surface_facets(b["surface"])
+        mids = dmesh.compute_midpoints(msh, fm.fdim, facets) if facets.size else \
+            np.zeros((0, 3))
+        idx = b["partition"].assign(fm, facets, mids.T if mids.size else np.zeros((3, 0)))
+        if idx.size and idx.min() < 0:
+            raise ValueError(f"bundle {b['name']!r}: some facets of {b['surface']!r} "
+                             "were not assigned to a patch")
+        # patches become ordinary named surfaces "{surface}#{i}" of the one
+        # facet MeshTags (dolfinx allows a single subdomain_data per form)
+        b["patch_names"] = fm.split_surface(b["surface"], facets, idx, b["partition"].n)
+        self._patch_measures[b["name"]] = lambda i, _names=b["patch_names"]: self._ds(_names[i])
+
+    def _region_signatures(self):
+        """``{cell tag: frozenset(material regions containing it)}`` and whether
+        every cell carries a tag (collective, cached)."""
+        if getattr(self, "_region_sig", None) is not None:
+            return self._region_sig
+        fm, msh = self.fmesh, self.mesh
+        imap = msh.topology.index_map(msh.topology.dim)
+        n_cells = imap.size_local + imap.num_ghosts
+        ct = fm.cell_tags
+        local_tags = set(np.unique(ct.values).tolist()) if ct is not None else set()
+        all_tags = sorted(set().union(*self.comm.allgather(local_tags)))
+        covered = ct is not None and np.unique(ct.indices).size == n_cells
+        covered = bool(self.comm.allreduce(int(covered), op=MPI.MIN))
+        region_tags = {r: (None if r == "all" else set(fm.region_tags(r))) for r in self._chi}
+        sig = {t: frozenset(r for r, tags in region_tags.items() if tags is None or t in tags)
+               for t in all_tags}
+        self._region_sig = (sig, all_tags, covered)
+        return self._region_sig
+
+    def _specialise_regions(self, form):
+        """Rewrite cell integrals that contain material indicators ``chi_r``
+        into one integral per group of cell tags with the same materials, with
+        ``chi_r`` replaced by 1 or 0.  Each kernel then evaluates only the
+        material that is actually there, instead of every material times its
+        indicator on every cell."""
+        chis = getattr(self, "_chi", None)
+        if not chis or form is None or not isinstance(form, ufl.Form):
+            return form
+        chi_set = set(chis.values())
+        sig, all_tags, covered = self._region_signatures()
+        new, changed = [], False
+        for integ in form.integrals():
+            sid = integ.subdomain_id()
+            uses_chi = (integ.integral_type() == "cell"
+                        and integ.ufl_domain() == self.mesh.ufl_domain()
+                        and chi_set & set(ufl.algorithms.extract_coefficients(integ.integrand())))
+            if not uses_chi or sid == "otherwise" or (sid == "everywhere" and not covered):
+                new.append(integ)
+                continue
+            tags = all_tags if sid == "everywhere" else (list(sid) if isinstance(sid, tuple) else [sid])
+            groups: dict[frozenset, list] = {}
+            for t in tags:
+                groups.setdefault(sig.get(t, frozenset()), []).append(int(t))
+            for regions, ts in groups.items():
+                mapping = {c: (ufl.as_ufl(1.0) if r in regions else ufl.as_ufl(0))
+                           for r, c in chis.items()}
+                e = ufl.replace(integ.integrand(), mapping)
+                if isinstance(e, ufl.constantvalue.Zero):
+                    continue
+                ts = sorted(ts)
+                new.append(integ.reconstruct(integrand=e,
+                                             subdomain_id=ts[0] if len(ts) == 1 else tuple(ts)))
+            changed = True
+        return ufl.Form(new) if changed else form
+
+    def _patch_areas(self, b):
+        msh = self.mesh
+        areas = []
+        one = fem.Constant(msh, _SCALAR(1.0))
+        for i in range(b["partition"].n):
+            a_loc = fem.assemble_scalar(fem.form(one * self._ds(b["patch_names"][i])))
+            a = self.comm.allreduce(a_loc, op=MPI.SUM)
+            if a <= 0:
+                raise ValueError(f"bundle {b['name']!r}: patch {i} has zero area "
+                                 "(partition too fine for the mesh?)")
+            areas.append(float(a))
+        b["areas"] = areas
+        b["area_consts"] = [fem.Constant(msh, _SCALAR(a)) for a in areas]
+
+    # ------------------------------------------------------------------ #
+    def _locate_dofs(self, name, surface):
+        fm = self.fmesh
+        V = self._V[name]
+        facets = fm.surface_facets(surface)
+        spec = self._fields[name]
+        if spec.region is None:
+            return fem.locate_dofs_topological(V, fm.fdim, facets)
+        # restricted field: match dof coordinates against the surface geometry
+        from scipy.spatial import cKDTree
+        geom = dmesh.entities_to_geometry(self.mesh, fm.fdim, facets)
+        pts = self.mesh.geometry.x[geom.reshape(-1)] if geom.size else np.zeros((0, 3))
+        if spec.element[1] > 1 if isinstance(spec.element, tuple) else False:
+            # add edge midpoints of surface facets for P2
+            gx = self.mesh.geometry.x[geom]
+            extra = []
+            k = gx.shape[1]
+            for a, c in itertools.combinations(range(k), 2):
+                extra.append(0.5 * (gx[:, a] + gx[:, c]))
+            if extra:
+                pts = np.vstack([pts] + extra)
+        coords = V.tabulate_dof_coordinates()
+        if pts.shape[0] == 0:
+            return np.zeros(0, dtype=np.int32)
+        tree = cKDTree(pts)
+        h = np.ptp(self.mesh.geometry.x, axis=0).max() or 1.0
+        d, _ = tree.query(coords, k=1)
+        return np.flatnonzero(d < 1e-9 * h).astype(np.int32)
+
+    def _build_bcs(self):
+        avail = {"p": self._p, "x": self._x, "model": self}
+        specs = _bind_hook(self.declare_dirichlet, avail, "declare_dirichlet") or []
+        self._bc_specs = []
+        bcs_step, bcs_init = [], []
+        const_to_input = {id(c): i for i, (n, _) in enumerate(self._inputs)
+                          for c in [self._consts[n]]}
+        for entry in specs:
+            field, surface, value = entry
+            if field not in self._V:
+                raise KeyError(f"Dirichlet on unknown field {field!r}")
+            V = self._V[field]
+            dofs = self._locate_dofs(field, surface)
+            dep = None
+            if isinstance(value, fem.Constant):
+                gval = value
+                dep = const_to_input.get(id(value))
+            elif callable(value):
+                g = fem.Function(V)
+                g.interpolate(value)
+                gval = g
+            else:
+                gval = fem.Constant(V.mesh, _SCALAR(float(value)))
+            if isinstance(gval, fem.Function):
+                bc = fem.dirichletbc(gval, dofs)
+            else:
+                bc = fem.dirichletbc(gval, dofs, V)
+            one = fem.Constant(V.mesh, _SCALAR(1.0))
+            zero = fem.Constant(V.mesh, _SCALAR(0.0))
+            rec = {"field": field, "V": V, "dofs": dofs, "bc": bc, "dep": dep,
+                   "value": gval,
+                   "one": fem.dirichletbc(one, dofs, V),
+                   "zero": fem.dirichletbc(zero, dofs, V)}
+            self._bc_specs.append(rec)
+            bcs_step.append(bc)
+            # at dt = 0 a dynamic field is pinned: its rate is 0 on the boundary
+            bcs_init.append(rec["zero"] if self._fields[field].dynamic else bc)
+        self._bcs = {"step": bcs_step, "init": bcs_init}
+
+    def _build_outputs(self):
+        """Outputs: bundle patch averages + user outputs (forms / point probes)."""
+        outs = []      # dict(kind, var, form | probe)
+        for b in self._bundles:
+            u = self._u[b["field"]]
+            ds_b = self._patch_measures[b["name"]]
+            for i, (Tv, Ac) in enumerate(zip(b["T"], b["area_consts"])):
+                outs.append({"name": f"{b['name']}_T_{i}", "var": Tv,
+                             "form": (u / Ac) * ds_b(i)})
+        avail = {"f": _NS(dict(self._u)), "m": self._mview, "dx": self._dx,
+                 "ds": self._ds, "dS": self._dS, "p": self._p, "x": self._x,
+                 "n": self._n, "model": self}
+        user = _bind_hook(self.declare_outputs, avail, "declare_outputs") or {}
+        for name, spec in user.items():
+            if name in self.components:
+                raise ValueError(f"output {name!r} clashes with an existing component")
+            var = Variable(0.0)
+            self.add_component(name, var)
+            self.add_port(name, RealSignal.as_output(self, var, name=name))
+            self._user_output_vars[name] = var
+            if isinstance(spec, PointProbe):
+                outs.append({"name": name, "var": var, "probe": self._make_probe(spec)})
+            else:
+                outs.append({"name": name, "var": var,
+                             "form": self._specialise_regions(spec)})
+        # derivative data per output and mode
+        for o in outs:
+            if "form" in o:
+                o["form_c"] = fem.form(o["form"], entity_maps=self._entity_maps or None)
+                o["dform"] = {}
+                o["linear"] = {}
+                for mode, unk in self._unknowns.items():
+                    row, linear = [], True
+                    for u in unk:
+                        d = _nonempty(ufl.derivative(o["form"], u, ufl.TestFunction(u.function_space)))
+                        if d is not None:
+                            coeffs = d.coefficients()
+                            linear = linear and not any(c in coeffs for c in unk)
+                        row.append(fem.form(d, entity_maps=self._entity_maps or None)
+                                   if d is not None else None)
+                    o["dform"][mode] = row
+                    o["linear"][mode] = linear
+                o["direct"] = {}
+                for j, (iname, _) in enumerate(self._inputs):
+                    d = _diff_form_wrt_constant(o["form"], self._consts[iname])
+                    if d is not None:
+                        o["direct"][j] = fem.form(d, entity_maps=self._entity_maps or None)
+            o["lcache"] = {}
+        self._outputs = outs
+        # derivative of the residual w.r.t. each input constant, per mode
+        self._dF = {}
+        dF_ufl = {}
+        for mode, Fb in self._F.items():
+            cols = {}
+            for j, (iname, _) in enumerate(self._inputs):
+                c = self._consts[iname]
+                blocks = [_diff_form_wrt_constant(Fi, c) for Fi in Fb]
+                if all(bk is None for bk in blocks):
+                    continue
+                blocks = [bk if bk is not None else
+                          fem.Constant(self.mesh, _SCALAR(0.0))
+                          * ufl.TestFunction(self._V[n]) * self._dx_base
+                          for bk, n in zip(blocks, self._field_names)]
+                cols[j] = fem.form(blocks, entity_maps=self._entity_maps or None)
+                dF_ufl[(mode, j)] = blocks
+            self._dF[mode] = cols
+        # dR/du_j vectors that only depend on constants (flux / source inputs)
+        # are cached, keyed by the values of the constants they contain.
+        changing = set(id(f) for f in self._history_functions()) | \
+            set(id(u) for unk in self._unknowns.values() for u in unk)
+        self._dF_static = {}
+        for (mode, j), blocks in dF_ufl.items():
+            coeffs = [c for blk in blocks for c in blk.coefficients()]
+            if any(id(c) in changing for c in coeffs):
+                continue
+            consts = list(dict.fromkeys(c for blk in blocks for c in blk.constants()))
+            self._dF_static[(mode, j)] = consts
+        self._dF_cache = {}
+        self._bc_dep_inputs = {rec["dep"] for rec in self._bc_specs if rec["dep"] is not None}
+        # X_j = A^-1 (-dR/du_j) depends on the state only through the (possibly
+        # lagged) factorised Jacobian, unless dR/du_j itself depends on the
+        # fields.  Such X_j are reused while the factorisation is unchanged;
+        # the cheap dot products with the output rows are always redone.
+        self._X_reusable = {}
+        for mode, Fb in self._F.items():
+            unk = self._unknowns[mode]
+            cols = {}
+            for j, (iname, _) in enumerate(self._inputs):
+                c = self._consts[iname]
+                dep = False
+                for Fi in Fb:
+                    d = _diff_form_wrt_constant(Fi, c)
+                    if d is not None and any(u in d.coefficients() for u in unk):
+                        dep = True
+                cols[j] = not dep
+            self._X_reusable[mode] = cols
+
+    def _make_probe(self, probe: PointProbe):
+        name = None
+        for n, u in self._u.items():
+            if probe.field is u:
+                name = n
+        if name is None:
+            raise ValueError("PointProbe.field must be one of the model fields (f.<name>)")
+        if self._fields[name].region is not None:
+            raise NotImplementedError("point probes on region-restricted fields")
+        msh, V = self.mesh, self._V[name]
+        pt = np.zeros(3)
+        pt[:probe.point.size] = probe.point
+        tree = dolfinx.geometry.bb_tree(msh, msh.topology.dim)
+        cand = dolfinx.geometry.compute_collisions_points(tree, pt.reshape(1, 3))
+        cells = dolfinx.geometry.compute_colliding_cells(msh, cand, pt.reshape(1, 3)).links(0)
+        n_owned = msh.topology.index_map(msh.topology.dim).size_local
+        cells = [c for c in cells if c < n_owned]
+        mine = len(cells) > 0
+        owner = self.comm.allreduce(self.comm.rank if mine else self.comm.size, op=MPI.MIN)
+        if owner == self.comm.size:
+            raise ValueError(f"point probe {probe.point} lies outside the mesh")
+        rec = {"field": name, "owner": owner, "point": pt}
+        if self.comm.rank == owner:
+            cell = int(cells[0])
+            geom = msh.geometry.x[msh.geometry.dofmaps[0][cell]]
+            X = msh.geometry.cmaps[0].pull_back(pt.reshape(1, 3)[:, :msh.geometry.dim],
+                                            geom[:, :msh.geometry.dim])
+            phi = V.element.basix_element.tabulate(0, X)[0, 0, :, 0]
+            rec["dofs"] = V.dofmap.cell_dofs(cell).copy()
+            rec["phi"] = phi.copy()
+        return rec
+
+    # ================================================================== #
+    # hydrogen side: rows
+    # ================================================================== #
+    def declare_equations(self):
+        in_syms = [comp.symbol for _, comp in self._inputs]
+        t_syms = list(Model.t_symbols)
+        args = in_syms + t_syms
+        first = self._outputs[0]["var"].symbol.name if self._outputs else f"fem{self._uid}"
+        prefix = f"FEM_{first}"
+        self._fem_modules.clear()
+        if not self._outputs:
+            return []
+        classes = build_output_functions(self, prefix, len(self._outputs), len(args),
+                                         len(in_syms), self._fem_modules)
+        self._out_classes = list(classes)
+        return [o["var"].symbol - cls(*args) for o, cls in zip(self._outputs, classes)]
+
+    # ================================================================== #
+    # numerics
+    # ================================================================== #
+    def _set_args(self, args):
+        n_in = len(self._inputs)
+        for (name, _), val in zip(self._inputs, args[:n_in]):
+            self._consts[name].value = val
+        for k, val in zip(_T_BLOCK, args[n_in:]):
+            self._tconst[k].value = val
+
+    def _solve(self, args):
+        if self._coupling == "monolithic":
+            return self._mono_eval(args)
+        key = tuple(float(a) for a in args)
+        if self._memo is not None and self._memo["key"] == key:
+            return self._memo
+        if self._affine:
+            return self._affine_eval(key)
+        return self._solve_real(key)
+
+    def _solve_real(self, key):
+        self._set_args(key)
+        n_in = len(self._inputs)
+        self._last_tblock = key[n_in:]
+        dt = key[n_in + 2]
+        # dt == 0 is hydrogen's consistency solve: pin dynamic fields, solve
+        # their rates.  A purely algebraic model has no "init" problem.
+        mode = "init" if (dt == 0.0 and "init" in self._problems) else "step"
+        prob = self._problems[mode]
+        snes = prob.solver
+        jkey = (mode,) + key[n_in + 2:]
+        self._cur_jkey = jkey
+        if self._jac_policy != "newton" and (
+                self._jac_valid.get(mode) != jkey or
+                (self._jac_policy == "step" and self._jac_step.get(mode) != self._step_counter)):
+            self._jac_want[mode] = True
+            self._jac_step[mode] = self._step_counter
+        if mode == "init":
+            self._impose_init_bc_values()
+        _t0 = time.perf_counter()
+        try:
+            prob.solve()
+        except Exception as exc:  # noqa: BLE001
+            raise NewtonConvergenceFailure(np.inf, 0, 0, 0.0) from exc
+        reason = snes.getConvergedReason()
+        if reason <= 0:
+            raise NewtonConvergenceFailure(np.inf, snes.getIterationNumber(),
+                                           snes.getTolerances()[3], snes.getTolerances()[0])
+        st = self.stats
+        st["solves"] += 1
+        st["newton_its"] += snes.getIterationNumber()
+        st["t_solve"] += time.perf_counter() - _t0
+        _t0 = time.perf_counter()
+        out = self._eval_outputs()
+        st["t_outputs"] += time.perf_counter() - _t0
+        self._memo = {"key": key, "mode": mode, "jkey": jkey, "out": out, "S": {}}
+        return self._memo
+
+    def _base_key(self, key):
+        n_in = len(self._inputs)
+        var = set(self._variable_input_idx())
+        pars = tuple(v for j, v in enumerate(key[:n_in]) if j not in var)
+        return (pars, tuple(key[n_in:]), self._hist_version)
+
+    def _affine_eval(self, key):
+        """Exact affine update from the current base (no field solve)."""
+        bk = self._base_key(key)
+        base = self._base
+        if base is None or base["bk"] != bk:
+            # new base: real solve + all variable-input Schur columns
+            self._base = None
+            entry = self._solve_real(key)
+            X = {}
+            for j in self._variable_input_idx():
+                col, Xj = self._schur_column(entry, j, keep_X=True)
+                entry["S"][j] = col
+                X[j] = Xj
+            self._base = {"bk": bk, "key": key, "out": entry["out"].copy(),
+                          "S": dict(entry["S"]), "X": X,
+                          "x": [u.x.array.copy() for u in self._unknowns[entry["mode"]]],
+                          "mode": entry["mode"], "jkey": entry["jkey"]}
+            return entry
+        n_in = len(self._inputs)
+        du = {j: key[j] - base["key"][j] for j in base["X"]}
+        out = base["out"].copy()
+        for j, d in du.items():
+            if d != 0.0:
+                out += base["S"][j] * d
+        # move the fields to x0 + sum_j X_j du_j (exact for affine problems)
+        prob = self._problems[base["mode"]]
+        xv = prob.x
+        unknowns = self._unknowns[base["mode"]]
+        for u, x0 in zip(unknowns, base["x"]):
+            u.x.array[:] = x0
+        fpetsc.assign(unknowns, xv)
+        for j, d in du.items():
+            if d != 0.0:
+                xv.axpy(d, base["X"][j])
+        xv.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+        fpetsc.assign(xv, unknowns)
+        self._set_args(key)
+        self._last_tblock = key[n_in:]
+        self.stats["affine_updates"] += 1
+        self._memo = {"key": key, "mode": base["mode"], "jkey": base["jkey"],
+                      "out": out, "S": dict(base["S"])}
+        return self._memo
+
+    def _impose_init_bc_values(self):
+        """At dt = 0 a pinned dynamic field takes its Dirichlet values directly."""
+        for rec in self._bc_specs:
+            if not self._fields[rec["field"]].dynamic:
+                continue
+            u = self._u[rec["field"]]
+            val = rec["value"]
+            if isinstance(val, fem.Function):
+                u.x.array[rec["dofs"]] = val.x.array[rec["dofs"]]
+            else:
+                u.x.array[rec["dofs"]] = float(val.value)
+
+    def _eval_outputs(self):
+        vals = np.empty(len(self._outputs))
+        for i, o in enumerate(self._outputs):
+            if "form" in o:
+                vals[i] = self.comm.allreduce(fem.assemble_scalar(o["form_c"]), op=MPI.SUM)
+            else:
+                pr = o["probe"]
+                v = 0.0
+                if self.comm.rank == pr["owner"]:
+                    v = float(self._u[pr["field"]].x.array[pr["dofs"]] @ pr["phi"])
+                vals[i] = self.comm.bcast(v, root=pr["owner"])
+        return self.comm.bcast(vals, root=0)
+
+    def _output_row(self, o, mode, prob, entry=None):
+        """L row of output ``o`` as a PETSc vector in the problem's block layout.
+
+        Linear rows are cached for good; state-dependent rows once per solve
+        (in ``entry``)."""
+        cache = o["lcache"]
+        if mode in cache:
+            return cache[mode]
+        if entry is not None:
+            rows = entry.setdefault("rows", {})
+            if id(o) in rows:
+                return rows[id(o)]
+        vec = prob.x.duplicate()
+        vec.setAttr("_blocks", prob.x.getAttr("_blocks"))
+        arrays = [fem.Function(u.function_space) for u in self._unknowns[mode]]
+        if "form" in o:
+            for fn, df in zip(arrays, o["dform"][mode]):
+                if df is None:
+                    continue
+                fn.x.array[:] = 0.0
+                fem.assemble_vector(fn.x.array, df)
+                fn.x.scatter_reverse(dolfinx.la.InsertMode.add)
+                fn.x.scatter_forward()
+            linear = o["linear"][mode]
+        else:
+            pr = o["probe"]
+            k = self._field_names.index(pr["field"])
+            unknown_is_field = self._unknowns[mode][k] is self._u[pr["field"]]
+            if unknown_is_field and self.comm.rank == pr["owner"]:
+                arrays[k].x.array[pr["dofs"]] += pr["phi"]
+            arrays[k].x.scatter_reverse(dolfinx.la.InsertMode.add)
+            arrays[k].x.scatter_forward()
+            linear = True
+        fpetsc.assign(arrays, vec)
+        if linear:
+            cache[mode] = vec
+        elif entry is not None:
+            entry["rows"][id(o)] = vec
+        return vec
+
+    def _ensure_operator(self, mode, prob, jkey):
+        """Make sure the KSP holds a Jacobian (possibly lagged) for ``mode``."""
+        if self._jac_valid.get(mode) == jkey:
+            return
+        self._cur_jkey = jkey
+        self._jac_assemble[mode](prob.x)
+        P = prob.P_mat if prob.P_mat is not None else prob.A
+        prob.solver.getKSP().setOperators(prob.A, P)
+
+    def _schur_column(self, entry, j, keep_X=False):
+        mode = entry["mode"]
+        prob = self._problems[mode]
+        self._ensure_operator(mode, prob, entry["jkey"])
+        rhs = prob.b.duplicate()
+        rhs.setAttr("_blocks", prob.b.getAttr("_blocks"))
+        rhs.zeroEntries()
+        form = self._dF[mode].get(j)
+        if form is not None:
+            static = self._dF_static.get((mode, j))
+            ck = None
+            if static is not None:
+                ck = (mode, j, tuple(np.asarray(c.value).tobytes() for c in static))
+                cached = self._dF_cache.get(ck)
+            if ck is not None and cached is not None:
+                cached.copy(rhs)
+            else:
+                fpetsc.assemble_vector(rhs, form)
+                rhs.scale(-1.0)
+                if ck is not None:
+                    if len(self._dF_cache) > 4 * max(1, len(self._inputs)):
+                        for v in self._dF_cache.values():
+                            v.destroy()
+                        self._dF_cache.clear()
+                    keep = rhs.duplicate()
+                    rhs.copy(keep)
+                    keep.setAttr("_blocks", rhs.getAttr("_blocks"))
+                    self._dF_cache[ck] = keep
+        # Dirichlet direction: bc values that depend on input j move by +1
+        dir_bcs = [rec["one"] if (rec["dep"] == j and mode == "step") or
+                   (rec["dep"] == j and not self._fields[rec["field"]].dynamic)
+                   else rec["zero"] for rec in self._bc_specs]
+        if dir_bcs:
+            from dolfinx.fem import bcs_by_block, extract_function_spaces
+            J = self._compiled_J[mode]
+            bcs1 = bcs_by_block(extract_function_spaces(J, 1), dir_bcs)
+            fpetsc.apply_lifting(rhs, J, bcs=bcs1, alpha=1.0)
+        rhs.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+        if dir_bcs:
+            bcs0 = bcs_by_block(extract_function_spaces(self._compiled_F[mode]), dir_bcs)
+            fpetsc.set_bc(rhs, bcs0)
+        rhs.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+        X = prob.x.duplicate()
+        prob.solver.getKSP().solve(rhs, X)
+        rhs.destroy()
+        col = self._schur_dots(entry, j, X)
+        if keep_X:
+            return col, X
+        X.destroy()
+        return col
+
+    def _schur_dots(self, entry, j, X):
+        """``dOut_o/du_j = L_o . X_j + dJ_o/du_j`` for every output."""
+        mode = entry["mode"]
+        prob = self._problems[mode]
+        col = np.empty(len(self._outputs))
+        for i, o in enumerate(self._outputs):
+            val = X.dot(self._output_row(o, mode, prob, entry))
+            dform = o.get("direct", {}).get(j) if "form" in o else None
+            if dform is not None:
+                val += self.comm.allreduce(fem.assemble_scalar(dform), op=MPI.SUM)
+            col[i] = val
+        return self.comm.bcast(col, root=0)
+
+    # called from the lambdified residual / Jacobian ------------------- #
+    def output_value(self, o, args):
+        return self._solve(args)["out"][o]
+
+    def output_partial(self, o, j, args):
+        entry = self._solve(args)
+        if self._coupling == "monolithic":
+            # only the direct dependence: the field part is the B block
+            d = entry["dpart"]
+            if (o, j) not in d:
+                form = self._outputs[o].get("direct", {}).get(j)
+                d[(o, j)] = (self.comm.allreduce(fem.assemble_scalar(form), op=MPI.SUM)
+                             if form is not None else 0.0)
+            return d[(o, j)]
+        col = entry["S"].get(j)
+        if col is None:
+            mode = entry["mode"]
+            reuse = (self._jac_policy != "newton" and self._X_reusable[mode].get(j, False)
+                     and self._jac_valid.get(mode) == entry["jkey"])
+            ck = (mode, entry["jkey"], self._jac_version, j)
+            _t0 = time.perf_counter()
+            if reuse and ck in self._S_cache:
+                col = self._schur_dots(entry, j, self._S_cache[ck])
+                self.stats["schur_reused"] += 1
+            else:
+                if reuse:
+                    if len(self._S_cache) > 2 * max(1, len(self._inputs)):
+                        for X in self._S_cache.values():
+                            X.destroy()
+                        self._S_cache.clear()
+                    col, X = self._schur_column(entry, j, keep_X=True)
+                    self._S_cache[ck] = X
+                else:
+                    col = self._schur_column(entry, j)
+                self.stats["schur_columns"] += 1
+            self.stats["t_schur"] += time.perf_counter() - _t0
+            entry["S"][j] = col
+        return col[o]
+
+    # ================================================================== #
+    # monolithic coupling (fields inside hydrogen's Newton system)
+    # ================================================================== #
+    def _mode_of(self, args):
+        dt = args[len(self._inputs) + 2]
+        return "init" if (dt == 0.0 and "init" in self._problems) else "step"
+
+    def _mono_eval(self, args):
+        """Outputs at the CURRENT fields (no solve) -- the field unknowns are
+        updated by the coupled Newton step."""
+        key = (tuple(float(a) for a in args), self._xver)
+        memo = self._memo
+        if memo is not None and memo["key"] == key:
+            return memo
+        self._set_args(args)
+        n_in = len(self._inputs)
+        self._last_tblock = tuple(float(a) for a in args[n_in:])
+        _t0 = time.perf_counter()
+        out = self._eval_outputs()
+        self.stats["t_outputs"] += time.perf_counter() - _t0
+        self._memo = {"key": key, "mode": self._mode_of(args), "out": out, "dpart": {}}
+        return self._memo
+
+    def _mono_prepare(self):
+        """Before hydrogen evaluates its residual: set the inputs / time block
+        from the current hydrogen state and pin Dirichlet values at dt = 0."""
+        args = self._root_args()
+        self._set_args(args)
+        mode = self._mode_of(args)
+        if mode == "init":
+            self._impose_init_bc_values()
+            self._xver += 1
+        return args, mode
+
+    def _ext_capture(self, root):
+        """Symbolic pieces of the coupling blocks, taken from hydrogen's reduced
+        system before its AST is released:
+
+        * ``du_j/dy``   inputs as functions of the surviving unknowns,
+        * ``dF_r/dOut_o`` how each residual row depends on each output value.
+        """
+        if self._coupling != "monolithic" or not self._outputs and not self._inputs:
+            return
+        import sympy as _sp
+        from ..numerics import lambdify_compat
+        syms = root.all_improved_symbols_matrix
+        var_col = {v: c for c, v in enumerate(root.improved_vars)}
+        subs = root.improve_subs or {}
+        modules = root._raw_modules
+        u_idx, u_expr = [], []
+        for j, (_, comp) in enumerate(self._inputs):
+            if isinstance(comp, Parameter):
+                continue
+            e = subs.get(comp.symbol, comp.symbol)
+            for sym in sorted(e.free_symbols & set(var_col), key=lambda z: var_col[z]):
+                d = _sp.diff(e, sym)
+                if d != 0:
+                    u_idx.append((j, var_col[sym]))
+                    u_expr.append(d)
+        cls_index = {cls: o for o, cls in enumerate(getattr(self, "_out_classes", []))}
+        w_idx, w_expr = [], []
+        for row, eq in enumerate(root.improved_equations):
+            apps = [a for a in eq.atoms(_sp.Function) if type(a) in cls_index]
+            for a in apps:
+                w = _sp.Dummy("w")
+                d = _sp.diff(eq.xreplace({a: w}), w).xreplace({w: a})
+                if d != 0:
+                    w_idx.append((cls_index[type(a)], row))
+                    w_expr.append(d)
+
+        def _lam(exprs):
+            if not exprs:
+                return None
+            return lambdify_compat(syms, _sp.Matrix(exprs), modules=modules, cse=True,
+                                   docstring_limit=-1)
+        self._mono_u = (np.asarray(u_idx, dtype=np.int64).reshape(-1, 2), _lam(u_expr))
+        self._mono_w = (np.asarray(w_idx, dtype=np.int64).reshape(-1, 2), _lam(w_expr))
+        self._mono_n_v = root.n_v
+
+    @staticmethod
+    def _lam_values(spec, vals):
+        idx, fn = spec
+        if fn is None:
+            return idx, np.zeros(0)
+        return idx, np.asarray(fn(*vals), dtype=float).reshape(-1)
+
+    def _local_sparse(self, vec):
+        arr = vec.getArray(readonly=True)
+        nz = np.flatnonzero(arr)
+        return nz.astype(np.int64), arr[nz].copy()
+
+    def _mono_input_column(self, mode, j, prob):
+        """``dR/du_j`` in the problem layout (owned part, sparse), including the
+        Dirichlet rows when the boundary value is input ``j``."""
+        static = self._dF_static.get((mode, j))
+        ck = None
+        if static is not None:
+            ck = (mode, j, tuple(np.asarray(c.value).tobytes() for c in static))
+            hit = self._mono_gcache.get(ck)
+            if hit is not None:
+                return hit
+        elif self._mono_glag.get((mode, j)) is not None and not self._mono_refreshing:
+            return self._mono_glag[(mode, j)]
+        vec = prob.b.duplicate()
+        vec.setAttr("_blocks", prob.b.getAttr("_blocks"))
+        vec.zeroEntries()
+        form = self._dF[mode].get(j)
+        if form is not None:
+            fpetsc.assemble_vector(vec, form)
+        dir_bcs = [rec["one"] if (rec["dep"] == j and (mode == "step" or
+                                                     not self._fields[rec["field"]].dynamic))
+                   else rec["zero"] for rec in self._bc_specs]
+        if dir_bcs:
+            from dolfinx.fem import bcs_by_block, extract_function_spaces
+            J = self._compiled_J[mode]
+            fpetsc.apply_lifting(vec, J, bcs=bcs_by_block(extract_function_spaces(J, 1),
+                                                          dir_bcs), alpha=-1.0)
+        vec.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+        if dir_bcs:
+            from dolfinx.fem import bcs_by_block, extract_function_spaces
+            fpetsc.set_bc(vec, bcs_by_block(extract_function_spaces(self._compiled_F[mode]),
+                                            dir_bcs), alpha=-1.0)
+        col = self._local_sparse(vec)
+        vec.destroy()
+        if ck is not None:
+            self._mono_gcache[ck] = col
+        else:
+            self._mono_glag[(mode, j)] = col
+        return col
+
+    def _mono_output_row(self, mode, o, prob):
+        out = self._outputs[o]
+        key = (mode, o)
+        if key in self._mono_lcache:
+            return self._mono_lcache[key]
+        if key in self._mono_rows and not self._mono_refreshing:
+            return self._mono_rows[key]
+        vec = self._output_row(out, mode, prob, entry={})
+        row = self._local_sparse(vec)
+        if mode in out["lcache"]:
+            self._mono_lcache[key] = row
+        else:
+            vec.destroy()
+            self._mono_rows[key] = row
+        return row
+
+    def _mono_linearise(self, vals):
+        """Field residual, Jacobian (per the reuse policy) and the coupling
+        blocks at the current state."""
+        args = self._root_args()
+        self._set_args(args)
+        n_in = len(self._inputs)
+        self._last_tblock = tuple(float(a) for a in args[n_in:])
+        mode = self._mode_of(args)
+        prob = self._problems[mode]
+        unknowns = self._unknowns[mode]
+        fpetsc.assign(unknowns, prob.x)
+        prob.x.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+        jkey = (mode,) + tuple(float(a) for a in args[n_in + 2:])
+        pol = self._jac_policy
+        refreshed = (pol == "newton" or self._jac_valid.get(mode) != jkey
+                     or (pol == "step" and self._jac_step.get(mode) != self._step_counter))
+        st = self.stats
+        _t0 = time.perf_counter()
+        prob.solver.computeFunction(prob.x, prob.b)
+        st["residuals"] += 1
+        st["t_residual"] += time.perf_counter() - _t0
+        if refreshed:
+            self._cur_jkey = jkey
+            self._jac_assemble[mode](prob.x)
+            self._jac_step[mode] = self._step_counter
+        self._mono_refreshing = refreshed
+        n_loc, N = prob.x.getLocalSize(), prob.x.getSize()
+        n_v = self._mono_n_v
+        # C = sum_j G_j du_j/dy
+        uidx, uval = self._lam_values(self._mono_u, vals)
+        C = sps.csr_matrix((n_loc, n_v))
+        if uidx.size:
+            js = np.unique(uidx[:, 0])
+            jpos = {j: k for k, j in enumerate(js)}
+            rows, cols, data = [], [], []
+            for j in js:
+                r_, d_ = self._mono_input_column(mode, int(j), prob)
+                rows.append(r_)
+                cols.append(np.full(r_.size, jpos[j], dtype=np.int64))
+                data.append(d_)
+            G = sps.csc_matrix((np.concatenate(data), (np.concatenate(rows),
+                                                       np.concatenate(cols))),
+                               shape=(n_loc, len(js)))
+            D = sps.csr_matrix((uval, ([jpos[j] for j in uidx[:, 0]], uidx[:, 1])),
+                               shape=(len(js), n_v))
+            C = (G @ D).tocsr()
+        # Bt = sum_o L_o^T dF/dOut_o  (n_loc x n_v)
+        widx, wval = self._lam_values(self._mono_w, vals)
+        Bt = sps.csr_matrix((n_loc, n_v))
+        if widx.size:
+            os_ = np.unique(widx[:, 0])
+            opos = {o: k for k, o in enumerate(os_)}
+            rows, cols, data = [], [], []
+            for o in os_:
+                r_, d_ = self._mono_output_row(mode, int(o), prob)
+                rows.append(r_)
+                cols.append(np.full(r_.size, opos[o], dtype=np.int64))
+                data.append(d_)
+            L = sps.csc_matrix((np.concatenate(data), (np.concatenate(rows),
+                                                       np.concatenate(cols))),
+                               shape=(n_loc, len(os_)))
+            W = sps.csr_matrix((wval, ([opos[o] for o in widx[:, 0]], widx[:, 1])),
+                               shape=(len(os_), n_v))
+            Bt = (L @ W).tocsr()
+        self._mono_mode = mode
+        self._mono_prob = prob
+        self._mono_x0 = prob.x.copy()
+        return {"A": prob.A, "R": prob.b, "C": C, "Bt": Bt, "n_loc": n_loc, "N": N,
+                "refreshed": refreshed}
+
+    def _mono_set_step(self, dx):
+        """Store the field Newton step; return its scaled max-norm."""
+        old = getattr(self, "_mono_dx", None)
+        if old is not None:
+            old.destroy()
+        self._mono_dx = dx
+        x0 = self._mono_x0.getArray(readonly=True)
+        d = dx.getArray(readonly=True)
+        atol = min(f.atol for f in self._fields.values())
+        loc = float(np.max(np.abs(d) / np.maximum(np.abs(x0), atol))) if d.size else 0.0
+        return self.comm.allreduce(loc, op=MPI.MAX)
+
+    def _mono_apply(self, lam):
+        """Fields := x0 - lam * dx."""
+        prob = self._mono_prob
+        x = prob.x
+        self._mono_x0.copy(x)
+        x.axpy(-lam, self._mono_dx)
+        x.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+        fpetsc.assign(x, self._unknowns[self._mono_mode])
+        self._xver += 1
+        self._memo = None
+
+    # ================================================================== #
+    # time-history management (hooks called by hydrogen's Model)
+    # ================================================================== #
+    def _apply_initial(self):
+        for name, spec in self._fields.items():
+            u = self._u[name]
+            init = spec.initial
+            if isinstance(init, str):
+                init = float(self.components[init].value)
+            if callable(init):
+                u.interpolate(init)
+            else:
+                u.x.array[:] = float(init)
+            if spec.dynamic:
+                self._uprev[name].x.array[:] = u.x.array
+                self._udotprev[name].x.array[:] = 0.0
+                self._W[name].x.array[:] = 0.0
+        for q in self._qexprs:
+            q["prev"].interpolate(q["expr_c"])
+            q["rate_prev"].x.array[:] = 0.0
+        self._memo = None
+        self._xver += 1
+        self._last_tblock = None
+        self._hist_version = 0
+        self._base = None
+        self._jac_step = {}
+        self._jac_valid = {}
+        self._jac_want = {}
+        self._cur_jkey = None
+        self._jac_version = getattr(self, "_jac_version", 0) + 1
+        for X in getattr(self, "_S_cache", {}).values():
+            X.destroy()
+        self._S_cache = {}
+        self._step_counter = 0
+        self._mono_gcache, self._mono_glag = {}, {}
+        self._mono_lcache, self._mono_rows = {}, {}
+        self._mono_refreshing = True
+
+    def _invalidate_base(self):
+        self._hist_version = getattr(self, "_hist_version", 0) + 1
+        base = getattr(self, "_base", None)
+        if base is not None:
+            for X in base["X"].values():
+                X.destroy()
+        self._base = None
+
+    def _ext_lambdify_modules(self):
+        return self._fem_modules
+
+    def _ext_comm_size(self):
+        return self.comm.size
+
+    def _ext_bind(self, root):
+        self._root = root
+        raw_vars = list(root.raw_vars_references)
+        raw_params = list(root.raw_param_references)
+        var_idx = {id(v): i for i, v in enumerate(raw_vars)}
+        par_idx = {id(p): i for i, p in enumerate(raw_params)}
+        self._arg_src = []
+        for name, comp in self._inputs:
+            if isinstance(comp, Parameter):
+                self._arg_src.append(("p", par_idx[id(comp)]))
+            else:
+                self._arg_src.append(("v", var_idx[id(comp)]))
+        if self._coupling == "monolithic" and getattr(root, "_ext_newton", None) is None:
+            from .monolithic import MonolithicCoupler
+            blocks = [b for b in root._ext_blocks_list
+                      if getattr(b, "_coupling", None) == "monolithic"]
+            root._ext_newton = MonolithicCoupler(root, blocks)
+
+    def _root_args(self):
+        root = self._root
+        need_raw = any(k == "v" for k, _ in self._arg_src)
+        raw = np.asarray(root.lambdified_raw_vars(*root.values)).reshape(-1) if need_raw else None
+        params = root.get_param_values()
+        args = []
+        for kind, i in self._arg_src:
+            args.append(float(raw[i]) if kind == "v" else float(params[i]))
+        base = 2 * root.n_v + root.n_p
+        args.extend(float(v) for v in root.values[base:base + len(_T_BLOCK)])
+        return args
+
+    def _ext_reset(self):
+        self._apply_initial()
+
+    def _ext_commit(self, record=True):
+        """Advance the field history to the state hydrogen just accepted.
+
+        The interface inputs come from hydrogen's accepted state; the time /
+        scheme values come from the last FEM solve, because a stepper may
+        already have reset the scheme coefficients (TR-BDF2 restores
+        Crank-Nicolson before ``next_step``)."""
+        args = self._root_args()
+        last = getattr(self, "_last_tblock", None)
+        if last is not None:
+            args[len(self._inputs):] = list(last)
+        entry = self._solve(args)
+        tc = {k: float(c.value) for k, c in self._tconst.items()}
+        if entry["mode"] == "init":
+            for name in self._W:
+                self._udotprev[name].x.array[:] = self._W[name].x.array
+                self._uprev[name].x.array[:] = self._u[name].x.array
+            for q in self._qexprs:
+                q["prev"].interpolate(q["expr_c"])
+                if q["chain_c"] is not None:
+                    q["rate_prev"].interpolate(q["chain_c"])
+                else:
+                    q["rate_prev"].x.array[:] = 0.0
+        else:
+            dt, p0, p1, a, b = tc["dt"], tc["sch_p0"], tc["sch_p1"], tc["sch_a"], tc["sch_b"]
+            for name in self._uprev:
+                u = self._u[name].x.array
+                rate = (u - p0 * self._uprev[name].x.array
+                        - (p1 + dt * b) * self._udotprev[name].x.array) / (dt * a)
+                self._udotprev[name].x.array[:] = rate
+                self._uprev[name].x.array[:] = u
+            for q in self._qexprs:
+                H = fem.Function(q["Q"])
+                H.interpolate(q["expr_c"])
+                rate = (H.x.array - p0 * q["prev"].x.array
+                        - (p1 + dt * b) * q["rate_prev"].x.array) / (dt * a)
+                q["rate_prev"].x.array[:] = rate
+                q["prev"].x.array[:] = H.x.array
+        self._memo = None
+        self._invalidate_base()
+        self._step_counter += 1
+        if record and self._store is not None:
+            self._store.maybe_write(tc["t"], len(self._root.record["time"]) - 1)
+
+    def _ext_fold(self, c2, c1):
+        """TR-BDF2 stage 2: prev := c2 * x_n + c1 * x_gamma (x_gamma = current).
+
+        Called while hydrogen still holds the stage-1 (trapezoidal) time and
+        scheme values, so the re-solve below reproduces ``x_gamma`` exactly.
+        Also keeps ``x_n``, ``f_n`` and ``f_gamma`` for the embedded estimate.
+        """
+        self._solve(self._root_args())
+        tc = {k: float(c.value) for k, c in self._tconst.items()}
+        dt, p0, p1, a, b = tc["dt"], tc["sch_p0"], tc["sch_p1"], tc["sch_a"], tc["sch_b"]
+        self._trbdf2 = {}
+        for name in self._uprev:
+            x_n = self._uprev[name].x.array.copy()
+            f_n = self._udotprev[name].x.array.copy()
+            x_g = self._u[name].x.array.copy()
+            f_g = (x_g - p0 * x_n - (p1 + dt * b) * f_n) / (dt * a)
+            self._trbdf2[name] = (x_n, f_n, f_g)
+            self._uprev[name].x.array[:] = c2 * x_n + c1 * x_g
+        for q in self._qexprs:
+            H = fem.Function(q["Q"])
+            H.interpolate(q["expr_c"])
+            q["prev"].x.array[:] = c2 * q["prev"].x.array + c1 * H.x.array
+        self._memo = None
+        self._invalidate_base()
+
+    def _ext_predictor_error(self, dt):
+        """``max |x - (x_prev + dt * xdot_prev)| / scale`` over the field DOFs
+        (hydrogen's predictor-corrector metric)."""
+        self._solve(self._root_args())
+        err = 0.0
+        for name in self._uprev:
+            x = self._u[name].x.array
+            x_n = self._uprev[name].x.array
+            pred = x_n + dt * self._udotprev[name].x.array
+            scale = np.maximum(np.maximum(np.abs(x_n), np.abs(x)), self._fields[name].atol)
+            n_own = self._V[name].dofmap.index_map.size_local * self._V[name].dofmap.index_map_bs
+            if n_own:
+                err = max(err, float(np.max(np.abs(x[:n_own] - pred[:n_own]) / scale[:n_own])))
+        return self.comm.allreduce(err, op=MPI.MAX)
+
+    def _ext_trbdf2_error(self, dt):
+        """Embedded TR-BDF2 error (max-norm, scaled like hydrogen's) on the field DOFs."""
+        from ..model import (_TRBDF2_D, _TRBDF2_E0, _TRBDF2_E1, _TRBDF2_E2,
+                             _TRBDF2_K)
+        data = getattr(self, "_trbdf2", None)
+        if not data:
+            return 0.0
+        self._solve(self._root_args())
+        err = 0.0
+        for name, (x_n, f_n, f_g) in data.items():
+            x = self._u[name].x.array
+            f_np1 = (x - self._uprev[name].x.array) / (_TRBDF2_D * dt)
+            est = _TRBDF2_K * dt * (_TRBDF2_E0 * f_n + _TRBDF2_E1 * f_g + _TRBDF2_E2 * f_np1)
+            scale = np.maximum(np.maximum(np.abs(x_n), np.abs(x)), self._fields[name].atol)
+            n_own = self._V[name].dofmap.index_map.size_local * self._V[name].dofmap.index_map_bs
+            if n_own:
+                err = max(err, float(np.max(np.abs(est[:n_own]) / scale[:n_own])))
+        self._trbdf2 = None
+        return self.comm.allreduce(err, op=MPI.MAX)
+
+    def _history_functions(self):
+        fns = list(self._u.values()) + list(self._uprev.values()) + \
+            list(self._udotprev.values()) + list(self._W.values())
+        for q in self._qexprs:
+            fns += [q["prev"], q["rate_prev"]]
+        return fns
+
+    def _ext_snapshot(self):
+        return [fn.x.array.copy() for fn in self._history_functions()] + [self._step_counter]
+
+    def _ext_restore(self, snap):
+        *arrays, counter = snap
+        for fn, arr in zip(self._history_functions(), arrays):
+            fn.x.array[:] = arr
+        self._step_counter = counter
+        self._memo = None
+        self._xver += 1
+        self._invalidate_base()
+
+    # ================================================================== #
+    # convenience
+    # ================================================================== #
+    def reset_stats(self):
+        """Zero the solver counters in ``self.stats``."""
+        self.stats = {"solves": 0, "affine_updates": 0, "newton_its": 0, "jacobians": 0,
+                      "schur_columns": 0, "schur_reused": 0, "residuals": 0,
+                      "t_solve": 0.0, "t_jacobian": 0.0, "t_schur": 0.0, "t_outputs": 0.0,
+                      "t_residual": 0.0}
+        root = getattr(self, "_root", None)
+        coupler = getattr(root, "_ext_newton", None) if root is not None else None
+        if coupler is not None:
+            for k in coupler.stats:
+                coupler.stats[k] = 0 if isinstance(coupler.stats[k], int) else 0.0
+
+    def stats_summary(self) -> str:
+        s = self.stats
+        n_dofs = sum(V.dofmap.index_map.size_global * V.dofmap.index_map_bs
+                     for V in self._V.values())
+        if self._coupling == "monolithic":
+            c = self._root._ext_newton.stats if self._root is not None else {}
+            return (f"{type(self).__name__}: {n_dofs} DOFs, {len(self._inputs)} inputs, "
+                    f"{len(self._outputs)} outputs, monolithic/{self._linear_solver} | "
+                    f"coupled Newton its {c.get('iterations', 0)}, factorisations "
+                    f"{c.get('factorisations', 0)}, KSP its {c.get('ksp_its', 0)} | "
+                    f"residuals {s['residuals']} {s['t_residual']:.2f}s, Jacobians "
+                    f"{s['jacobians']} {s['t_jacobian']:.2f}s, outputs {s['t_outputs']:.2f}s, "
+                    f"1-D {c.get('t_1d', 0.0):.2f}s, build {c.get('t_build', 0.0):.2f}s, "
+                    f"linear solve {c.get('t_solve', 0.0):.2f}s")
+        return (f"{type(self).__name__}: {n_dofs} DOFs, {len(self._inputs)} inputs, "
+                f"{len(self._outputs)} outputs{' (affine)' if self._affine else ''} | "
+                f"solves {s['solves']}, affine updates {s['affine_updates']} (newton its "
+                f"{s['newton_its']}, {s['t_solve']:.2f}s incl. {s['jacobians']} Jacobian "
+                f"assemblies {s['t_jacobian']:.2f}s) | Schur columns {s['schur_columns']} "
+                f"(+{s['schur_reused']} reused) "
+                f"{s['t_schur']:.2f}s | outputs {s['t_outputs']:.2f}s")
+
+    @property
+    def fields(self):
+        """``{name: dolfinx Function}`` -- the current field values."""
+        return dict(self._u)
+
+    def field_values(self, name):
+        return self._u[name]
+
+    def energy(self, expr, region=None):
+        """Assemble a scalar functional (collective) e.g. stored heat."""
+        return self.comm.allreduce(
+            fem.assemble_scalar(fem.form(self._specialise_regions(expr * self._dx(region)),
+                                         entity_maps=self._entity_maps or None)),
+            op=MPI.SUM)
+
+    def attach_field_store(self, store):
+        self._store = store
+        store.bind(self)
+        return store
+
+

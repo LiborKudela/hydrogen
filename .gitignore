@@ -6,3 +6,4 @@ hydrogen.egg-info/
 site/
 .venv/*
 venv/*
+.pixi/
