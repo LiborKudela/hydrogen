@@ -27,7 +27,24 @@ from mpi4py import MPI
 import dolfinx
 from dolfinx import mesh as dmesh
 
-__all__ = ["FEMMesh"]
+__all__ = ["FEMMesh", "release_heap"]
+
+
+def release_heap() -> None:
+    """Hand freed heap pages back to the OS (glibc ``malloc_trim``).
+
+    Mesh generators free their working memory into the process heap, which
+    glibc keeps mapped: after ``gmsh.finalize()`` the generating rank stays
+    ~170 MB (512 bore couplings) above the others until later allocations
+    happen to reuse it.  Trimming makes that drop immediate, so the meshing
+    spike does not stack on top of the FEM/1-D build.  No-op where glibc
+    is not available.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
 
 
 def _meshtags_from(msh, dim, entities, values):

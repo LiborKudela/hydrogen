@@ -103,3 +103,30 @@ def test_mpi_quasi_steady_pipe_matches_serial_nested(solver):
     assert par["steps"] == ref["steps"]
     assert par["Q_loss"] == pytest.approx(ref["Q_loss"], rel=1e-6)
     assert par["T"] == pytest.approx(ref["T"], rel=1e-8)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("solver", ["direct", "krylov"])
+def test_mpi_distributed_1d_matches_serial(solver):
+    """Several pipes, 1-D rows split across ranks (one pipe per rank on 4
+    ranks; pipes cut into contiguous pieces on 3) == serial, same answer."""
+    ref = _run(1, "bores", solver, "0")
+    assert not ref["dist"]
+    for n in (3, 4):
+        par = _run(n, "bores", solver, "1")
+        assert par["dist"]
+        rows = par["rows_local"]
+        assert sum(rows) == len(ref["y"]) and max(rows) - min(rows) <= 1
+        assert par["fallback"] == 0
+        assert par["T_core"] == pytest.approx(ref["T_core"], rel=1e-10)
+        assert np.allclose(par["y"], ref["y"], rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.slow
+def test_mpi_distributed_single_pipe_matches_serial_nested():
+    """One connected 1-D component (a single pipe) split across 4 ranks."""
+    ref = _run(1, "pipe", "nested")
+    par = _run(4, "pipe", "krylov", "dist")
+    assert par["steps"] == ref["steps"]
+    assert par["Q_loss"] == pytest.approx(ref["Q_loss"], rel=1e-6)
+    assert par["T"] == pytest.approx(ref["T"], rel=1e-8)

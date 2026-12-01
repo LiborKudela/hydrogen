@@ -26,13 +26,22 @@ Validation printed at the end: energy balance of the whole run
     E_stored(t) - E_stored(0) = int (P_heat - Q_to_air - Q_loss) dt
 The scheme itself conserves energy (see tests/fem: exact to ~1e-10 with
 Crank-Nicolson); here the right-hand side is a trapezoid over the *accepted*
-TR-BDF2 steps (up to 15 min long, with a sharp kink when the PID leaves its
-power limit), so the check agrees to the accuracy of that quadrature (~1 %).
+steps (up to 15 min long, with a sharp kink when the PID leaves its power
+limit), so the check agrees to the accuracy of that quadrature (~1 %).
 
-The field is coupled monolithically: every Newton iteration of hydrogen solves
-one linear system for the 1-D unknowns and the temperature DOFs together.  Pass
-`SandBattery(jacobian="step", linear_solver="krylov")` for the iterative solver
-(FGMRES + Schur fieldsplit with AMG) -- faster here and the choice for large meshes.
+Solver setup (fastest measured for this model, ~15 s serial / ~8 s on 4 ranks):
+  * the field is coupled monolithically: every Newton iteration of hydrogen
+    solves one linear system for the 1-D unknowns and the temperature DOFs,
+  * ``linear_solver="krylov"``: FGMRES + Schur fieldsplit (AMG on the field) --
+    the choice for large meshes; ``"direct"`` (MUMPS LU) is the alternative,
+  * ``jacobian="adaptive"``: the field Jacobian / preconditioner is rebuilt only
+    when Newton slows down,
+  * ``strategy="predictor_corrector"``: Crank-Nicolson steps with an
+    explicit-predictor error control, one Newton solve per step.  Use
+    ``"tr_bdf2"`` (L-stable, two solves per step) for stiff parts, frequent
+    switching or very long steps, where Crank-Nicolson rings.
+  * ``fast_math=True`` would add ~25 % more speed; it is off because NaN / Inf
+    from a material law could then go unnoticed.
 
 Run (pixi env):  pixi run python tutorials/fem_sand_battery.py
 Parallel:        OMP_NUM_THREADS=1 pixi run mpirun -n 4 python tutorials/fem_sand_battery.py
@@ -189,7 +198,7 @@ class Plant(Model):
                                                   m_flow=M_AIR, D=2 * R_BORE))
         self.add_component("pipe", SegmentedChannel(AIR, D=2 * R_BORE, L=H, epsilon=1e-5,
                                                     z_in=0, z_out=H, N=N_SEG, heat_port=True))
-        self.add_component("battery", SandBattery(jacobian="step"))
+        self.add_component("battery", SandBattery(jacobian="adaptive", linear_solver="krylov"))
         self.add_component("setpoint", Constant(k=T_SET))
         self.add_component("pid", PID(kp=200.0, ki=0.2, limited=True, y_min=0.0,
                                       y_max=P_MAX, y_start=P_MAX))
@@ -218,7 +227,8 @@ def main():
     t_setup = time.time() - t0
 
     t0 = time.time()
-    plant.run(stop_time=STOP, strategy="tr_bdf2", dt=60.0, dt_max=900.0)
+    plant.run(stop_time=STOP, strategy="predictor_corrector", dt=60.0,
+               dt_max=900.0)
     t_run = time.time() - t0
 
     t = np.asarray(plant.record["time"])

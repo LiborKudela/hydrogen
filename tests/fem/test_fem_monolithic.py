@@ -84,3 +84,95 @@ def test_fully_static_coupled_solve_and_sweep(solver):
     q2 = v2[mp.N_SEG:2 * mp.N_SEG].sum()
     assert v2[-1] == pytest.approx(q2, rel=1e-8)
     assert q2 > q_solid * 1.05                                # more flow -> more heat
+
+
+# --------------------------------------------------------------------------- #
+# Krylov: ILU -> MUMPS fallback for the 1-D Schur block, and recovery
+# --------------------------------------------------------------------------- #
+def _steps(m, n, dt=20.0):
+    for _ in range(n):
+        m.solve_dae_step(dt, raise_on_no_convergence=True)
+        m.next_step()
+
+
+def _force_ilu_failures(coupler, at_steps):
+    """Make the first linear solve of each step in ``at_steps`` fail while
+    ILU is active (a transient failure: KSP reports a non-PC reason)."""
+    real = coupler._solve
+    pending = set(at_steps)
+    log = []
+
+    def solve(ksp, M, rhs, sol, refresh):
+        step = coupler._step_now()
+        if step in pending and not coupler._sys_fallback:
+            pending.discard(step)
+            log.append(step)
+            return False
+        return real(ksp, M, rhs, sol, refresh)
+
+    coupler._solve = solve
+    return log
+
+
+def test_krylov_ilu_fallback_recovers_after_backoff():
+    from hydrogen.fem import monolithic as mono
+    ref = _pipe(linear_solver="krylov")
+    ref.initialise()
+    _steps(ref, 40)
+    assert ref._ext_newton.stats.get("sys_fallback", 0) == 0
+
+    m = _pipe(linear_solver="krylov")
+    m.initialise()
+    c = m._ext_newton
+    # fail in step 2 -> MUMPS for steps 2..11, ILU again from step 12; fail
+    # right after recovering (step 13) -> back-off doubles to 20 -> ILU from 33
+    log = _force_ilu_failures(c, [2, 13])
+    switches = []
+    for _ in range(40):
+        _steps(m, 1)
+        switches.append((c._step_now(), c._sys_fallback))
+    assert log == [2, 13]
+    assert c.stats["sys_fallback"] == 2
+    assert c.stats["sys_recoveries"] == 2
+    assert not c._fb_structural
+    assert c._fb_backoff == 2 * mono._FB_BACKOFF0
+    # (state recorded after each step, i.e. with the counter already advanced)
+    on_mumps = [s for s, fb in switches if fb]
+    assert on_mumps == list(range(3, 13)) + list(range(14, 34))
+    assert not c._sys_fallback
+    # the answer does not depend on which preconditioner was active
+    assert np.allclose(_vals(m, _WATCH), _vals(ref, _WATCH), rtol=1e-7, atol=1e-7)
+
+
+def test_krylov_structural_zero_pivot_stays_on_mumps():
+    """A zero pivot before ILU ever completed a step is structural: no retry."""
+    from petsc4py import PETSc
+    m = _pipe(linear_solver="krylov")
+    m.initialise()
+    c = m._ext_newton
+    c._note_ilu_failure(PETSc.KSP.ConvergedReason.DIVERGED_PCSETUP_FAILED)
+    c._reset_solver()
+    _steps(m, 25)
+    assert c._fb_structural and c._sys_fallback
+    assert c.stats.get("sys_recoveries", 0) == 0
+
+
+def test_row_subset_evaluator_matches_full_evaluation():
+    """`Model.make_row_evaluator` (used to split the 1-D rows across ranks)
+    computes exactly the full evaluator's entries for its rows, nothing else."""
+    m = _pipe(linear_solver="krylov")
+    m.initialise()
+    vals = m.values
+    r_full = np.asarray(m.eval_residuals(m.get_vars_values())).reshape(-1)
+    j_full = np.asarray(m._lambdified_jac_values(*vals)).reshape(-1)
+    n = r_full.size
+    rng = np.random.default_rng(0)
+    rows = np.sort(rng.choice(n, size=n // 3, replace=False))
+    r_sub, j_sub = m.make_row_evaluator(rows)(vals)
+    mask = np.zeros(n, dtype=bool)
+    mask[rows] = True
+    assert np.array_equal(r_sub[mask], r_full[mask])
+    assert not np.any(r_sub[~mask])
+    jmask = mask[np.asarray(m._jac_sparse_rows)]
+    assert np.array_equal(j_sub[jmask], j_full[jmask])
+    assert not np.any(j_sub[~jmask])

@@ -218,6 +218,70 @@ def test_disk_cache_roundtrip(src, tmp_path, monkeypatch):
     assert t1.eval_rho_ph(p0, h0) == t2.eval_rho_ph(p0, h0)
 
 
+def test_pseudo_pure_dome_runs_from_bubble_to_dew_temperature():
+    """CoolProp "Air" is pseudo-pure: bubble and dew temperatures differ
+    (~2.8 K at 1 bar).  Inside the dome T must run from the bubble to the dew
+    temperature (linear in quality), so it is continuous at BOTH saturation
+    lines.  HEOS cannot flash pseudo-pure two-phase states, so the dome is
+    checked against that line, the single-phase sides against HEOS."""
+    src = CoolPropMedium("Air", disable_warnings=True, backend="HEOS")
+    p_rng = (1.0e5, 10.0e5)
+    h_lo = float(src.eval_h_pT(p_rng[1], 70.0))
+    h_hi = float(src.eval_h_pT(p_rng[0], 160.0))
+    tab = TabulatedMedium(src, p_range=p_rng, h_range=(h_lo, h_hi),
+                          n_p=48, n_h=48, cache=False, validate=False)
+    bw = 3 * tab.blend_width                  # just outside the blend bands
+    for p0 in (1.5e5, 6.0e5):
+        Tb = CP.PropsSI("T", "P", p0, "Q", 0, "Air")
+        Td = CP.PropsSI("T", "P", p0, "Q", 1, "Air")
+        hl = CP.PropsSI("H", "P", p0, "Q", 0, "Air")
+        hv = CP.PropsSI("H", "P", p0, "Q", 1, "Air")
+        assert Td - Tb > 1.0                      # the case this test is about
+        # single-phase sides: HEOS
+        for h in (hl - bw, hv + bw):
+            assert tab.eval_T_ph(p0, h) == pytest.approx(
+                float(src.eval_T_ph(p0, h)), abs=0.02), f"p={p0} h={h}"
+        # dome, including next to both lines: bubble -> dew, linear in quality
+        for x in (bw / (hv - hl), 0.25, 0.5, 0.75, 1.0 - bw / (hv - hl)):
+            h = hl + x * (hv - hl)
+            assert tab.eval_T_ph(p0, h) == pytest.approx(
+                Tb + x * (Td - Tb), abs=0.02), f"p={p0} x={x}"
+            assert tab.eval_dT_ph_dh(p0, h) == pytest.approx(
+                (Td - Tb) / (hv - hl), rel=0.02), f"p={p0} x={x}"
+        # no jump at the dew line (the old bubble-only dome jumped by Td - Tb)
+        assert abs(tab.eval_T_ph(p0, hv + 1.0) - tab.eval_T_ph(p0, hv - 1.0)) < 0.01
+
+
+def test_single_temperature_saturation_source_is_pure_fluid(src):
+    """A source reporting only ``T_sat`` (older protocol) still builds; the
+    dome is then isothermal at T_sat."""
+    class OnlyTsat:
+        medium = src.medium
+
+        def __init__(self):
+            # instance attributes: the source's lru-cached evaluators would
+            # bind to this stub if stored on the class
+            for n in dir(src):
+                if n.startswith("eval_"):
+                    setattr(self, n, getattr(src, n))
+
+        def sample_saturation(self, p):
+            sat = src.sample_saturation(p)
+            sat.pop("T_l"); sat.pop("T_v")
+            return sat
+
+    p_rng = (1.0e5, 5.0e5)
+    h_lo = float(src.eval_h_pT(p_rng[1], 66.0))
+    h_hi = float(CP.PropsSI("H", "P", p_rng[0], "Q", 0, "Nitrogen")) + 3e4
+    t = TabulatedMedium(OnlyTsat(), p_range=p_rng, h_range=(h_lo, h_hi),
+                        n_p=24, n_h=24, cache=False, validate=False)
+    p0 = 2.0e5
+    hl = CP.PropsSI("H", "P", p0, "Q", 0, "Nitrogen")
+    assert t.eval_T_ph(p0, hl + 2e4) == pytest.approx(
+        CP.PropsSI("T", "P", p0, "Q", 0, "Nitrogen"), abs=1e-3)
+    assert abs(t.eval_dT_ph_dh(p0, hl + 2e4)) < 1e-9
+
+
 def test_dome_window_requires_saturation_protocol(src):
     class NoSat:
         medium = src.medium

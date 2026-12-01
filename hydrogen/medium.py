@@ -719,8 +719,11 @@ class CoolPropMedium:
 
     def sample_saturation(self, p_array):
         """Saturation-line quantities at each pressure of `p_array` (Q=0/Q=1
-        flashes).  Returns a dict of arrays: ``h_l, h_v, T_sat, rho_l, rho_v,
-        mu_l, mu_v, k_l, k_v, s_l, s_v``.
+        flashes).  Returns a dict of arrays: ``h_l, h_v, T_l, T_v, T_sat,
+        rho_l, rho_v, mu_l, mu_v, k_l, k_v, s_l, s_v``.  ``T_l`` / ``T_v``
+        are the bubble / dew temperatures (equal for a pure fluid, different
+        for pseudo-pure ones such as "Air"); ``T_sat`` is an alias of
+        ``T_l`` kept for older callers.
 
         This is the sampling protocol hook consumed by `TabulatedMedium` when
         its window intersects the two-phase dome.  Pressures at or above the
@@ -736,7 +739,7 @@ class CoolPropMedium:
             # Tabular backends can lack PQ flashes / critical-state queries.
             st = CP.AbstractState("HEOS", self.medium)
         p_crit = st.p_critical()
-        keys = ("h_l", "h_v", "T_sat", "rho_l", "rho_v",
+        keys = ("h_l", "h_v", "T_l", "T_v", "rho_l", "rho_v",
                 "mu_l", "mu_v", "k_l", "k_v", "s_l", "s_v")
         out = {k: np.full(p_array.shape, np.nan) for k in keys}
         for i, p in enumerate(p_array.ravel()):
@@ -747,13 +750,13 @@ class CoolPropMedium:
                 out[f"h_{tag}"].flat[i] = st.hmass()
                 out[f"rho_{tag}"].flat[i] = st.rhomass()
                 out[f"s_{tag}"].flat[i] = st.smass()
-                if tag == "l":
-                    out["T_sat"].flat[i] = st.T()
+                out[f"T_{tag}"].flat[i] = st.T()
                 try:
                     out[f"mu_{tag}"].flat[i] = st.viscosity()
                     out[f"k_{tag}"].flat[i] = st.conductivity()
                 except Exception:
                     pass  # left NaN; interpolated by the table builder
+        out["T_sat"] = out["T_l"]
         return out
 
     # --- introspection helpers --------------------------------------------------------

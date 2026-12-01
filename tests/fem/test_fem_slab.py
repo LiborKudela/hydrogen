@@ -9,6 +9,7 @@ from .models import (AREA, H_ROBIN, K, L, T_HOT, T_INF, RobinPlant, SlabPlant,
                      slab_Q_exact, slab_T_exact)
 
 Q = "SlabPlant.slab.cold_side_Q_0"
+PROBE = "SlabPlant.slab.T_probe"
 
 
 def _plant(**kw):
@@ -41,7 +42,7 @@ def test_adaptive_strategies(strategy):
 
 
 @pytest.mark.parametrize("coupling", ["monolithic", "nested"])
-@pytest.mark.parametrize("policy", ["newton", "step", "frozen"])
+@pytest.mark.parametrize("policy", ["newton", "step", "frozen", "adaptive"])
 def test_jacobian_policies_agree(policy, coupling):
     m = _plant(jacobian=policy, linear=False, coupling=coupling)
     for _ in range(20):
@@ -78,3 +79,23 @@ def test_robin_steady_initialise():
     q_loss = m.state_value("RobinPlant.slab.Q_loss")
     assert q_in == pytest.approx(q_exact, rel=1e-6)
     assert q_loss == pytest.approx(q_in, rel=1e-6)
+
+
+@pytest.mark.parametrize("coupling", ["monolithic", "nested"])
+def test_predictor_and_fast_math_do_not_change_the_answer(coupling):
+    """Starting guesses and compiler flags change the cost, not the solution."""
+    runs = {}
+    for name, kw in (("plain", {"predictor": False}),
+                     ("pred", {}),
+                     ("fast", {"fast_math": True, "jacobian": "adaptive"})):
+        m = _plant(linear=False, coupling=coupling, **kw)
+        m.run(stop_time=20000.0, strategy="tr_bdf2", dt=500.0)
+        runs[name] = m
+    ref = runs["plain"]
+    for name in ("pred", "fast"):
+        m = runs[name]
+        assert len(m.record["time"]) == len(ref.record["time"])
+        assert m.state_value(Q) == pytest.approx(ref.state_value(Q), rel=1e-7)
+        assert m.state_value(PROBE) == pytest.approx(ref.state_value(PROBE), rel=1e-9)
+    assert runs["pred"]["slab"].stats["predictions"] > 0
+    assert runs["plain"]["slab"].stats["predictions"] == 0

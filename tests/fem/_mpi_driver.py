@@ -1,7 +1,8 @@
 """Subprocess driver for the MPI tests (run under mpirun).
 
     python -m tests.fem._mpi_driver slab [solver]  -> prints JSON {Q, probe, steps}
-    python -m tests.fem._mpi_driver pipe <solver|nested> -> CoolProp pipe + FEM wall
+    python -m tests.fem._mpi_driver pipe <solver|nested> [dist] -> CoolProp pipe + FEM wall
+    python -m tests.fem._mpi_driver bores <solver> <dist 0|1> -> 4 bores x 4 segments
     python -m tests.fem._mpi_driver save  <dir>    -> heater rig, checkpoint at 6 steps
     python -m tests.fem._mpi_driver load  <dir>    -> restart, 6 more steps
 """
@@ -31,6 +32,8 @@ def main(argv):
                                 scalar_cache_maxsize=1000)
         kw = {"linear_solver": argv[1]} if len(argv) > 1 and argv[1] != "nested" \
             else {"coupling": "nested"}
+        if len(argv) > 2 and argv[2] == "dist":
+            kw["distribute_1d"] = True
         m = mp.HotGasPipe(**kw)
         m.instantiate(aditional_modules=mp.AIR.modules, max_remove_trival_passes=5,
                       lambda_cache_dir=False)
@@ -39,6 +42,36 @@ def main(argv):
         out = {"T": [m.state_value(f"HotGasPipe.wall.bore_T_{i}") for i in range(mp.N_SEG)],
                "Q_loss": m.state_value("HotGasPipe.wall.Q_loss"),
                "steps": len(m.record["time"])}
+    elif what == "bores":
+        # several pipes (one connected 1-D component each) around one block
+        import contextlib
+        import io
+        import os
+
+        import numpy as np
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "benchmarks"))
+        import fem_scaling as fs
+        with contextlib.redirect_stdout(io.StringIO()):
+            Plant, air = fs.build(4, 4, 0.06, argv[1], "adaptive", False, None, "bicubic")
+            fs_block = Plant.declare_components
+
+            def declare_components(self, _orig=fs_block):
+                _orig(self)
+                self["block"]._distribute_1d = bool(int(argv[2]))
+            Plant.declare_components = declare_components
+            m = Plant()
+            m.instantiate(aditional_modules=air.modules, max_remove_trival_passes=5,
+                          lambda_cache_dir=False)
+            m.initialise()
+            for _ in range(5):
+                m.solve_dae_step(600.0, raise_on_no_convergence=True)
+                m.next_step()
+        c = m._ext_newton
+        out = {"T_core": m.state_value("Plant.block.T_core"),
+               "y": np.asarray(m.get_vars_values(), dtype=float).tolist(),
+               "dist": bool(c._dist),
+               "rows_local": comm.allgather(int(c._n_sys_local)),
+               "fallback": c.stats.get("sys_fallback", 0)}
     elif what == "slab":
         kw = {"linear_solver": argv[1]} if len(argv) > 1 else {}
         m = SlabPlant(n=(24, 3, 3), **kw)

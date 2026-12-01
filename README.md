@@ -288,21 +288,50 @@ class Battery(FEMModel):
   bordered matrix, factorisation kept between Newton iterations and reused as a
   GMRES preconditioner) or `"krylov"` (FGMRES + Schur-complement fieldsplit: AMG
   on the field block, `selfp` Schur preconditioner on the 1-D block -- robust
-  also when an interface flux acts as a Lagrange multiplier).  Override PETSc
-  options with `ksp_options={...}`.
-* **Performance levers**: `jacobian="newton" | "step" | "frozen"` (Jacobian /
-  factorisation reuse), automatic quadrature degree `2p`, per-region kernels,
-  `model.stats_summary()`.  Sand-battery tutorial (7.5k DOFs, 8 h, 128 steps):
-  nested 103 s; monolithic direct 60 s (36 s on 4 ranks); monolithic Krylov
-  40 s (23 s on 4 ranks).
+  also when an interface flux acts as a Lagrange multiplier).  The 1-D block is
+  preconditioned with ILU(1) (its equations are reordered by a maximum matching
+  so every diagonal is structurally nonzero); if ILU fails it switches to MUMPS
+  LU and retries ILU after 10 steps (the wait doubles when it fails again soon
+  after; a zero pivot before ILU ever completed a step is treated as structural
+  and stays on MUMPS).  Override PETSc options with `ksp_options={...}`.
+* **Performance levers**: `jacobian="newton" | "step" | "frozen" | "adaptive"`
+  (Jacobian / preconditioner reuse; `adaptive` refreshes only when Newton slows
+  down, `dt*a` changes > 4x or a step is rejected), `predictor=True` (each step
+  starts from the extrapolated fields), linear outputs (patch averages) are dot
+  products with cached weights, automatic quadrature degree `2p`, per-region
+  kernels, `fast_math=True` (opt-in `-O3 -ffast-math` kernels, ~2x faster
+  assembly -- off by default because NaN / Inf from a material law may then go
+  unnoticed), `model.stats_summary()`.
+* **Output-only equations** (`instantiate(eliminate_output_only=...)`): an output
+  that nothing else uses (e.g. stored energy, a loss integral) is moved out of
+  the Newton system and evaluated once per accepted step when the state is
+  recorded.  Default `"fem"` (FEM outputs only -- they cannot fail); `"all"`
+  also moves pure 1-D diagnostics (then a property evaluation that is invalid at
+  the converged state raises at record time instead of rejecting the step);
+  `False` disables.
+* Sand-battery tutorial (7.5k DOFs, 8 h): nested + TR-BDF2 103 s; monolithic
+  Krylov + `jacobian="adaptive"` + predictor-corrector stepper 14.5 s serial,
+  8.3 s on 4 ranks.
 * **Static / quasi-steady**: 1-D sides without any `DifferentialVariable` (static
   pipes) run with every adaptive stepper, driven by the field error;
   `Field(dynamic=False)` gives fully static coupled solves (`initialise()` is the
   steady solution; re-solve after parameter changes with `solve_dae_step`).
 * **MPI**: run the same script under `OMP_NUM_THREADS=1 pixi run mpirun -n 4 python
-  script.py` -- the mesh and the coupled linear system are distributed, the 1-D
-  system is evaluated on every rank (its rows live on rank 0), and results match
-  the serial run (direct and Krylov).
+  script.py` -- the mesh and the coupled linear system are distributed and
+  results match the serial run (direct and Krylov).  From 1000 1-D unknowns
+  (`distribute_1d="auto"`; `True` / `False` to force) the 1-D equations are split
+  across ranks too: grouped by connected component (each pipe on one rank where
+  possible), each rank evaluates and owns its rows, the 1-D block gets a
+  block-Jacobi ILU per rank.  Rows that call FEM outputs are still evaluated on
+  every rank.  Every rank keeps its own copy of the compiled 1-D model, which
+  is small (~35 MB at 2.4k 1-D unknowns); a process costs ~350 MB before any
+  model is built, almost all of it library imports (CoolProp ~70, dolfinx ~60,
+  mpi4py ~45, numba ~45 via ffcx, SymPy ~35, the rest numpy/scipy/PETSc/gmsh);
+  a `TabulatedMedium` adds ~30 MB, a CoolProp `BICUBIC` medium ~170 MB.
+  Meshing with gmsh runs on rank 0 only and is usually the memory peak
+  (mesh-size `Distance` fields over many surfaces are expensive: keep their
+  `Sampling` low); `FEMModel` returns the freed mesher heap to the OS right
+  after `declare_mesh`.
 * **Output**: probes/outputs are recorded like any variable; `FieldStore` writes
   fields over time (io4dolfinx + ParaView VTX, `index.json` maps snapshots to
   `record` rows); `save_checkpoint` / `load_checkpoint` restart a run, also on a

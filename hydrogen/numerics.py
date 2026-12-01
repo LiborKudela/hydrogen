@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import inspect
 
-import numba
 import numpy as np
 import scipy.sparse as _sp
 import scipy.sparse.linalg as _spla
@@ -104,15 +103,19 @@ class NumbaFriendlyPrinter(_NumPyPrinter):
         return out
 
 
-@numba.jit(nopython=True)
+# These two used to be `numba.jit` wrappers.  numba adds nothing here (both
+# are one LAPACK/BLAS call), but importing it and compiling them cost ~110 MB
+# RSS per process -- per MPI rank -- so they are plain numpy now and numba is
+# only imported on demand (`Model.instantiate(numba=True)`, TabulatedMedium
+# twins).
 def fast_error_norm(vars):
-    """Numba-compiled `||vars||_2`, used as the Newton convergence metric."""
-    return np.linalg.norm(vars)
+    """`||vars||_2` (Frobenius for 2-D), the Newton convergence metric."""
+    v = np.asarray(vars)
+    return float(np.sqrt(np.vdot(v, v).real))
 
 
-@numba.jit(nopython=True)
 def fast_linear_solve(A, b):
-    """Numba-compiled dense linear solve, used in each Newton iteration."""
+    """Dense linear solve, used by the legacy dense Newton path."""
     return np.linalg.solve(A, b)
 
 

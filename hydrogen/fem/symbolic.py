@@ -19,15 +19,22 @@ import sympy as sp
 __all__ = ["build_output_functions"]
 
 
-def build_output_functions(block, prefix: str, n_out: int, n_args: int,
-                           n_diff_args: int, modules: dict):
+def build_output_functions(block, prefix: str, n_out: int, n_args, n_diff_args,
+                           modules: dict, deferrable=True):
     """Create ``n_out`` Function classes ``Out_o(*args)`` (+ lazy Jacobians).
 
-    ``n_diff_args`` leading arguments are differentiable inputs; the trailing
-    ``n_args - n_diff_args`` (the time block) have zero partials.
-    Numeric implementations are registered into ``modules`` (a lambdify
-    module dict) under the class names.
+    ``n_args`` / ``n_diff_args`` are ints (same for every output) or one per
+    output: the ``n_diff_args[o]`` leading arguments of ``Out_o`` are
+    differentiable inputs, the trailing ones (the time block) have zero
+    partials.  Giving each output only the inputs it really depends on keeps
+    hydrogen's Jacobian sparse (monolithic coupling); the nested coupling
+    needs every input for every output.  Numeric implementations are
+    registered into ``modules`` (a lambdify module dict) under the class names.
     """
+    if isinstance(n_args, int):
+        n_args = [n_args] * n_out
+    if isinstance(n_diff_args, int):
+        n_diff_args = [n_diff_args] * n_out
     jac_cache: dict = {}
 
     def jac_class(o, j):
@@ -38,7 +45,7 @@ def build_output_functions(block, prefix: str, n_out: int, n_args: int,
         name = f"{prefix}_dOut{o}_d{j}"
 
         class _Jac(sp.Function):
-            nargs = n_args
+            nargs = n_args[o]
 
             @classmethod
             def eval(cls, *args):
@@ -56,7 +63,7 @@ def build_output_functions(block, prefix: str, n_out: int, n_args: int,
     # Jacobian source without ever differentiating symbolically, so the names
     # must exist in the namespace regardless.
     for o in range(n_out):
-        for j in range(n_diff_args):
+        for j in range(n_diff_args[o]):
             modules[f"{prefix}_dOut{o}_d{j}"] = (
                 lambda *a, _o=o, _j=j: block.output_partial(_o, _j, a))
 
@@ -65,8 +72,13 @@ def build_output_functions(block, prefix: str, n_out: int, n_args: int,
         name = f"{prefix}_Out{o}"
 
         class _Out(sp.Function):
-            nargs = n_args
+            nargs = n_args[o]
             _o = o
+            _n_diff = n_diff_args[o]
+            # marks an output whose pure-output rows the reducers may move to
+            # post-processing: it never raises and evaluating it has no side
+            # effects (monolithic coupling; a nested output re-solves the field)
+            _hydrogen_ext_output = deferrable
 
             @classmethod
             def eval(cls, *args):
@@ -76,7 +88,7 @@ def build_output_functions(block, prefix: str, n_out: int, n_args: int,
 
             def fdiff(self, argindex=1):
                 j = argindex - 1
-                if j >= n_diff_args:
+                if j >= self._n_diff:
                     return sp.S.Zero
                 return jac_class(self._o, j)(*self.args)
 

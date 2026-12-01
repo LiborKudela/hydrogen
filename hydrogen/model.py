@@ -388,6 +388,35 @@ def match_name_indices(names, req):
             if n.endswith("." + req) or n.endswith(req)]
 
 
+
+def _template_rows(f, use_vec, idx_mat, vals_arr, n_outputs):
+    """Evaluate one equation template over the instance columns of
+    ``idx_mat`` (placeholder -> state index): returns the ``(n_outputs,
+    n_inst)`` block of residual (row 0) and Jacobian entries (rows 1..).
+
+    Vectorised (one lambda call on arrays) or instance by instance (cheaper
+    for templates with only a handful of instances: Python scalar dispatch
+    beats array packing; `rows[:, col] = out` copies the returned tuple in
+    one C-level assignment)."""
+    n_inst_t = idx_mat.shape[1]
+    rows = np.empty((n_outputs, n_inst_t))
+    if use_vec:
+        out_list = f(*vals_arr[idx_mat])
+        if isinstance(out_list, (list, tuple)):
+            # items are arrays of shape (n_inst_t,) or scalars (entries that
+            # CSE-folded to a constant): broadcast either case
+            for k, item in enumerate(out_list):
+                if np.isscalar(item) or (isinstance(item, np.ndarray) and item.ndim == 0):
+                    rows[k, :] = float(item)
+                else:
+                    rows[k, :] = item
+        else:
+            rows[:] = np.asarray(out_list).reshape(n_outputs, n_inst_t)
+    else:
+        for col in range(n_inst_t):
+            rows[:, col] = f(*vals_arr[idx_mat[:, col]])
+    return rows
+
 class Model:
     # Shared symbols used by every Model/Variable instance.  Previously each
     # `Variable.__init__` re-allocated a fresh triple, which for a system with
@@ -2245,6 +2274,74 @@ class Model:
         new_var_symbols = [s for s in var_symbols if s not in removed_set]
         return new_eqs, new_var_symbols, substitutions
 
+    def remove_output_only_equations(self, equations, var_symbols, mode="fem"):
+        """Move explicit *output-only* equations out of the Newton system.
+
+        An equation ``a*v + g(...) = 0`` (``a`` a nonzero number, ``g`` free of
+        ``v``) where ``v`` -- and its previous-step value -- appears in NO
+        other equation does not influence any other unknown: ``v`` is a pure
+        output.  It becomes the substitution ``v := -g/a``, evaluated only
+        when the full state is reconstructed (``record_state``: once per
+        accepted step) instead of in every Newton iteration.  Chains are
+        followed (a diagnostic that only feeds another diagnostic goes too).
+
+        ``mode``: ``"fem"`` -- only equations that evaluate an external-block
+        output (e.g. an FEM functional over the whole volume); these cannot
+        fail, so moving them is always safe.  ``"all"`` -- every pure output,
+        1-D diagnostics included; note a property evaluation that is invalid
+        at the converged state then raises when the step is recorded instead
+        of rejecting the step.  ``False`` -- off.
+        """
+        if not mode:
+            return equations, var_symbols, {}
+        if mode not in ("fem", "all"):
+            raise ValueError("eliminate_output_only must be 'fem', 'all' or False")
+        current_to_prev = {var.symbol: var.prev_symbol for var in self.raw_vars_references}
+        candidates = set(var_symbols) & set(self.raw_var_symbols)
+        candidates -= self._differential_state_symbols()
+        occ = {}
+        for i, eq in enumerate(equations):
+            for sym in eq.free_symbols:
+                occ.setdefault(sym, []).append(i)
+        drop, substitutions = set(), {}
+
+        def is_ext_output(expr):
+            return any(getattr(type(a), "_hydrogen_ext_output", False)
+                       for a in expr.atoms(sp.Function))
+
+        changed = True
+        while changed:
+            changed = False
+            for v in sorted(candidates, key=lambda z: z.name):
+                live = [i for i in occ.get(v, ()) if i not in drop]
+                if len(live) != 1:
+                    continue
+                pv = current_to_prev.get(v)
+                if pv is not None and any(i not in drop for i in occ.get(pv, ())):
+                    continue
+                eq = equations[live[0]]
+                a = sp.diff(eq, v)
+                if not (a.is_Number and a != 0):
+                    continue
+                rest = eq.xreplace({v: sp.S.Zero})
+                if v in rest.free_symbols:
+                    continue
+                sol = -rest / a
+                if mode == "fem" and not is_ext_output(sol):
+                    continue
+                substitutions[v] = sol
+                drop.add(live[0])
+                candidates.discard(v)
+                changed = True
+        if not substitutions:
+            return equations, var_symbols, {}
+        Model._close_substitutions(substitutions)
+        removed = set(substitutions)
+        removed |= {current_to_prev[v] for v in substitutions if v in current_to_prev}
+        new_eqs = [eq for i, eq in enumerate(equations) if i not in drop]
+        new_syms = [sym for sym in var_symbols if sym not in removed]
+        return new_eqs, new_syms, substitutions
+
     # --- compilation ------------------------------------------------------------------
 
     @line_profiler.profile
@@ -2252,7 +2349,7 @@ class Model:
                     lambda_cache_dir=None, max_remove_duplicate_passes=5,
                     enable_blt=True, max_remove_linear_block_passes=3,
                     enable_var_scaling=True, eliminate_param_linear=None,
-                    numba=False):
+                    numba=False, eliminate_output_only="fem"):
         # Step B's `declare_equations()` template cache is scoped to this single
         # `instantiate()` call to avoid cross-call contamination (e.g. Air's
         # `Air_rho_ph` Function nodes leaking into a subsequent Hydrogen
@@ -2286,6 +2383,7 @@ class Model:
                     max_remove_duplicate_passes=max_remove_duplicate_passes,
                     enable_blt=enable_blt,
                     max_remove_linear_block_passes=max_remove_linear_block_passes,
+                    eliminate_output_only=eliminate_output_only,
                     enable_var_scaling=enable_var_scaling,
                     eliminate_param_linear=eliminate_param_linear,
                     numba=numba,
@@ -2309,7 +2407,7 @@ class Model:
                           max_remove_duplicate_passes=5, enable_blt=True,
                           max_remove_linear_block_passes=3,
                           enable_var_scaling=True, eliminate_param_linear=None,
-                          numba=False):
+                          numba=False, eliminate_output_only="fem"):
         if aditional_modules is None:
             aditional_modules = []
         # Parameter-coefficient linear elimination (treat Parameters as constant
@@ -2731,6 +2829,25 @@ class Model:
                 f"in {_t_lb:.2f} s"
             )
             _timings.append(("remove linear-block equations", _t_lb, _lb_pass_times))
+
+        # Pure outputs (FEM functionals by default): evaluated once per
+        # accepted step at record time instead of in every Newton iteration.
+        if eliminate_output_only:
+            _t_oo = time.time()
+            self.improved_equations, self.all_improved_symbols, oo_subs = (
+                self.remove_output_only_equations(
+                    self.improved_equations, self.all_improved_symbols,
+                    mode=eliminate_output_only))
+            if oo_subs:
+                for prev_key in list(self.improve_subs.keys()):
+                    self.improve_subs[prev_key] = self.improve_subs[prev_key].xreplace(oo_subs)
+                self.improve_subs.update(oo_subs)
+                improved_symbols_set = set(self.all_improved_symbols)
+                self.improved_vars = [s for s in self.raw_var_symbols
+                                      if s in improved_symbols_set]
+                print(f"Output-only equations moved to post-processing: "
+                      f"{len(oo_subs)} ({eliminate_output_only})")
+            _timings.append(("output-only elimination", time.time() - _t_oo, []))
 
         self.n_v = len(self.improved_vars)
         self.n_p = len(self.raw_param_symbols)
@@ -3286,45 +3403,11 @@ class Model:
             templates = self._template_lambdas
             for tid in range(len(templates)):
                 eqr = self._vec_template_eq_rows[tid]
-                n_inst_t = eqr.size
-                if n_inst_t == 0:
+                if eqr.size == 0:
                     continue
-                f = templates[tid]
-                idx_mat = self._vec_template_input_idx[tid]
-                n_outputs = self._vec_template_n_out[tid]
-                if self._vec_template_use[tid]:
-                    inputs = vals_arr[idx_mat]
-                    out_list = f(*inputs)
-                    rows = np.empty((n_outputs, n_inst_t))
-                    if isinstance(out_list, (list, tuple)):
-                        # `out_list` items can be either arrays of shape
-                        # `(n_inst_t,)` or scalars (entries that CSE-folded
-                        # to a constant).  Broadcast either case via a
-                        # single assignment per output row.
-                        for k, item in enumerate(out_list):
-                            if np.isscalar(item) or (
-                                isinstance(item, np.ndarray) and item.ndim == 0
-                            ):
-                                rows[k, :] = float(item)
-                            else:
-                                rows[k, :] = item
-                    else:
-                        # Defensive: a future SymPy could conceivably
-                        # return an ndarray directly.
-                        rows[:] = np.asarray(out_list).reshape(n_outputs, n_inst_t)
-                else:
-                    # Per-instance path: cheaper for templates with only a
-                    # handful of instances (Python scalar dispatch beats
-                    # array-packing overhead).  `rows[:, col] = out`
-                    # accepts a list/tuple of scalars and copies them via a
-                    # single C-level assignment -- noticeably faster than
-                    # an inner Python `for k in range(n_outputs)` loop, and
-                    # within a few percent of a hand-tuned per-instance
-                    # scatter.
-                    rows = np.empty((n_outputs, n_inst_t))
-                    for col in range(n_inst_t):
-                        scalar_args = vals_arr[idx_mat[:, col]]
-                        rows[:, col] = f(*scalar_args)
+                rows = _template_rows(templates[tid], self._vec_template_use[tid],
+                                      self._vec_template_input_idx[tid], vals_arr,
+                                      self._vec_template_n_out[tid])
                 r[eqr, 0] = rows[0]
                 jac_g = self._vec_template_jac_g[tid]
                 if jac_g.size:
@@ -3617,7 +3700,12 @@ class Model:
             twins = {}
             missing = None
             for name in needed_medium:
-                twin = getattr(medium_fns[name], "_hydrogen_numba", None)
+                fn_m = medium_fns[name]
+                twin = getattr(fn_m, "_hydrogen_numba", None)
+                build = getattr(fn_m, "_hydrogen_numba_build", None)
+                if twin is None and build is not None:   # lazy (TabulatedMedium)
+                    build()
+                    twin = getattr(fn_m, "_hydrogen_numba", None)
                 if twin is None:
                     missing = name
                     break
@@ -3831,6 +3919,47 @@ class Model:
     def eval_residuals(self, vars):
         self.set_vars_values(vars)
         return self.lambdified_eqs(*self.values)
+
+    def make_row_evaluator(self, rows):
+        """Evaluator of a SUBSET of equation rows: ``f(values) -> (r, jvals)``
+        with ``r`` (n_eq,) and ``jvals`` (nnz,) filled only for ``rows`` (and
+        the Jacobian entries of those rows); everything else is zero.
+
+        Used to split the 1-D evaluation across MPI ranks (each rank evaluates
+        the rows it owns).  Same per-template code path as the full
+        evaluator, so the entries it does compute are bit-identical."""
+        n_eq = self.delta_values.size          # square system
+        mask = np.zeros(n_eq, dtype=bool)
+        mask[np.asarray(rows, dtype=np.int64)] = True
+        plan = []
+        for tid, eqr in enumerate(self._vec_template_eq_rows):
+            sel = np.flatnonzero(mask[eqr])
+            if sel.size == 0:
+                continue
+            colmap = np.full(eqr.size, -1, dtype=np.int64)
+            colmap[sel] = np.arange(sel.size)
+            jcol = self._vec_template_jac_col[tid]
+            jsel = colmap[jcol] >= 0 if jcol.size else np.zeros(0, dtype=bool)
+            plan.append((tid, eqr[sel], self._vec_template_input_idx[tid][:, sel],
+                         self._vec_template_jac_g[tid][jsel],
+                         self._vec_template_jac_out[tid][jsel],
+                         colmap[jcol[jsel]] if jcol.size else jcol))
+        nnz = self._jac_nnz
+
+        def evaluate(values):
+            vals_arr = np.asarray(values, dtype=float)
+            r = np.zeros(n_eq)
+            jvals = np.zeros(nnz)
+            templates = self._template_lambdas
+            for tid, eqr, idx_mat, jg, jout, jcol in plan:
+                out = _template_rows(templates[tid], self._vec_template_use[tid], idx_mat,
+                                     vals_arr, self._vec_template_n_out[tid])
+                r[eqr] = out[0]
+                if jg.size:
+                    jvals[jg] = out[jout, jcol]
+            return r, jvals
+
+        return evaluate
 
     def _safe_residual_norm(self):
         """`||F(x)||` at the CURRENT variable values, returning `+inf` instead

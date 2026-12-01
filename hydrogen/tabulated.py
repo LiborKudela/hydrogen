@@ -26,7 +26,9 @@ spline evaluations:
 
   Inside the dome the properties follow the exact homogeneous-equilibrium
   mixture rules driven by the saturation splines (rho from mass-weighted
-  specific volume, T = T_sat(p), linear-in-quality transport).  VALUES are
+  specific volume; T, transport and entropy linear in quality -- T runs
+  from the bubble to the dew temperature, which differ for pseudo-pure
+  fluids such as CoolProp "Air" and are equal for pure fluids).  VALUES are
   piecewise-exact across the saturation lines (both sides sample the same
   source, so they are continuous); the one-sided FIRST derivatives are
   blended with a C^2 quintic smoothstep over a ``blend_width`` band in
@@ -46,7 +48,9 @@ Backend protocol (what a source medium must provide):
   only, never hot);
 * ``sample_saturation(p_array)`` -- only needed when the window intersects
   the two-phase dome; returns the saturation-line arrays (see
-  `CoolPropMedium.sample_saturation`).
+  `CoolPropMedium.sample_saturation`).  Temperatures come as ``T_l``
+  (bubble) and ``T_v`` (dew); a source that only gives ``T_sat`` is treated
+  as a pure fluid (``T_l = T_v = T_sat``).
 
 Outside the window, evaluation clamps to the window edge and extends
 linearly (C^1), so a stray Newton iterate gets a finite, monotone pull
@@ -82,10 +86,15 @@ _PROPS = {"rho": 2, "T": 1, "mu": 1, "k": 1, "s": 1}
 
 #: Saturation-line quantities required from `sample_saturation` (all arrays
 #: over the pressure grid).
-_SAT_KEYS = ("h_l", "h_v", "T_sat", "rho_l", "rho_v", "mu_l", "mu_v",
+_SAT_KEYS = ("h_l", "h_v", "T_l", "T_v", "rho_l", "rho_v", "mu_l", "mu_v",
              "k_l", "k_v", "s_l", "s_v")
 
-_TABLE_CACHE_VERSION = 1
+#: Optional saturation keys and the key they default to when a source does
+#: not provide them (single-temperature sources describe a pure fluid).
+_SAT_FALLBACK = {"T_l": "T_sat", "T_v": "T_l"}
+
+#: 2: bubble + dew temperatures (``sat_T_l`` / ``sat_T_v``) replace ``sat_T_sat``.
+_TABLE_CACHE_VERSION = 2
 
 
 def _quintic_smoothstep(t):
@@ -561,6 +570,10 @@ class TabulatedMedium:
                     f"pressures -- the window likely crosses the critical "
                     f"pressure.  Cap p_range below p_crit (or pass "
                     f"two_phase=False for a supercritical window).")
+            sat = dict(sat)
+            for key, alt in _SAT_FALLBACK.items():
+                if key not in sat:
+                    sat[key] = sat[alt]
             for key in _SAT_KEYS:
                 arr = np.asarray(sat[key], dtype=float)
                 if arr.shape != pg.shape:
@@ -768,11 +781,6 @@ class TabulatedMedium:
         x_ph = -W1 / W ** 2
         x_pp = -(hl2 + 2.0 * x_p * W1 + x * W2) / W
 
-        if prop == "T":
-            T, T1, T2 = self._sat["T_sat"](p)
-            zero = np.zeros_like(T)
-            return T, T1, zero, T2, zero, zero
-
         if prop == "rho":
             rl, rl1, rl2 = self._sat["rho_l"](p)
             rv, rv1, rv2 = self._sat["rho_v"](p)
@@ -801,7 +809,10 @@ class TabulatedMedium:
             fhh = 2.0 * v_h ** 2 * r3 - v_hh * r2
             return f, fp, fh, fpp, fph, fhh
 
-        # mu / k / s: linear-in-quality (mass-weighted) HEM convention.
+        # T / mu / k / s: linear in quality.  For T this is exact for a pure
+        # fluid (T_l == T_v: T = T_sat(p), dT/dh = 0) and, for a pseudo-pure
+        # fluid or mixture, runs from the bubble to the dew temperature so the
+        # value stays continuous at both saturation lines.
         gl, gl1, gl2 = self._sat[f"{prop}_l"](p)
         gv, gv1, gv2 = self._sat[f"{prop}_v"](p)
         dg = gv - gl
@@ -1001,15 +1012,26 @@ class TabulatedMedium:
         # Every tabulated evaluator is natively array-capable.
         self.batch_modules = self.modules
 
-        # Attach numba (nopython) twins to the evaluators so the model can
-        # JIT-compile whole equation templates that call them (see
-        # `Model.instantiate(numba=True)`).  Only available for single-phase
-        # windows (the dome/blend path is python-level); failure to build
-        # them is never fatal -- the model falls back to the numpy path.
-        try:
-            self._attach_numba_twins(ev)
-        except Exception:
-            pass
+        # numba (nopython) twins of the evaluators let the model JIT-compile
+        # whole equation templates that call them (see
+        # `Model.instantiate(numba=True)`).  They are built LAZILY: each
+        # evaluator gets a ``_hydrogen_numba_build`` hook the model calls only
+        # when numba was requested, because merely importing numba costs
+        # ~45 MB RSS per process (per MPI rank).  Only available for
+        # single-phase windows (the dome/blend path is python-level); failure
+        # to build them is never fatal -- the model keeps the numpy path.
+        self.numba_available = None          # unknown until first requested
+
+        def _build_twins_once():
+            if self.numba_available is None:
+                try:
+                    self._attach_numba_twins(ev)
+                except Exception:
+                    self.numba_available = False
+            return self.numba_available
+
+        for fn in ev.values():
+            fn._hydrogen_numba_build = _build_twins_once
 
     # =====================================================================
     # numba twins (single-phase windows only)
