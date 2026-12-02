@@ -21,7 +21,10 @@ iterations; peak memory (max over ranks).
     pixi run python benchmarks/fem_scaling.py run --bores 4 --segments 8 --h 0.04
     OMP_NUM_THREADS=1 pixi run mpirun -n 4 python benchmarks/fem_scaling.py run ...
 
-    # sweeps (each configuration in its own process), table + CSV
+    # sweeps: each configuration in fresh processes -- a timing pass (median of
+    # --repeats uninstrumented runs, warm caches) plus one profile pass
+    # (tracemalloc, PETSc event log; --no-profile skips it), optional --cold
+    # (empty caches: first-run experience) and --cprofile; table + CSV + history
     pixi run python benchmarks/fem_scaling.py sweep --h 0.08 0.05 0.035 --bores 4 --segments 8
     pixi run python benchmarks/fem_scaling.py sweep --h 0.05 --bores 1 4 16 --segments 8 32
     pixi run python benchmarks/fem_scaling.py sweep --h 0.035 --bores 4 --segments 8 --ranks 1 2 4
@@ -36,9 +39,6 @@ import io
 import itertools
 import json
 import math
-import os
-import resource
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -46,6 +46,9 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bench import add_pass_args, child, mesh_dir, passes_from, python_cmd, run_passes  # noqa: E402
 
 # geometry [m]
 H = 1.0            # block height = pipe length
@@ -152,7 +155,8 @@ def build(bores, segments, h, solver, jacobian, fast_math, ksp=None, medium="bic
     class Block(FEMModel):
         def declare_mesh(self, comm):
             # meshed once (separate process), then read in parallel
-            path = _ROOT / "local_results" / "meshes" / f"fem_scaling_b{bores}_s{segments}_h{h:g}"
+            path = mesh_dir(_ROOT / "local_results" / "meshes") / \
+                f"fem_scaling_b{bores}_s{segments}_h{h:g}"
             return FEMMesh.from_gmsh(block_mesh, path, comm, args=(bores, segments, h))
 
         def declare_materials(self):
@@ -207,75 +211,73 @@ def build(bores, segments, h, solver, jacobian, fast_math, ksp=None, medium="bic
 
 
 def run(args):
+    """One configuration in one benchmark pass (see `benchmarks/_bench.py`):
+    timing / cold passes are uninstrumented; the profile pass adds the PETSc
+    event log, tracemalloc and peak memory."""
     from mpi4py import MPI
     comm = MPI.COMM_WORLD
-    out = {"bores": args.bores, "segments": args.segments, "couplings": args.bores * args.segments,
-           "h": args.h, "ranks": comm.size, "solver": args.solver, "jacobian": args.jacobian,
-           "steps": args.steps, "dt": args.dt, "fast_math": args.fast_math,
-           "medium": args.medium}
-    from petsc4py import PETSc
-    PETSc.Log.begin()
     ev_names = ("KSPSolve", "PCSetUp", "PCApply", "MatLUFactorSym", "MatLUFactorNum",
                 "MatSolve", "MatMult", "MatConvert", "MatTranspose")
+    with child(mpi_comm=comm) as b:
+        for k, v in {"bores": args.bores, "segments": args.segments,
+                     "couplings": args.bores * args.segments, "h": args.h,
+                     "ranks": comm.size, "solver": args.solver, "jacobian": args.jacobian,
+                     "steps": args.steps, "dt": args.dt, "fast_math": args.fast_math,
+                     "medium": args.medium}.items():
+            b.put(k, v)
+        if b.profiling:
+            from petsc4py import PETSc
 
-    def ev_times():
-        return {n: PETSc.Log.Event(n).getPerfInfo()["time"] for n in ev_names}
-
-    sink = io.StringIO()
-    with contextlib.redirect_stdout(sink):
-        t0 = time.perf_counter()
-        Plant, air = build(args.bores, args.segments, args.h, args.solver, args.jacobian,
-                           args.fast_math, json.loads(args.ksp) if args.ksp else None,
-                           args.medium)
-        plant = Plant()
-        plant["block"]._ext_build()          # mesh (cached file) + forms
-        t_mesh = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        plant.instantiate(aditional_modules=air.modules, max_remove_trival_passes=5)
-        t_inst = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        plant.initialise()
-        t_init = time.perf_counter() - t0
-        blk = plant["block"]
-        blk.reset_stats()
-        ev0 = ev_times()
-        t0 = time.perf_counter()
-        for _ in range(args.steps):
-            plant.solve_dae_step(args.dt, raise_on_no_convergence=True)
-            plant.next_step()
-        t_steps = time.perf_counter() - t0
-        ev1 = ev_times()
-    s = blk.stats
-    c = plant._ext_newton.stats
-    msh = blk.mesh
-    n_cells = msh.topology.index_map(msh.topology.dim).size_global
-    n_dofs = sum(V.dofmap.index_map.size_global for V in blk._V.values())
-    my_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss = comm.allreduce(my_rss, op=MPI.MAX)          # largest rank
-    rss_sum = comm.allreduce(my_rss, op=MPI.SUM)      # whole job
-    per = 1.0 / args.steps
-    build_coupling = c["t_build"] - s["t_residual"] - s["t_jacobian"]
-    out.update({
-        "cells": n_cells, "dofs": n_dofs, "n_1d": plant.n_v,
-        "t_mesh": t_mesh, "t_instantiate": t_inst, "t_initialise": t_init,
-        "t_step": t_steps * per,
-        "newton_per_step": c["iterations"] * per, "ksp_per_solve":
-            c["ksp_its"] / max(c["iterations"], 1),
-        "factorisations_per_step": c["factorisations"] * per,
-        "t_residual": s["t_residual"] * per, "t_jacobian": s["t_jacobian"] * per,
-        "t_outputs": s["t_outputs"] * per, "t_1d": c["t_1d"] * per,
-        "t_coupling_build": build_coupling * per, "t_linear": c["t_solve"] * per,
-        "peak_rss_mb": rss / 1024.0, "peak_rss_total_mb": rss_sum / 1024.0, "sys_fallback": c.get("sys_fallback", 0), "sys_recoveries": c.get("sys_recoveries", 0),
-        "T_core": plant.state_value("Plant.block.T_core"),
-    })
-    # PETSc event times (max over ranks) per step; MatLU*/MatSolve are dominated
-    # by the redundant 1-D Schur factorisation (GAMG's coarse LU is tiny)
-    for n in ev_names:
-        out["ev_" + n] = comm.allreduce(ev1[n] - ev0[n], op=MPI.MAX) * per
-    out["t_other"] = out["t_step"] - sum(out[k] for k in (
-        "t_residual", "t_jacobian", "t_outputs", "t_1d", "t_coupling_build", "t_linear"))
-    if comm.rank == 0:
-        print("JSON" + json.dumps(out), flush=True)
+            def ev_times():
+                return {n: PETSc.Log.Event(n).getPerfInfo()["time"] for n in ev_names}
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            with b.phase("mesh"):
+                Plant, air = build(args.bores, args.segments, args.h, args.solver,
+                                   args.jacobian, args.fast_math,
+                                   json.loads(args.ksp) if args.ksp else None, args.medium)
+                plant = Plant()
+                plant["block"]._ext_build()          # mesh (cached file) + forms
+            with b.phase("instantiate"):
+                plant.instantiate(aditional_modules=air.modules, max_remove_trival_passes=5)
+            with b.phase("initialise"):
+                plant.initialise()
+            blk = plant["block"]
+            blk.reset_stats()
+            ev0 = ev_times() if b.profiling else None
+            with b.phase("steps"):
+                for _ in range(args.steps):
+                    plant.solve_dae_step(args.dt, raise_on_no_convergence=True)
+                    plant.next_step()
+            ev1 = ev_times() if b.profiling else None
+        s = blk.stats
+        c = plant._ext_newton.stats
+        msh = blk.mesh
+        per = 1.0 / args.steps
+        build_coupling = c["t_build"] - s["t_residual"] - s["t_jacobian"]
+        vals = {
+            "cells": msh.topology.index_map(msh.topology.dim).size_global,
+            "dofs": sum(V.dofmap.index_map.size_global for V in blk._V.values()),
+            "n_1d": plant.n_v,
+            "t_step": b.phases["steps"] * per,
+            "newton_per_step": c["iterations"] * per,
+            "ksp_per_solve": c["ksp_its"] / max(c["iterations"], 1),
+            "factorisations_per_step": c["factorisations"] * per,
+            "t_residual": s["t_residual"] * per, "t_jacobian": s["t_jacobian"] * per,
+            "t_outputs": s["t_outputs"] * per, "t_1d": c["t_1d"] * per,
+            "t_coupling_build": build_coupling * per, "t_linear": c["t_solve"] * per,
+            "sys_fallback": c.get("sys_fallback", 0),
+            "sys_recoveries": c.get("sys_recoveries", 0),
+            "T_core": plant.state_value("Plant.block.T_core"),
+        }
+        vals["t_other"] = vals["t_step"] - sum(vals[k] for k in (
+            "t_residual", "t_jacobian", "t_outputs", "t_1d", "t_coupling_build", "t_linear"))
+        for k, v in vals.items():
+            b.put(k, v)
+        if b.profiling:
+            # PETSc event times (max over ranks) per step
+            for n in ev_names:
+                b.put("ev_" + n, comm.allreduce(ev1[n] - ev0[n], op=MPI.MAX) * per)
 
 
 _COLS = [("ranks", "{:>3}"), ("cells", "{:>8}"), ("dofs", "{:>7}"), ("couplings", "{:>5}"),
@@ -283,53 +285,73 @@ _COLS = [("ranks", "{:>3}"), ("cells", "{:>8}"), ("dofs", "{:>7}"), ("couplings"
          ("newton_per_step", "{:>5.1f}"), ("ksp_per_solve", "{:>5.1f}"),
          ("t_residual", "{:>6.3f}"), ("t_jacobian", "{:>6.3f}"), ("t_outputs", "{:>6.3f}"),
          ("t_1d", "{:>6.3f}"), ("t_coupling_build", "{:>6.3f}"), ("t_linear", "{:>6.3f}"),
-         ("t_other", "{:>6.3f}"), ("peak_rss_mb", "{:>7.0f}"),
+         ("t_other", "{:>6.3f}"), ("t_mesh", "{:>6.1f}"), ("peak_rss_mb", "{:>7.0f}"),
          ("peak_rss_total_mb", "{:>7.0f}")]
 _HEAD = ["rk", "cells", "dofs", "cpl", "n_1d", "inst[s]", "step[s]", "Nwt", "KSP",
-         "resid", "jac", "outp", "1-D", "cplbld", "linsol", "other", "RSSmax", "RSSsum"]
+         "resid", "jac", "outp", "1-D", "cplbld", "linsol", "other", "build", "RSSmax",
+         "RSSsum"]
 
 
 def _table(rows):
     widths = [max(len(h), 7) for h in _HEAD]
     lines = ["  ".join(h.rjust(w) for h, w in zip(_HEAD, widths))]
     for r in rows:
-        lines.append("  ".join(f.format(r[k]).rjust(w) for (k, f), w in zip(_COLS, widths)))
+        lines.append("  ".join((f.format(r[k]) if isinstance(r.get(k), (int, float)) else "-")
+                               .rjust(w) for (k, f), w in zip(_COLS, widths)))
     return "\n".join(lines)
 
 
 def sweep(args):
-    rows = []
-    env = dict(os.environ, OMP_NUM_THREADS="1")
+    """Every configuration in fresh processes, per pass (`benchmarks/_bench.py`):
+    the table shows the timing pass (median of ``--repeats`` uninstrumented
+    runs); profile-pass extras (Python heap, PETSc events) and the cold pass go
+    to the CSV / history."""
     out_dir = _ROOT / "local_results" / "benchmarks" / "fem_scaling"
     out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = out_dir / f"sweep_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    csv_path = out_dir / f"sweep_{stamp}.csv"
+    history = out_dir / "history.jsonl"
+    prof_dir = out_dir / f"prof_{stamp}" if args.cprofile else None
+    passes = passes_from(args)
+    rows, all_rows = [], []
     for h, bores, segs, ranks in itertools.product(args.h, args.bores, args.segments, args.ranks):
-        cmd = [sys.executable, str(Path(__file__).resolve()), "run", "--h", str(h),
-               "--bores", str(bores), "--segments", str(segs), "--steps", str(args.steps),
-               "--dt", str(args.dt), "--solver", args.solver, "--jacobian", args.jacobian,
-               "--medium", args.medium]
+        child_args = ["run", "--h", h, "--bores", bores, "--segments", segs,
+                      "--steps", args.steps, "--dt", args.dt, "--solver", args.solver,
+                      "--jacobian", args.jacobian, "--medium", args.medium]
         if args.fast_math:
-            cmd.append("--fast-math")
+            child_args.append("--fast-math")
         if args.ksp:
-            cmd += ["--ksp", args.ksp]
-        if ranks > 1:
-            cmd = ["mpirun", "-n", str(ranks)] + cmd
+            child_args += ["--ksp", args.ksp]
         t0 = time.perf_counter()
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, cwd=_ROOT,
-                             timeout=args.timeout)
-        lines = [ln for ln in res.stdout.splitlines() if ln.startswith("JSON")]
-        if res.returncode or not lines:
+        try:
+            res = run_passes(python_cmd(Path(__file__).resolve(), *child_args, ranks=ranks),
+                             config={"h": h, "bores": bores, "segments": segs, "ranks": ranks},
+                             passes=passes, repeats=args.repeats, history=history,
+                             timeout=args.timeout, cprofile_dir=prof_dir)
+        except RuntimeError as exc:
             print(f"FAILED h={h} bores={bores} segments={segs} ranks={ranks} "
-                  f"({time.perf_counter() - t0:.0f} s):\n{res.stderr[-1500:]}", flush=True)
+                  f"({time.perf_counter() - t0:.0f} s):\n{str(exc)[-1500:]}", flush=True)
             continue
-        row = json.loads(lines[-1][4:])
+        row = res["timing"]
         rows.append(row)
-        print(_table([row]).splitlines()[-1] if len(rows) > 1 else _table([row]), flush=True)
+        extra = []
+        if "cold" in res:
+            extra.append(f"cold: build {res['cold']['t_mesh']:.1f} s, "
+                         f"inst {res['cold']['t_instantiate']:.1f} s")
+        if "profile" in res:
+            pr = res["profile"]
+            extra.append(f"profile: py heap {pr.get('py_heap_peak_mb', float('nan')):.0f} MB, "
+                         f"KSPSolve {pr.get('ev_KSPSolve', float('nan')):.3f} s/step")
+        print((_table([row]).splitlines()[-1] if len(rows) > 1 else _table([row]))
+              + ("   [" + "; ".join(extra) + "]" if extra else ""), flush=True)
+        all_rows += list(res.values())
+        keys = list(dict.fromkeys(k for r in all_rows for k in r))
         with csv_path.open("w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w = csv.DictWriter(fh, fieldnames=keys)
             w.writeheader()
-            w.writerows(rows)
-    print(f"\nper-step times in seconds; CSV: {csv_path}")
+            w.writerows(all_rows)
+    print(f"\ntimes in seconds (timing pass: median of {args.repeats} uninstrumented runs, "
+          f"warm caches); CSV (all passes): {csv_path}; history: {history}")
 
 
 def main(argv=None):
@@ -355,6 +377,7 @@ def main(argv=None):
     s.add_argument("--h", type=float, nargs="+", default=[0.05])
     s.add_argument("--ranks", type=int, nargs="+", default=[1])
     s.add_argument("--timeout", type=float, default=3600.0)
+    add_pass_args(s)
     args = ap.parse_args(argv)
     (run if args.cmd == "run" else sweep)(args)
 

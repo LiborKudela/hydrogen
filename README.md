@@ -413,6 +413,23 @@ double as regression checks. Run with `python benchmarks/<script>.py`:
 | `bench_segmented.py` | `SegmentedChannel` vs `StraightPipe` (speed + match) |
 | `bench_feos_vs_coolprop.py` | CoolProp vs feos medium A/B |
 | `bench_line_search.py` | Damped Newton vs backtracking line search |
+| `fem_scaling.py` | FEM block + air pipes: build / instantiate / step vs couplings, mesh size and MPI ranks |
+
+**Measure like a user, profile separately.** `bench_pipe_tree.py` and
+`fem_scaling.py sweep` use `benchmarks/_bench.py`: every configuration runs in
+fresh processes, in passes that never mix:
+
+* *timing* (default): no instrumentation at all, warm caches, `--repeats` runs
+  (median shown, min kept) -- what a user sees;
+* *cold* (`--cold`): empty lambda / medium-table / form-compiler / mesh caches
+  -- the first-run experience;
+* *profile* (on by default, `--no-profile` to skip): the same run once more
+  with tracemalloc, peak RSS and the PETSc event log (`--cprofile` adds
+  cProfile stats) -- separate columns, since tracemalloc alone slows
+  instantiate 3-5x.
+
+Rows go to a `.jsonl` history under `local_results/benchmarks/` with the commit,
+CPU, governor / power profile and thread count, so runs compare like with like.
 
 ## API Documentation
 

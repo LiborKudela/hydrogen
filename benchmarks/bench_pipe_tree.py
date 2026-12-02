@@ -1,37 +1,45 @@
 """Benchmark + correctness harness for pipe_tree, used to drive optimisation work.
 
-Measures, for several (N, K, M) sizes:
-  * `Model.instantiate` wall time (split per sub-phase via timestamps printed by `Model`)
-  * `Model.initialise` wall time
-  * 5-step solve-loop wall time
-  * peak RSS (via `resource.getrusage`) and tracemalloc peak Python heap
-  * a stable correctness fingerprint (steady-state mass-flow at the source +
-    every leaf-pipe `m_dot_out`, hashed) so we can verify each refactor
-    preserves the numerical answer.
+For several tree sizes (N levels, K branches, M segments per pipe) it measures,
+in a fresh process per size and pass (see `benchmarks/_bench.py`):
 
-Run as:  python3 benchmarks/bench_pipe_tree.py
+* **timing pass** (default, ``--repeats`` x, median): wall time of
+  `Model.instantiate`, `Model.initialise` and a 5-step solve loop, with NO
+  instrumentation -- what a user sees with warm caches;
+* **profile pass** (once, unless ``--no-profile``): the same run with
+  tracemalloc (peak Python heap), peak RSS and optionally cProfile
+  (``--cprofile``) -- reported separately, never mixed into the timings
+  (tracemalloc alone slows instantiate 3-5x);
+* **cold pass** (``--cold``): empty lambda / medium-table caches -- the
+  first-run experience.
+
+Each run also records a correctness fingerprint (steady-state source flow and a
+hash of every leaf-pipe ``m_dot_out``) so refactors can be checked for an
+unchanged answer.  Rows are appended to
+``local_results/benchmarks/bench_pipe_tree.jsonl`` with commit / CPU / power
+profile.
+
+Run as:  python benchmarks/bench_pipe_tree.py [--sizes 0 1 2] [--repeats 3]
+         [--cold] [--no-profile] [--cprofile]
 """
 
 from __future__ import annotations
 
-import gc
+import argparse
 import hashlib
 import json
 import os
-import resource
 import sys
-import time
-import tracemalloc
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np  # noqa: E402
 
-from tutorials.pipe_tree import TreeSystem, _bernoulli_warm_start  # noqa: E402
-from hydrogen import CoolPropMedium  # noqa: E402
+from _bench import add_pass_args, child, passes_from, python_cmd, run_passes  # noqa: E402
 
 # Sizes to benchmark.  Tuned so the smallest finishes in ~seconds on the
 # baseline and the biggest is large enough that O(N^2) effects are visible.
@@ -40,10 +48,6 @@ SIZES = [
     dict(N=3, K=2, M=3),  # 15 pipes
     dict(N=4, K=2, M=3),  # 31 pipes
 ]
-
-
-def _peak_rss_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0  # ru_maxrss is KiB on linux
 
 
 def _state_fingerprint(system) -> dict:
@@ -73,87 +77,82 @@ def _state_fingerprint(system) -> dict:
     }
 
 
-def bench_one(label: str, size: dict) -> dict:
-    print(f"\n--- {label} :: N={size['N']} K={size['K']} M={size['M']} ---", flush=True)
-    medium = CoolPropMedium("Air", disable_warnings=True)
-    system = TreeSystem(medium, **size)
-    n_pipes, n_splitters, n_outlets = system.topology()
+def run_child(size: dict) -> None:
+    """One size, one pass (called in a fresh process by the parent)."""
+    import contextlib
+    import io
 
-    # Force a clean baseline before measuring.
-    gc.collect()
-    tracemalloc.start()
-    rss_before = _peak_rss_mb()
+    from hydrogen import CoolPropMedium
+    from tutorials.pipe_tree import TreeSystem, _bernoulli_warm_start
 
-    t0 = time.perf_counter()
-    system.instantiate(
-        aditional_modules=system.medium.modules,
-        max_remove_trival_passes=4,
-    )
-    t_inst = time.perf_counter() - t0
-
-    gc.collect()
-    cur_py_after_inst, peak_py_after_inst = tracemalloc.get_traced_memory()
-    rss_after_inst = _peak_rss_mb()
-
-    warm_m_dot = _bernoulli_warm_start(system)
-    for var in system.active_vars_references:
-        full = getattr(var, "full_name", "")
-        if (full.endswith(".m_dot_in") or full.endswith(".m_dot_out")
-                or ".m_dot_out_" in full):
-            depth = full.count(".child_")
-            var.value = warm_m_dot / (system.K ** depth)
-
-    t0 = time.perf_counter()
-    system.initialise(relaxation=0.5, max_iter=400)
-    t_init = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    for _ in range(5):
-        system.solve_dae_step(0.05)
-        system.next_step()
-    t_solve = time.perf_counter() - t0
-
-    rss_after_solve = _peak_rss_mb()
-    cur_py_total, peak_py_total = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-
-    fp = _state_fingerprint(system)
-
-    result = {
-        "label": label,
-        "N": size["N"], "K": size["K"], "M": size["M"],
-        "n_pipes": n_pipes, "n_splitters": n_splitters, "n_outlets": n_outlets,
-        "t_instantiate_s": round(t_inst, 3),
-        "t_initialise_s": round(t_init, 3),
-        "t_solve5_s": round(t_solve, 3),
-        "rss_before_mb": round(rss_before, 1),
-        "rss_after_inst_mb": round(rss_after_inst, 1),
-        "rss_after_solve_mb": round(rss_after_solve, 1),
-        "py_peak_after_inst_mb": round(peak_py_after_inst / (1024 * 1024), 1),
-        "py_cur_after_inst_mb": round(cur_py_after_inst / (1024 * 1024), 1),
-        "py_peak_total_mb": round(peak_py_total / (1024 * 1024), 1),
-        "py_cur_total_mb": round(cur_py_total / (1024 * 1024), 1),
-        **fp,
-    }
-    print(json.dumps(result, indent=2), flush=True)
-    return result
+    with child() as b:
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            medium = CoolPropMedium("Air", disable_warnings=True)
+            system = TreeSystem(medium, **size)
+            n_pipes, n_splitters, n_outlets = system.topology()
+            with b.phase("instantiate"):
+                system.instantiate(aditional_modules=system.medium.modules,
+                                   max_remove_trival_passes=4)
+            warm_m_dot = _bernoulli_warm_start(system)
+            for var in system.active_vars_references:
+                full = getattr(var, "full_name", "")
+                if (full.endswith(".m_dot_in") or full.endswith(".m_dot_out")
+                        or ".m_dot_out_" in full):
+                    depth = full.count(".child_")
+                    var.value = warm_m_dot / (system.K ** depth)
+            with b.phase("initialise"):
+                system.initialise(relaxation=0.5, max_iter=400)
+            with b.phase("solve5"):
+                for _ in range(5):
+                    system.solve_dae_step(0.05)
+                    system.next_step()
+        b.put("n_pipes", n_pipes)
+        b.put("n_splitters", n_splitters)
+        b.put("n_outlets", n_outlets)
+        for k, v in _state_fingerprint(system).items():
+            b.put(k, v)
 
 
-def main():
-    label = os.environ.get("BENCH_LABEL", "baseline")
-    all_results = []
-    for size in SIZES:
-        # Skip the largest unless the user asks for it (it's the slowest).
-        if size["N"] >= 4 and os.environ.get("BENCH_SKIP_LARGE"):
-            continue
-        all_results.append(bench_one(label, size))
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--sizes", type=int, nargs="+", default=list(range(len(SIZES))),
+                    help="indices into SIZES")
+    add_pass_args(ap)
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["child"]:
+        run_child(dict(N=int(argv[1]), K=int(argv[2]), M=int(argv[3])))
+        return
+    args = ap.parse_args(argv)
 
     from hydrogen import local_results_path
-    out_path = Path(local_results_path("benchmarks", "bench_pipe_tree.jsonl"))
-    with out_path.open("a") as f:
-        for r in all_results:
-            f.write(json.dumps(r) + "\n")
-    print(f"\nAppended {len(all_results)} rows to {out_path}", flush=True)
+    history = Path(local_results_path("benchmarks", "bench_pipe_tree.jsonl"))
+    prof_dir = Path(local_results_path("benchmarks", "bench_pipe_tree_prof")) \
+        if args.cprofile else None
+    passes = passes_from(args)
+
+    print(f"{'pipes':>5} {'n_v':>5} | {'inst':>7} {'init':>6} {'5 steps':>8} | "
+          f"{'cold inst':>9} | {'prof inst':>9} {'RSS':>6} {'py heap':>7} | hash")
+    for k in args.sizes:
+        size = SIZES[k]
+        res = run_passes(python_cmd(__file__, "child", size["N"], size["K"], size["M"]),
+                         config=dict(size), passes=passes, repeats=args.repeats,
+                         history=history, cprofile_dir=prof_dir)
+        t = res["timing"]
+        c = res.get("cold", {})
+        pr = res.get("profile", {})
+
+        def f(row, key, fmt="{:.2f}"):
+            v = row.get(key)
+            return fmt.format(v) if isinstance(v, (int, float)) else "-"
+        print(f"{t['n_pipes']:>5} {t['n_vars_active']:>5} | {f(t, 't_instantiate'):>7} "
+              f"{f(t, 't_initialise'):>6} {f(t, 't_solve5', '{:.3f}'):>8} | "
+              f"{f(c, 't_instantiate'):>9} | {f(pr, 't_instantiate'):>9} "
+              f"{f(pr, 'peak_rss_mb', '{:.0f}'):>6} {f(pr, 'py_heap_peak_mb', '{:.1f}'):>7} | "
+              f"{t['leaf_m_dot_hash']}", flush=True)
+    print(f"\ntimes in s: timing pass = median of {args.repeats} uninstrumented runs; "
+          f"'prof' = profile pass (tracemalloc on); rows appended to {history}")
 
 
 if __name__ == "__main__":
