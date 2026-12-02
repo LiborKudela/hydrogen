@@ -116,12 +116,15 @@ def test_values_exact_across_dome(src, tab):
 
 
 def test_batch_equals_scalar(tab):
+    """Array and single-value calls agree.  Single values take a separate
+    float fast path (`TabulatedMedium._eval_prop_s`, same formulas without
+    NumPy), so agreement is to rounding, not bitwise."""
     p = np.linspace(2e5, 25e5, 40)
     h = np.linspace(tab.h_min + 1e3, tab.h_max - 1e3, 40)
     batch = tab.eval_rho_ph(p, h)
     scal = np.array([tab.eval_rho_ph(float(pi), float(hi))
                      for pi, hi in zip(p, h)])
-    assert np.allclose(batch, scal, rtol=0, atol=0)
+    assert np.allclose(batch, scal, rtol=1e-12, atol=0)
     assert getattr(tab.eval_rho_ph, "_hydrogen_vectorised", False)
 
 

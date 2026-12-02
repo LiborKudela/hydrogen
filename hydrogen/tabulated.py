@@ -66,6 +66,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from bisect import bisect_left
 from collections import OrderedDict
 from pathlib import Path
 
@@ -139,6 +141,27 @@ def _join(A, B, S, use_B):
     return f, fp, fh, fpp, fph, fhh
 
 
+def _smoothstep_s(t):
+    """Scalar `_quintic_smoothstep`."""
+    tc = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return (tc ** 3 * (10.0 + tc * (-15.0 + 6.0 * tc)),
+            30.0 * tc ** 2 * (1.0 + tc * (-2.0 + tc)),
+            60.0 * tc * (1.0 + tc * (-3.0 + 2.0 * tc)))
+
+
+def _join_s(A, B, S, use_B):
+    """Scalar `_join` (same formulas on Python floats)."""
+    a, ap, ah, app, aph, ahh = A
+    b, bp, bh, bpp, bph, bhh = B
+    s, sp_, sh, spp, sph, shh = S
+    return (b if use_B else a,
+            ap + s * (bp - ap),
+            ah + s * (bh - ah),
+            app + s * (bpp - app) + sp_ * (bp - ap),
+            aph + s * (bph - aph) + 0.5 * (sh * (bp - ap) + sp_ * (bh - ah)),
+            ahh + s * (bhh - ahh) + sh * (bh - ah))
+
+
 class _Sat1D:
     """Saturation-line quantity as a cubic spline of pressure, evaluated
     together with its first and second derivatives in a single pass (one
@@ -149,6 +172,20 @@ class _Sat1D:
         cs = CubicSpline(p_grid, values, extrapolate=True)
         self._x = cs.x
         self._c = np.ascontiguousarray(cs.c)     # (4, n-1), highest power first
+        # plain-Python copies for the scalar path (no NumPy per call)
+        self._xl = self._x.tolist()
+        self._cl = self._c.T.tolist()
+
+    def scalar(self, p):
+        """``__call__`` for one float pressure."""
+        xl = self._xl
+        i = bisect_left(xl, p) - 1
+        i = 0 if i < 0 else (len(xl) - 2 if i > len(xl) - 2 else i)
+        t = p - xl[i]
+        c3, c2, c1, c0 = self._cl[i]
+        return (((c3 * t + c2) * t + c1) * t + c0,
+                (3.0 * c3 * t + 2.0 * c2) * t + c1,
+                6.0 * c3 * t + 2.0 * c2)
 
     def __call__(self, p):
         p = np.asarray(p, dtype=float)
@@ -218,6 +255,37 @@ class _Bicubic2D:
                       [2.0, -2.0, 1.0, 1.0]])
         self._A = np.einsum("mk,ijkl,nl->ijmn", H, D, H)
         self._A = np.ascontiguousarray(self._A)
+        self._xl = self._x.tolist()
+        self._yl = self._y.tolist()
+
+    def scalar_all(self, X, Y, order=2):
+        """``ev_all`` for one point, on Python floats (Horner on the cell's
+        bicubic patch): same values as the array path up to rounding."""
+        if self._A is None:
+            return tuple(float(np.asarray(r).reshape(-1)[0])
+                         for r in self.ev_all(X, Y, order))
+        xl, yl = self._xl, self._yl
+        i = bisect_left(xl, X) - 1
+        i = 0 if i < 0 else (len(xl) - 2 if i > len(xl) - 2 else i)
+        j = bisect_left(yl, Y) - 1
+        j = 0 if j < 0 else (len(yl) - 2 if j > len(yl) - 2 else j)
+        hx = xl[i + 1] - xl[i]
+        hy = yl[j + 1] - yl[j]
+        u = (X - xl[i]) / hx
+        v = (Y - yl[j]) / hy
+        A = self._A[i, j].tolist()
+        AV = [a0 + v * (a1 + v * (a2 + v * a3)) for a0, a1, a2, a3 in A]
+        ADv = [a1 + v * (2.0 * a2 + 3.0 * v * a3) for _a0, a1, a2, a3 in A]
+        f = AV[0] + u * (AV[1] + u * (AV[2] + u * AV[3]))
+        fx = (AV[1] + u * (2.0 * AV[2] + 3.0 * u * AV[3])) / hx
+        fy = (ADv[0] + u * (ADv[1] + u * (ADv[2] + u * ADv[3]))) / hy
+        if order < 2:
+            return f, fx, fy, 0.0, 0.0, 0.0
+        AVv = [2.0 * a2 + 6.0 * v * a3 for _a0, _a1, a2, a3 in A]
+        fxx = (2.0 * AV[2] + 6.0 * u * AV[3]) / (hx * hx)
+        fxy = (ADv[1] + u * (2.0 * ADv[2] + 3.0 * u * ADv[3])) / (hx * hy)
+        fyy = (AVv[0] + u * (AVv[1] + u * (AVv[2] + u * AVv[3]))) / (hy * hy)
+        return f, fx, fy, fxx, fxy, fyy
 
     def ev_all(self, X, Y, order=2):
         """Value and derivatives (f, fx, fy, fxx, fxy, fyy) at (X, Y)."""
@@ -342,6 +410,46 @@ class _MappedSurface:
         fhh = Fss * s_h ** 2
         return F, fp, fh, fpp, fph, fhh
 
+    def scalar_eval(self, p, h, order=2, sat_t=None):
+        """`eval` for one float point (same mapping, clamping and linear
+        extension, on Python floats)."""
+        if self._kind == "plain":
+            sig, s_p, s_h, s_pp, s_ph = h, 0.0, 1.0, 0.0, 0.0
+        else:
+            if self._kind == "liquid":
+                hl, hl1, hl2 = sat_t if sat_t is not None else self._sat.scalar(p)
+                a, a1, a2 = self._h_lo, 0.0, 0.0
+                d, d1, d2 = hl - self._h_lo, hl1, hl2
+            else:
+                hv, hv1, hv2 = sat_t if sat_t is not None else self._sat.scalar(p)
+                a, a1, a2 = hv, hv1, hv2
+                d, d1, d2 = self._h_hi - hv, -hv1, -hv2
+            sig = (h - a) / d
+            s_h = 1.0 / d
+            s_p = -(a1 + sig * d1) / d
+            s_ph = -d1 / d ** 2
+            s_pp = -(a2 + 2.0 * s_p * d1 + sig * d2) / d
+        if self._kind != "plain":
+            sc = 0.0 if sig < 0.0 else (1.0 if sig > 1.0 else sig)
+            e = sig - sc
+        else:
+            sc, e = sig, 0.0
+        extended = e != 0.0
+        F, Fp, Fs, Fpp, Fps, Fss = self._spl.scalar_all(
+            p, sc, order=2 if (order >= 2 or extended) else 1)
+        if extended:
+            F = F + Fs * e
+            Fp = Fp + Fps * e
+            Fs = Fs + Fss * e
+        fp = Fp + Fs * s_p
+        fh = Fs * s_h
+        if order < 2:
+            return F, fp, fh, 0.0, 0.0, 0.0
+        return (F, fp, fh,
+                Fpp + 2.0 * Fps * s_p + Fss * s_p ** 2 + Fs * s_pp,
+                Fps * s_h + Fss * s_p * s_h + Fs * s_ph,
+                Fss * s_h ** 2)
+
 
 class TabulatedMedium:
     """Spline-surrogate medium wrapping a slow source backend.
@@ -422,6 +530,7 @@ class TabulatedMedium:
         # makes at the SAME (p, h) pay the surface evaluation once.
         self._eval_cache = OrderedDict()
         self._eval_cache_size = 64
+        self._scalar_cache = {}
 
         if validate:
             self._validate()
@@ -897,6 +1006,102 @@ class TabulatedMedium:
             self._eval_cache.popitem(last=False)
         return res
 
+    # --- scalar fast path ----------------------------------------------------
+    #
+    # A model whose equation templates have few instances evaluates them one
+    # instance at a time, so the medium is called with plain floats.  The
+    # array path above costs ~200 us per such call (NumPy overhead on 0-d
+    # arrays dominates: clip / stack / einsum on single values).  The chain
+    # below repeats the same formulas on Python floats -- bisect + Horner on
+    # the cell's bicubic patch -- a few us per call, same values up to
+    # rounding.
+
+    def _blend_S_s(self, h, edge_t):
+        w = self.blend_width
+        e, e1, e2 = edge_t
+        q, qp, qpp = _smoothstep_s((h - e) / w + 0.5)
+        t_h, t_p, t_pp = 1.0 / w, -e1 / w, -e2 / w
+        return (q, qp * t_p, qp * t_h, qpp * t_p ** 2 + qp * t_pp,
+                qpp * t_p * t_h, qpp * t_h ** 2)
+
+    def _dome_eval_s(self, prop, p, h, hl_t, hv_t):
+        hl, hl1, hl2 = hl_t
+        hv, hv1, hv2 = hv_t
+        W, W1, W2 = hv - hl, hv1 - hl1, hv2 - hl2
+        x = (h - hl) / W
+        x = -0.1 if x < -0.1 else (1.1 if x > 1.1 else x)
+        x_h = 1.0 / W
+        x_p = -(hl1 + x * W1) / W
+        x_ph = -W1 / W ** 2
+        x_pp = -(hl2 + 2.0 * x_p * W1 + x * W2) / W
+        if prop == "rho":
+            rl, rl1, rl2 = self._sat["rho_l"].scalar(p)
+            rv, rv1, rv2 = self._sat["rho_v"].scalar(p)
+            vl, vv = 1.0 / rl, 1.0 / rv
+            vl1, vv1 = -rl1 / rl ** 2, -rv1 / rv ** 2
+            vl2 = (2.0 * rl1 ** 2 / rl - rl2) / rl ** 2
+            vv2 = (2.0 * rv1 ** 2 / rv - rv2) / rv ** 2
+            dv, dv1, dv2 = vv - vl, vv1 - vl1, vv2 - vl2
+            v = vl + x * dv
+            v_p = vl1 + x_p * dv + x * dv1
+            v_h = x_h * dv
+            v_pp = vl2 + x_pp * dv + 2.0 * x_p * dv1 + x * dv2
+            v_ph = x_ph * dv + x_h * dv1
+            r = 1.0 / v
+            r2 = r * r
+            r3 = r2 * r
+            return (r, -v_p * r2, -v_h * r2, 2.0 * v_p ** 2 * r3 - v_pp * r2,
+                    2.0 * v_p * v_h * r3 - v_ph * r2, 2.0 * v_h ** 2 * r3)
+        gl, gl1, gl2 = self._sat[f"{prop}_l"].scalar(p)
+        gv, gv1, gv2 = self._sat[f"{prop}_v"].scalar(p)
+        dg, dg1, dg2 = gv - gl, gv1 - gl1, gv2 - gl2
+        return (gl + x * dg, gl1 + x_p * dg + x * dg1, x_h * dg,
+                gl2 + x_pp * dg + 2.0 * x_p * dg1 + x * dg2,
+                x_ph * dg + x_h * dg1, 0.0)
+
+    def _eval_prop_s(self, prop, p, h, order):
+        """`_eval_prop` for one float point."""
+        pc = self.p_min if p < self.p_min else (self.p_max if p > self.p_max else p)
+        hc = self.h_min if h < self.h_min else (self.h_max if h > self.h_max else h)
+        o = max(order, 1)
+        if not self._two_phase:
+            F = self._surf[f"all_{prop}"].scalar_eval(pc, hc, o)
+        else:
+            hl_t = self._sat["h_l"].scalar(pc)
+            hv_t = self._sat["h_v"].scalar(pc)
+            F = self._dome_eval_s(prop, pc, hc, hl_t, hv_t)
+            if self._has_liq:
+                liq = self._surf[f"liq_{prop}"].scalar_eval(pc, hc, o, sat_t=hl_t)
+                F = _join_s(liq, F, self._blend_S_s(hc, hl_t), hc > hl_t[0])
+            if self._has_vap:
+                vap = self._surf[f"vap_{prop}"].scalar_eval(pc, hc, o, sat_t=hv_t)
+                F = _join_s(F, vap, self._blend_S_s(hc, hv_t), hc > hv_t[0])
+        dp, dh = p - pc, h - hc
+        if dp != 0.0 or dh != 0.0:
+            f, fp, fh, fpp, fph, fhh = F
+            if prop in self._POSITIVE_PROPS:
+                u = (fp * dp + fh * dh) / f
+                g = math.exp(-40.0 if u < -40.0 else (40.0 if u > 40.0 else u))
+                F = (f * g, fp * g, fh * g, fpp * g, fph * g, fhh * g)
+            else:
+                F = (f + fp * dp + fh * dh, fp, fh, fpp, fph, fhh)
+        return F
+
+    #: entries of the scalar cache (value + all partials per (prop, p, h))
+    _SCALAR_CACHE_SIZE = 4096
+
+    def _eval_scalar_cached(self, prop, p, h):
+        key = (prop, p, h)
+        cache = self._scalar_cache
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        res = self._eval_prop_s(prop, p, h, _PROPS[prop])
+        if len(cache) >= self._SCALAR_CACHE_SIZE:
+            cache.clear()              # cheap; a Newton iteration refills it
+        cache[key] = res
+        return res
+
     # =====================================================================
     # public evaluator surface (mirrors CoolPropMedium)
     # =====================================================================
@@ -907,9 +1112,9 @@ class TabulatedMedium:
         def _eval(p, h):
             scalar = not (isinstance(p, np.ndarray) and np.ndim(p) > 0) and \
                      not (isinstance(h, np.ndarray) and np.ndim(h) > 0)
-            res = self._eval_cached(prop, p, h)[comp]
             if scalar:
-                return float(res.reshape(-1)[0]) if res.size else float(res)
+                return self._eval_scalar_cached(prop, float(p), float(h))[comp]
+            res = self._eval_cached(prop, p, h)[comp]
             shape = np.broadcast_shapes(np.shape(p), np.shape(h))
             return np.broadcast_to(res, shape).copy() if res.shape != shape \
                 else res
@@ -1195,9 +1400,10 @@ class TabulatedMedium:
 
     def clear_cache(self):
         self._eval_cache.clear()
+        self._scalar_cache.clear()
 
     def print_cache_info(self):
         print(f"TabulatedMedium({self.medium}): eval LRU holds "
-              f"{len(self._eval_cache)} entries; "
+              f"{len(self._eval_cache)} array + {len(self._scalar_cache)} scalar entries; "
               f"validation max rel err: "
               f"{getattr(self, 'validation_max_rel_err', {})}")
