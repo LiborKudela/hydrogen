@@ -125,6 +125,10 @@ class CoolPropMedium:
         self.abstarct_state_pT = CP.AbstractState(backend, self.medium)
         self.abstarct_state_ps = CP.AbstractState(backend, self.medium)
         self.disable_warnings = disable_warnings
+        # Saturation-line transport (mu_l, mu_v, k_l, k_v) per pressure, for
+        # the two-phase mixture rule in `_transport`.  Lazily built state.
+        self._abstract_state_sat = None
+        self._sat_transport_cache = OrderedDict()
 
         # Per-instance cache size override -- falls back to the class
         # attribute (default 100), so users can either set the kwarg here
@@ -417,33 +421,105 @@ class CoolPropMedium:
             return (self.eval_drho_ph_dh(p, h + e)
                     - self.eval_drho_ph_dh(p, h - e)) / (2.0 * e)
 
+    # --- transport inside the two-phase dome ------------------------------------------
+    #
+    # CoolProp (>= 7) refuses viscosity / conductivity at two-phase states
+    # ("... is not defined for two-phase states").  Inside the dome we use the
+    # same convention as `TabulatedMedium`: linear in mass quality between the
+    # saturated-liquid and saturated-vapour values at the state's pressure.
+
+    _SAT_TRANSPORT_CACHE_SIZE = 256
+
+    def _sat_transport(self, p):
+        """``(mu_l, mu_v, k_l, k_v)`` at pressure `p` (Q=0 / Q=1 flashes)."""
+        key = float(p)
+        cache = self._sat_transport_cache
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        st = self._abstract_state_sat
+        if st is None:
+            try:
+                st = CP.AbstractState(self.backend, self.medium)
+                st.update(CP.PQ_INPUTS, key, 0.0)
+            except Exception:
+                # Tabular backends can lack PQ flashes.
+                st = CP.AbstractState("HEOS", self.medium)
+            self._abstract_state_sat = st
+        st.update(CP.PQ_INPUTS, key, 0.0)
+        mu_l, k_l = st.viscosity(), st.conductivity()
+        st.update(CP.PQ_INPUTS, key, 1.0)
+        mu_v, k_v = st.viscosity(), st.conductivity()
+        out = (mu_l, mu_v, k_l, k_v)
+        cache[key] = out
+        if len(cache) > self._SAT_TRANSPORT_CACHE_SIZE:
+            cache.popitem(last=False)
+        return out
+
+    @staticmethod
+    def _two_phase_quality(state):
+        """Mass quality of an updated `state` if it is inside the dome, else None."""
+        try:
+            q = state.Q()
+        except Exception:
+            return None
+        return q if 0.0 <= q <= 1.0 else None
+
+    def _transport(self, state, which):
+        """Viscosity (``which="mu"``) or conductivity (``"k"``) of an updated
+        `state`, with the linear-in-quality mixture inside the dome."""
+        try:
+            return state.viscosity() if which == "mu" else state.conductivity()
+        except ValueError:
+            q = self._two_phase_quality(state)
+            if q is None:
+                raise
+        mu_l, mu_v, k_l, k_v = self._sat_transport(state.p())
+        if which == "mu":
+            return mu_l + q * (mu_v - mu_l)
+        return k_l + q * (k_v - k_l)
+
+    def _transport_partial(self, which, wrt, p, h):
+        """d(mu|k)/d(p|h) at (p, h): CoolProp's analytic partial outside the
+        dome, a central difference of the mixture rule inside it (CoolProp
+        cannot differentiate transport there).  Falls back to a central
+        difference with a warning if the analytic partial fails elsewhere."""
+        self.set_state_ph(p, h)
+        st = self.abstarct_state_ph
+        eval_func = self.eval_mu_ph if which == "mu" else self.eval_k_ph
+        two_phase = self._two_phase_quality(st) is not None
+        if not two_phase:
+            ikey = CP.iviscosity if which == "mu" else CP.iconductivity
+            try:
+                if wrt == "p":
+                    return st.first_partial_deriv(ikey, CP.iP, CP.iHmass)
+                return st.first_partial_deriv(ikey, CP.iHmass, CP.iP)
+            except Exception:
+                if not self.disable_warnings:
+                    print(f"Warning: partial derivative of {which}_ph w.r.t. {wrt} failed, "
+                          f"using finite difference instead")
+        # Central difference.  The steps must sit well above the flash
+        # round-off: CoolProp >= 8 has no analytic transport partials even in
+        # single phase, and a 1e-3 Pa pressure step (the old default) gives
+        # O(100%) noise in d(mu)/dp -- enough to stall Newton on a noise floor.
+        if wrt == "p":
+            eps = max(10.0, 1e-5 * abs(p))
+            return (eval_func(p + eps, h) - eval_func(p - eps, h)) / (2 * eps)
+        eps = max(1.0, 1e-6 * abs(h))
+        return (eval_func(p, h + eps) - eval_func(p, h - eps)) / (2 * eps)
+
     # --- viscosity mu(p, h) -----------------------------------------------------------
 
     def eval_mu_ph(self, p, h):
         self.set_state_ph(p, h)
-        return self.abstarct_state_ph.viscosity()
+        return self._transport(self.abstarct_state_ph, "mu")
 
     def eval_dmu_ph_dp(self, p, h):
-        self.set_state_ph(p, h)
-        try:
-            dmu_dp = self.abstarct_state_ph.first_partial_deriv(CP.iviscosity, CP.iP, CP.iHmass)
-        except Exception:
-            if not self.disable_warnings:
-                print("Warning: partial derivative of mu_ph w.r.t. p failed, using finite difference instead")
-            eps = 1e-3
-            dmu_dp = (self.eval_mu_ph(p + eps, h) - self.eval_mu_ph(p - eps, h)) / (2 * eps)
-        return dmu_dp
+        return self._transport_partial("mu", "p", p, h)
 
     def eval_dmu_ph_dh(self, p, h):
-        self.set_state_ph(p, h)
-        try:
-            dmu_dh = self.abstarct_state_ph.first_partial_deriv(CP.iviscosity, CP.iHmass, CP.iP)
-        except Exception:
-            if not self.disable_warnings:
-                print("Warning: partial derivative of mu_ph w.r.t. h failed, using finite difference instead")
-            eps = 1e-3
-            dmu_dh = (self.eval_mu_ph(p, h + eps) - self.eval_mu_ph(p, h - eps)) / (2 * eps)
-        return dmu_dh
+        return self._transport_partial("mu", "h", p, h)
 
     # --- temperature T(p, h) ----------------------------------------------------------
 
@@ -477,29 +553,13 @@ class CoolPropMedium:
 
     def eval_k_ph(self, p, h):
         self.set_state_ph(p, h)
-        return self.abstarct_state_ph.conductivity()
+        return self._transport(self.abstarct_state_ph, "k")
 
     def eval_dk_ph_dp(self, p, h):
-        self.set_state_ph(p, h)
-        try:
-            dk_dp = self.abstarct_state_ph.first_partial_deriv(CP.iconductivity, CP.iP, CP.iHmass)
-        except Exception:
-            if not self.disable_warnings:
-                print("Warning: partial derivative of k_ph w.r.t. p failed, using finite difference instead")
-            eps = 1e-3
-            dk_dp = (self.eval_k_ph(p + eps, h) - self.eval_k_ph(p - eps, h)) / (2 * eps)
-        return dk_dp
+        return self._transport_partial("k", "p", p, h)
 
     def eval_dk_ph_dh(self, p, h):
-        self.set_state_ph(p, h)
-        try:
-            dk_dh = self.abstarct_state_ph.first_partial_deriv(CP.iconductivity, CP.iHmass, CP.iP)
-        except Exception:
-            if not self.disable_warnings:
-                print("Warning: partial derivative of k_ph w.r.t. h failed, using finite difference instead")
-            eps = 1e-3
-            dk_dh = (self.eval_k_ph(p, h + eps) - self.eval_k_ph(p, h - eps)) / (2 * eps)
-        return dk_dh
+        return self._transport_partial("k", "h", p, h)
 
     # --- smooth-HEM partials (central finite differences) -----------------------------
     #
@@ -664,7 +724,7 @@ class CoolPropMedium:
 
     def eval_mu_ph_batch(self, p, h):
         return self._batch_eval_ph(p, h, self.eval_mu_ph,
-                                   lambda s: s.viscosity())
+                                   lambda s: self._transport(s, "mu"))
 
     def eval_dmu_ph_dp_batch(self, p, h):
         # Note: `first_partial_deriv(iviscosity, ...)` is unsupported for some
@@ -704,7 +764,7 @@ class CoolPropMedium:
 
     def eval_k_ph_batch(self, p, h):
         return self._batch_eval_ph(p, h, self.eval_k_ph,
-                                   lambda s: s.conductivity())
+                                   lambda s: self._transport(s, "k"))
 
     def eval_dk_ph_dp_batch(self, p, h):
         # Same `iconductivity` partial-deriv caveat as `dmu_ph_*`.
@@ -803,6 +863,7 @@ class CoolPropMedium:
             getattr(self, _name).cache_clear()
         # Batch-evaluator state pool.
         self._batch_state_cache_ph.clear()
+        self._sat_transport_cache.clear()
 
 
 # Mark every batch evaluator as already-vectorised so `model.py`'s
