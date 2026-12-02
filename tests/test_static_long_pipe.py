@@ -1,4 +1,13 @@
-"""Static long pipes fail on fast valve-opening transients (saved_system_2)."""
+"""Static long pipes fail on fast valve-opening transients.
+
+System: a 10 bar pressure source opens into a 10 m pipe and a tank through a
+compressible valve whose opening ramps over 1 s.  A quasi-steady ("static")
+pipe cannot pressurise the line fast enough and the solve fails at the end
+of the ramp; the compressible level survives.  The system is a frozen copy
+(`tests/data/static_long_pipe_valve_ramp.json`, the `saved_system_2`
+tutorial as of commit af4f041) so tutorial edits cannot change what this
+test checks.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +19,7 @@ import pytest
 
 import hydrogen as hd
 
-_PROJECT = Path(__file__).resolve().parent.parent / "tutorials" / "saved_system_2.json"
+_PROJECT = Path(__file__).resolve().parent / "data" / "static_long_pipe_valve_ramp.json"
 _SIM = json.loads(_PROJECT.read_text())["sim_options"]
 
 
