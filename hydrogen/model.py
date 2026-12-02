@@ -21,6 +21,7 @@ import contextvars
 import gc
 import itertools
 import math
+import inspect
 import os
 import time
 
@@ -636,6 +637,12 @@ class Model:
         if port_a._connected_to is port_b and port_b._connected_to is port_a:
             return
 
+        # interface ports declared with port="auto" take their partner's kind
+        for x, y in ((port_a, port_b), (port_b, port_a)):
+            if getattr(x, "_adopt_kind", False) and x.kind != y.kind \
+                    and not getattr(y, "_adopt_kind", False):
+                x._adopt(y)
+
         if port_a.kind != port_b.kind:
             raise PortKindMismatchError(
                 f"Cannot connect ports of different kinds: "
@@ -1106,6 +1113,14 @@ class Model:
     # --- trivial-equation reduction ---------------------------------------------------
 
     @staticmethod
+    def _has_ext_fn(expr):
+        """Does ``expr`` call an external-block function (FEM output)?"""
+        if not expr.args:
+            return False
+        return any(getattr(type(a), "_hydrogen_ext_fn", False)
+                   for a in expr.atoms(sp.Function))
+
+    @staticmethod
     def _classify_linear(eq, param_set=None):
         """Try to express `eq` as `c0 + sum(ci * vi) == 0` where every `vi` is a
         sympy Symbol and every coefficient is a Number.
@@ -1130,8 +1145,10 @@ class Model:
         """
         if param_set is not None:
             # Any subexpression free of NON-parameter symbols (numbers and/or
-            # parameters only) is a constant coefficient.
-            if eq.free_symbols <= param_set:
+            # parameters only) is a constant coefficient -- unless it calls an
+            # external block (an FEM output depends on hidden field unknowns,
+            # whatever its visible arguments).
+            if eq.free_symbols <= param_set and not Model._has_ext_fn(eq):
                 return eq, {}
             if isinstance(eq, sp.Symbol):
                 # Has a non-parameter free symbol and is a bare Symbol -> it is
@@ -1142,7 +1159,7 @@ class Model:
                 coeff = sp.S.One
                 sym = None
                 for arg in eq.args:
-                    if arg.free_symbols <= param_set:
+                    if arg.free_symbols <= param_set and not Model._has_ext_fn(arg):
                         coeff = coeff * arg          # number or parameter expr
                     elif isinstance(arg, sp.Symbol):
                         if sym is not None:
@@ -2309,12 +2326,27 @@ class Model:
             return any(getattr(type(a), "_hydrogen_ext_output", False)
                        for a in expr.atoms(sp.Function))
 
+        # "fem" mode: only rows that call an external output qualify -- find
+        # them once instead of differentiating every candidate's equation
+        ext_rows = None
+        if mode == "fem":
+            ext_rows = {i for i, eq in enumerate(equations)
+                        if eq.has(sp.Function) and is_ext_output(eq)}
+            if not ext_rows:
+                return equations, var_symbols, {}
+            keep = set()
+            for i in ext_rows:
+                keep |= equations[i].free_symbols
+            candidates &= keep
+
         changed = True
         while changed:
             changed = False
             for v in sorted(candidates, key=lambda z: z.name):
                 live = [i for i in occ.get(v, ()) if i not in drop]
                 if len(live) != 1:
+                    continue
+                if ext_rows is not None and live[0] not in ext_rows:
                     continue
                 pv = current_to_prev.get(v)
                 if pv is not None and any(i not in drop for i in occ.get(pv, ())):
@@ -2361,6 +2393,16 @@ class Model:
         # along as an extra lambdify module dict.  Under MPI they also force
         # sequential lambdify (no fork() inside an MPI process).
         ext_blocks = _find_external_blocks(self)
+        for blk in ext_blocks:
+            # deferred build (mesh, forms, output ports) before any symbol
+            # is assigned
+            build = getattr(type(blk), "_ext_build", None)
+            if build is not None:
+                build(blk)
+        if any(getattr(blk, "_coupling", None) == "monolithic" for blk in ext_blocks):
+            # the monolithic coupler owns the Newton step: hydrogen's BLT plan
+            # (and its tearing analysis) would never be used
+            enable_blt = False
         if ext_blocks:
             aditional_modules = list(aditional_modules or [])
             for blk in ext_blocks:
@@ -2374,20 +2416,45 @@ class Model:
             # passes, regrouped by the lambdify classifier) are then simplified
             # consistently, so structural template invariants hold while the
             # per-`xreplace` re-canonicalisation cost collapses.
-            with _cheap_minmax_simplification():
-                result = self._instantiate_impl(
-                    cse=cse,
-                    aditional_modules=aditional_modules,
-                    max_remove_trival_passes=max_remove_trival_passes,
-                    lambda_cache_dir=lambda_cache_dir,
-                    max_remove_duplicate_passes=max_remove_duplicate_passes,
-                    enable_blt=enable_blt,
-                    max_remove_linear_block_passes=max_remove_linear_block_passes,
-                    eliminate_output_only=eliminate_output_only,
-                    enable_var_scaling=enable_var_scaling,
-                    eliminate_param_linear=eliminate_param_linear,
-                    numba=numba,
-                )
+            def _full():
+                with _cheap_minmax_simplification():
+                    return self._instantiate_impl(
+                        cse=cse,
+                        aditional_modules=aditional_modules,
+                        max_remove_trival_passes=max_remove_trival_passes,
+                        lambda_cache_dir=lambda_cache_dir,
+                        max_remove_duplicate_passes=max_remove_duplicate_passes,
+                        enable_blt=enable_blt,
+                        max_remove_linear_block_passes=max_remove_linear_block_passes,
+                        eliminate_output_only=eliminate_output_only,
+                        enable_var_scaling=enable_var_scaling,
+                        eliminate_param_linear=eliminate_param_linear,
+                        numba=numba,
+                    )
+
+            # Under MPI only rank 0 does the symbolic work; the other ranks
+            # rebuild the same evaluators from a plain-data image of the
+            # result (numeric plan + generated source).  Falls back to a full
+            # instantiate on every rank when the image cannot be formed.
+            comm = None
+            if ext_blocks and not numba and \
+                    os.environ.get("HYDROGEN_INSTANTIATE_BROADCAST", "1") != "0":
+                comms = [blk.comm for blk in ext_blocks if blk._ext_comm_size() > 1]
+                comm = comms[0] if comms else None
+            if comm is None:
+                result = _full()
+            elif comm.rank == 0:
+                result = _full()
+                try:
+                    img = self._export_instantiated(ext_blocks)
+                except Exception as exc:  # noqa: BLE001 -- fall back, never fail
+                    print(f"  [instantiate broadcast unavailable: {exc}]")
+                    img = None
+                comm.bcast(img, root=0)
+            else:
+                img = comm.bcast(None, root=0)
+                result = (_full() if img is None else
+                          self._import_instantiated(img, ext_blocks, aditional_modules))
             self._ext_blocks_list = ext_blocks
             for blk in ext_blocks:
                 blk._ext_bind(self)
@@ -3356,19 +3423,7 @@ class Model:
         # would otherwise be paid ~3 million times in a representative
         # `run_system` Newton solve.
         if n_vec:
-            medium_names = set()
-            for m in aditional_modules:
-                if isinstance(m, dict):
-                    medium_names.update(k for k, v in m.items() if callable(v))
-            for tid, use_vec in enumerate(self._vec_template_use):
-                if not use_vec:
-                    continue
-                g = template_lambdas[tid].__globals__
-                for name in medium_names:
-                    raw = g.get(name)
-                    if raw is None or getattr(raw, "_hydrogen_vectorised", False):
-                        continue
-                    g[name] = _vectorise_callable(raw)
+            self._patch_vectorised_globals(template_lambdas, aditional_modules)
 
         # ---- Optional numba JIT of the vectorised templates -----------------
         # Re-lambdify each vectorised template with a numba-friendly printer
@@ -3386,74 +3441,7 @@ class Model:
                 print("  [numba: no vectorised templates to jit]")
             _timings.append(("numba JIT", time.time() - _t0_numba, []))
 
-        def _eval_per_template(*args):
-            """Hybrid per-template residual + Jacobian evaluator.
-
-            Each template is evaluated either vectorised across its
-            instances (one lambda call returning length-`n_inst` arrays) or
-            instance-by-instance (the legacy path), based on the per-template
-            decision in `_vec_template_use`.  The `(template, instance)` ->
-            (residual_row, jvals_g) scatter is identical in both branches,
-            so we share the scatter code via a pre-allocated
-            `(n_outputs, n_inst_t)` work buffer.
-            """
-            vals_arr = np.asarray(args, dtype=float)
-            r = np.zeros((n_eq_local, 1))
-            jvals = np.zeros((self._jac_nnz, 1))
-            templates = self._template_lambdas
-            for tid in range(len(templates)):
-                eqr = self._vec_template_eq_rows[tid]
-                if eqr.size == 0:
-                    continue
-                rows = _template_rows(templates[tid], self._vec_template_use[tid],
-                                      self._vec_template_input_idx[tid], vals_arr,
-                                      self._vec_template_n_out[tid])
-                r[eqr, 0] = rows[0]
-                jac_g = self._vec_template_jac_g[tid]
-                if jac_g.size:
-                    jvals[jac_g, 0] = rows[
-                        self._vec_template_jac_out[tid],
-                        self._vec_template_jac_col[tid],
-                    ]
-            return r, jvals
-
-        # Cache the last-computed (residual, jac_values) keyed by `vals_arr`'s
-        # bytes so a Newton iteration that asks for residual then Jacobian only
-        # pays the per-instance loop once.
-        self._eval_cache = {"key": None, "r": None, "j": None}
-
-        def _eval_with_cache(*args):
-            key = bytes(np.asarray(args, dtype=float).tobytes())
-            if self._eval_cache["key"] == key:
-                return self._eval_cache["r"], self._eval_cache["j"]
-            r, j = _eval_per_template(*args)
-            self._eval_cache.update(key=key, r=r, j=j)
-            return r, j
-
-        def _residual_callable(*args):
-            r, _ = _eval_with_cache(*args)
-            return r
-
-        def _jac_values_callable(*args):
-            _, j = _eval_with_cache(*args)
-            return j
-
-        self.lambdified_eqs = _residual_callable
-        self._lambdified_jac_values = _jac_values_callable
-
-        # Backward-compat dense Jacobian assembler (rarely used now that the
-        # sparse Newton path is the default).
-        def _eval_jacobian_dense(*args):
-            J = np.zeros((n_eq_local, self.n_v))
-            if self._jac_nnz == 0:
-                return J
-            vals = np.asarray(self._lambdified_jac_values(*args)).reshape(-1)
-            J[self._jac_sparse_rows, self._jac_sparse_cols] = vals
-            return J
-
-        self.lambdified_jacobian = _eval_jacobian_dense
-        # Drop the now-unused symbolic Jacobian Matrix.
-        self.jacobian = None
+        self._install_evaluators(n_eq_local)
 
         # Membership must be tested against a SET: `improved_vars` is a list, so
         # the previous `var.symbol in self.improved_vars` was an O(n) scan run
@@ -3572,29 +3560,7 @@ class Model:
             self.improve_subs = {}
             self.record['subs'] = {}
 
-        # --- time-dependent Input signals --------------------------------------
-        # Each `Input` contributed two ordinary Parameters (`cur`/`prev`) into
-        # the param block.  Cache (input, slot_cur, slot_prev) so that
-        # `_refresh_inputs` can rewrite those two slots in place every time the
-        # integrator moves the time level -- no full `set_param_values` needed.
-        # Slot index == position in `raw_param_references`, which is the exact
-        # order the param block is laid out (the same invariant `initialise`
-        # relies on for `set_param_values`).
-        self._input_refs = []
-        inputs = self._collect_inputs()
-        if inputs:
-            param_index = {id(p): i for i, p in enumerate(self.raw_param_references)}
-            for inp in inputs:
-                i_cur = param_index.get(id(inp.components['cur']))
-                i_prev = param_index.get(id(inp.components['prev']))
-                if i_cur is not None and i_prev is not None:
-                    self._input_refs.append((inp, i_cur, i_prev))
-
-        # --- explicit time events ----------------------------------------------
-        # Aggregate every component's `declare_events()` (signal jumps / kinks)
-        # so `iter_run` can clip the step size to land just before/after each
-        # instant instead of integrating across the discontinuity.
-        self._event_times = self._collect_events()
+        self._setup_inputs_events()
 
         _t0_gc = time.time()
         gc.collect()
@@ -3737,6 +3703,217 @@ class Model:
         for label, why in skipped:
             print(f"    - {label}: {str(why)[:160]}")
         self._numba_template_stats = {"jitted": n_ok, "skipped": skipped}
+
+    #: plain (picklable) attributes of an instantiated system, sent from rank
+    #: 0 to the other ranks by the instantiate broadcast
+    _PLAN_ATTRS = (
+        "n_v", "n_p", "n_t", "_n_eq", "_n_instances", "_inst_template",
+        "_inst_state_indices", "_inst_eq_idx", "_jac_sparse_rows", "_jac_sparse_cols",
+        "_jac_inst", "_jac_out", "_jac_nnz", "_jac_csc_indices", "_jac_csc_indptr",
+        "_jac_csc_perm", "_vec_template_eq_rows", "_vec_template_input_idx",
+        "_vec_template_jac_col", "_vec_template_jac_g", "_vec_template_jac_out",
+        "_vec_template_n_out", "_vec_template_use", "var_scales", "_var_inv_scales",
+        "_var_scaling_active", "_scaled_delta_buf", "_merged_atols",
+        "_raw_passthrough_dst", "_raw_passthrough_src", "_raw_sub_dst", "_raw_total",
+        "_raw_cse", "values", "delta_values", "_blt_plan", "_eliminate_param_linear",
+        "_lambda_modules_sig", "_lambda_cache_dir",
+    )
+
+    @staticmethod
+    def _function_source(fn):
+        src = getattr(fn, "__hydrogen_source__", None)
+        if src is None:
+            src = inspect.getsource(fn)
+        return fn.__name__, src
+
+    def _export_instantiated(self, ext_blocks):
+        """Plain-data image of this instantiated system (rank 0 side of the
+        instantiate broadcast): numeric plan, generated source, unknowns as
+        indices into the deterministic raw-variable order."""
+        ext = []
+        for blk in ext_blocks:
+            data = blk._ext_export()
+            if data is None:
+                raise RuntimeError(f"{type(blk).__name__} cannot be exported")
+            ext.append(data)
+        raw_index = {v.symbol: i for i, v in enumerate(self.raw_vars_references)}
+        raw_sub = None
+        if self._raw_sub_dst.size:
+            raw_sub = self._function_source(self._get_lambdified_raw_subs())
+        return {
+            "plain": {k: getattr(self, k) for k in self._PLAN_ATTRS},
+            "improved": [raw_index[s] for s in self.improved_vars],
+            "templates": [self._function_source(fn) for fn in self._template_lambdas],
+            "raw_sub": raw_sub,
+            "record": {k: v for k, v in self.record.items() if k != "subs"},
+            "ext": ext,
+        }
+
+    @staticmethod
+    def _exec_source(name, src, namespace):
+        exec(compile(src, f"<hydrogen:{name}>", "exec"), namespace)
+        fn = namespace[name]
+        fn.__hydrogen_source__ = src
+        return fn
+
+    def _import_instantiated(self, img, ext_blocks, aditional_modules):
+        """Other ranks' side of the instantiate broadcast: no symbolic work --
+        number the tree, take the plan, exec the generated source."""
+        _t0 = time.time()
+        aditional_modules = list(aditional_modules or [])
+        self.assign_symbols(top_level=True)
+        for k, v in img["plain"].items():
+            setattr(self, k, v)
+        raws = self.raw_vars_references
+        self.improved_vars = [raws[i].symbol for i in img["improved"]]
+        improved = set(self.improved_vars)
+        self.active_vars_references = [v for v in raws if v.symbol in improved]
+        for blk, data in zip(ext_blocks, img["ext"]):
+            blk.declare_equations()          # registers the block's module functions
+            blk._ext_import(data)
+        all_modules = ["numpy"] + aditional_modules
+        self._template_lambdas = [
+            self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
+            for name, src in img["templates"]]
+        if any(self._vec_template_use):
+            self._patch_vectorised_globals(self._template_lambdas, aditional_modules)
+        self._install_evaluators(self._n_eq)
+        self._raw_modules = all_modules
+        self._raw_symbols_matrix = None
+        self._raw_sub_exprs = [None] * int(self._raw_sub_dst.size)
+        self._lambdified_raw_subs = None
+        if img["raw_sub"] is not None:
+            name, src = img["raw_sub"]
+            self._lambdified_raw_subs = self._exec_source(
+                name, src, self._build_lambdify_namespace(all_modules))
+        self.record.update(img["record"])
+        self.record["subs"] = {}
+        self.improve_subs = {}
+        self._ext_newton = None
+        for attr in ("all_raw_equations", "improved_equations", "all_raw_symbols",
+                     "all_improved_symbols", "all_improved_symbols_matrix",
+                     "raw_var_symbols", "raw_prev_var_symbols", "raw_param_symbols",
+                     "jacobian"):
+            setattr(self, attr, None)
+        self._setup_inputs_events()
+        print(f"Instantiated from rank 0's plan in {time.time() - _t0:.2f} s "
+              f"({self.n_v} unknowns, {len(self._template_lambdas)} templates)")
+        return None
+
+    def _setup_inputs_events(self):
+        # --- time-dependent Input signals --------------------------------------
+        # Each `Input` contributed two ordinary Parameters (`cur`/`prev`) into
+        # the param block.  Cache (input, slot_cur, slot_prev) so that
+        # `_refresh_inputs` can rewrite those two slots in place every time the
+        # integrator moves the time level -- no full `set_param_values` needed.
+        # Slot index == position in `raw_param_references`, which is the exact
+        # order the param block is laid out (the same invariant `initialise`
+        # relies on for `set_param_values`).
+        self._input_refs = []
+        inputs = self._collect_inputs()
+        if inputs:
+            param_index = {id(p): i for i, p in enumerate(self.raw_param_references)}
+            for inp in inputs:
+                i_cur = param_index.get(id(inp.components['cur']))
+                i_prev = param_index.get(id(inp.components['prev']))
+                if i_cur is not None and i_prev is not None:
+                    self._input_refs.append((inp, i_cur, i_prev))
+
+        # --- explicit time events ----------------------------------------------
+        # Aggregate every component's `declare_events()` (signal jumps / kinks)
+        # so `iter_run` can clip the step size to land just before/after each
+        # instant instead of integrating across the discontinuity.
+        self._event_times = self._collect_events()
+
+    def _patch_vectorised_globals(self, template_lambdas, aditional_modules):
+        """Swap the raw scalar medium callbacks in the globals of the templates
+        evaluated vectorised for array-tolerant wrappers (scalar templates keep
+        the raw callables: no per-call type check in the hot loop)."""
+        medium_names = set()
+        for m in aditional_modules:
+            if isinstance(m, dict):
+                medium_names.update(k for k, v in m.items() if callable(v))
+        for tid, use_vec in enumerate(self._vec_template_use):
+            if not use_vec:
+                continue
+            g = template_lambdas[tid].__globals__
+            for name in medium_names:
+                raw = g.get(name)
+                if raw is None or getattr(raw, "_hydrogen_vectorised", False):
+                    continue
+                g[name] = _vectorise_callable(raw)
+
+    def _install_evaluators(self, n_eq_local):
+        """Residual / Jacobian callables over the per-template plan
+        (`_template_lambdas`, `_vec_template_*`, `_jac_*`)."""
+        def _eval_per_template(*args):
+            """Hybrid per-template residual + Jacobian evaluator.
+
+            Each template is evaluated either vectorised across its
+            instances (one lambda call returning length-`n_inst` arrays) or
+            instance-by-instance (the legacy path), based on the per-template
+            decision in `_vec_template_use`.  The `(template, instance)` ->
+            (residual_row, jvals_g) scatter is identical in both branches,
+            so we share the scatter code via a pre-allocated
+            `(n_outputs, n_inst_t)` work buffer.
+            """
+            vals_arr = np.asarray(args, dtype=float)
+            r = np.zeros((n_eq_local, 1))
+            jvals = np.zeros((self._jac_nnz, 1))
+            templates = self._template_lambdas
+            for tid in range(len(templates)):
+                eqr = self._vec_template_eq_rows[tid]
+                if eqr.size == 0:
+                    continue
+                rows = _template_rows(templates[tid], self._vec_template_use[tid],
+                                      self._vec_template_input_idx[tid], vals_arr,
+                                      self._vec_template_n_out[tid])
+                r[eqr, 0] = rows[0]
+                jac_g = self._vec_template_jac_g[tid]
+                if jac_g.size:
+                    jvals[jac_g, 0] = rows[
+                        self._vec_template_jac_out[tid],
+                        self._vec_template_jac_col[tid],
+                    ]
+            return r, jvals
+
+        # Cache the last-computed (residual, jac_values) keyed by `vals_arr`'s
+        # bytes so a Newton iteration that asks for residual then Jacobian only
+        # pays the per-instance loop once.
+        self._eval_cache = {"key": None, "r": None, "j": None}
+
+        def _eval_with_cache(*args):
+            key = bytes(np.asarray(args, dtype=float).tobytes())
+            if self._eval_cache["key"] == key:
+                return self._eval_cache["r"], self._eval_cache["j"]
+            r, j = _eval_per_template(*args)
+            self._eval_cache.update(key=key, r=r, j=j)
+            return r, j
+
+        def _residual_callable(*args):
+            r, _ = _eval_with_cache(*args)
+            return r
+
+        def _jac_values_callable(*args):
+            _, j = _eval_with_cache(*args)
+            return j
+
+        self.lambdified_eqs = _residual_callable
+        self._lambdified_jac_values = _jac_values_callable
+
+        # Backward-compat dense Jacobian assembler (rarely used now that the
+        # sparse Newton path is the default).
+        def _eval_jacobian_dense(*args):
+            J = np.zeros((n_eq_local, self.n_v))
+            if self._jac_nnz == 0:
+                return J
+            vals = np.asarray(self._lambdified_jac_values(*args)).reshape(-1)
+            J[self._jac_sparse_rows, self._jac_sparse_cols] = vals
+            return J
+
+        self.lambdified_jacobian = _eval_jacobian_dense
+        # Drop the now-unused symbolic Jacobian Matrix.
+        self.jacobian = None
 
     @staticmethod
     def _build_lambdify_namespace(modules):

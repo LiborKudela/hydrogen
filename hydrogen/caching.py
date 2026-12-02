@@ -260,4 +260,7 @@ def load_lambdified_source(cache_dir: Path, key: str, namespace: dict):
         exec(compile(source, str(path), "exec"), namespace)
     except Exception:
         return None
-    return namespace.get(func_name)
+    fn = namespace.get(func_name)
+    if fn is not None:
+        fn.__hydrogen_source__ = source      # `inspect.getsource` cannot see it
+    return fn

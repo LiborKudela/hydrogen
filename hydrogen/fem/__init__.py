@@ -40,6 +40,8 @@ except ImportError as exc:  # pragma: no cover - depends on the environment
     ) from exc
 
 from .materials import Material, MaterialView, sympy_to_ufl
+from .interfaces import (Average, Distributed, Input, Integral, InterfacePort, LocalFlux,
+                         Mean, UniformFlux)
 from .mesh import FEMMesh
 from .model import FEMModel, FEMSolveError, Field, PointProbe
 from .partition import AlongPath, ByFunction, ByTags, Whole, helix_path
@@ -49,6 +51,8 @@ __all__ = [
     "FEMModel", "Field", "PointProbe", "FEMSolveError",
     "Material", "MaterialView", "sympy_to_ufl",
     "FEMMesh",
+    "Average", "Mean", "Integral", "LocalFlux", "Input", "UniformFlux", "Distributed",
+    "InterfacePort",
     "AlongPath", "ByTags", "ByFunction", "Whole", "helix_path",
     "FieldStore", "read_snapshot", "save_checkpoint", "load_checkpoint",
 ]

@@ -65,6 +65,8 @@ from ..components.control.control_components import RealSignal
 from ..components.thermofluid.ports import ThermalPort_TQ
 from ..model import Model, NewtonConvergenceFailure, Parameter, Variable
 from .materials import Material, MaterialView
+from .interfaces import Average, Distributed, Input, Integral, InterfacePort, LocalFlux, \
+    Mean, UniformFlux
 from .mesh import FEMMesh, release_heap
 from .partition import Partition, Whole
 from .symbolic import build_output_functions
@@ -107,11 +109,13 @@ class Field:
 
 
 class PointProbe:
-    """Value of a scalar field at a point (an FEM output)."""
+    """Value of a field at a point (an FEM output); ``component`` selects the
+    component of a vector field."""
 
-    def __init__(self, field, point):
+    def __init__(self, field, point, component=None):
         self.field = field
         self.point = np.asarray(point, dtype=float)
+        self.component = component
 
 
 class _NeedQuadrature(Exception):
@@ -318,6 +322,7 @@ class FEMModel(Model):
         self._distribute_1d = distribute_1d
         self._ksp_user = dict(ksp_options or {})
         self._xver = 0
+        self._inver = 0          # bumped when interface input values change
         self._linear_opt = linear
         self.comm = comm if comm is not None else MPI.COMM_WORLD
         if self.comm.size > 1 and "OMP_NUM_THREADS" not in os.environ:
@@ -331,13 +336,41 @@ class FEMModel(Model):
         self._uid = next(_uid)
         self._inputs: list[tuple[str, object]] = []      # (name, Parameter|Variable)
         self._bundles: list[dict] = []
+        #: bundle heat-flow inputs ``{name: (bundle index, patch)}``: applied
+        #: through one facet coefficient per bundle, not one Constant each
+        self._bundle_inputs: dict[str, tuple[int, int]] = {}
+        #: generic interfaces (`add_interface`) and their input channels
+        #: ``{name: (interface index, channel, patch)}``
+        self._ifaces: list[dict] = []
+        self._iface_inputs: dict[str, tuple[int, str, int]] = {}
         self._user_output_vars: dict[str, Variable] = {}
         self._fem_modules: dict = {}
         self._root = None
         self._store = None
         self.reset_stats()
+        self._built = False
+        self.build_stats: dict = {}
         super().__init__()
+        # mesh, spaces and forms are built at `instantiate` (`_ext_build`), when
+        # the whole model tree -- and later its connections -- exist; touching
+        # a built attribute earlier builds on demand (`__getattr__`)
+        self._ready = True
+
+    def __getattr__(self, name):
+        d = self.__dict__
+        if d.get("_ready") and d.get("_built") is False and not name.startswith("__"):
+            self._ext_build()
+            return getattr(self, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _ext_build(self):
+        """Build mesh, function spaces, forms and outputs (once)."""
+        if self.__dict__.get("_built"):
+            return
+        self._built = True
+        _t0 = time.perf_counter()
         self._build()
+        self.build_stats["t_total"] = time.perf_counter() - _t0
 
     def _form(self, f, entity_maps=None):
         """`fem.form` with this model's JIT options.
@@ -455,6 +488,7 @@ class FEMModel(Model):
             T_vars.append(T)
             Q_vars.append(Q)
             self._inputs.append((f"{name}_Q_{i}", Q))
+            self._bundle_inputs[f"{name}_Q_{i}"] = (len(self._bundles), i)
         self._bundles.append({"name": name, "surface": surface, "partition": partition,
                               "field": field, "ports": ports, "T": T_vars, "Q": Q_vars})
 
@@ -465,6 +499,75 @@ class FEMModel(Model):
                 return list(b["ports"])
         raise KeyError(f"no interface bundle {name!r}")
 
+    def add_interface(self, name, surface, channels, *, n=None, partition=None,
+                      port="auto", initial=None, depth=None, axisymmetric=False,
+                      cross_section=None, flow_orientation="in", atol=None):
+        """Couple ``surface`` (split into patches by ``partition``) through one
+        port per patch, ``{name}_{i}``, whose ``channels`` map onto fields --
+        see `hydrogen.fem.interfaces` (``Average``, ``Mean``, ``Integral``,
+        ``LocalFlux``, ``Input``, ``UniformFlux``, ``Distributed``).
+
+        ``port``: a port class (e.g. ``ThermalPort_TQ``) or ``"auto"`` (adopt
+        the kind of the connected port).  ``initial``: ``{channel: value}``.
+        ``depth`` / ``axisymmetric`` / ``cross_section``: measure factor for
+        2-D planar, 2-D axisymmetric (r = x[0]) and 1-D models, so averages
+        and flows are physical.  ``atol``: ``{channel: tol}`` for the step
+        controllers.  Monolithic coupling only.
+        """
+        if self._coupling != "monolithic":
+            raise NotImplementedError("add_interface needs coupling='monolithic'")
+        if partition is None:
+            if n not in (None, 1):
+                raise ValueError("add_interface: n > 1 needs a partition")
+            partition = Whole()
+        if not isinstance(partition, Partition):
+            raise TypeError("partition must be a hydrogen.fem partition")
+        n = partition.n if n is None else int(n)
+        if n != partition.n:
+            raise ValueError(f"add_interface: n={n} but partition has {partition.n}")
+        if sum(x is not None and x is not False for x in (depth, axisymmetric or None,
+                                                         cross_section)) > 1:
+            raise ValueError("add_interface: give at most one of depth / axisymmetric / "
+                             "cross_section")
+        initial, atol = dict(initial or {}), dict(atol or {})
+        known = (Average, Mean, Integral, LocalFlux, Input, UniformFlux, Distributed)
+        for ch, spec in channels.items():
+            if not isinstance(spec, known):
+                raise TypeError(f"interface {name!r}: channel {ch!r} must be one of "
+                                f"{[k.__name__ for k in known]}")
+        ii = len(self._ifaces)
+        flows = tuple(ch for ch, spec in channels.items() if spec.flux)
+        ports, vars_ = [], {ch: [] for ch in channels}
+        for i in range(n):
+            bind = {}
+            for ch, spec in channels.items():
+                var = Variable(float(initial.get(ch, 0.0)), atol=atol.get(ch))
+                vname = f"{name}_{ch}_{i}"
+                self.add_component(vname, var)
+                bind[ch] = var
+                vars_[ch].append(var)
+                if not spec.output:
+                    self._inputs.append((vname, var))
+                    self._iface_inputs[vname] = (ii, ch, i)
+            if port == "auto":
+                pt = InterfacePort(self, bind, flow_channels=flows,
+                                   flow_orientation=flow_orientation)
+            else:
+                pt = port(self, channels=bind, flow_orientation=flow_orientation)
+            self.add_port(f"{name}_{i}", pt)
+            ports.append(pt)
+        self._ifaces.append({"name": name, "surface": surface, "partition": partition,
+                             "channels": dict(channels), "vars": vars_, "ports": ports,
+                             "depth": depth, "axisymmetric": bool(axisymmetric),
+                             "cross_section": cross_section, "iface": True})
+
+    def interface_ports(self, name):
+        """The ports ``{name}_{i}`` of interface ``name`` (patch order)."""
+        for I in self._ifaces:
+            if I["name"] == name:
+                return list(I["ports"])
+        raise KeyError(f"no interface {name!r}")
+
     # residual helpers ------------------------------------------------- #
     def robin(self, u, v, h, T_inf, on):
         """Robin / Newton-cooling term ``h (u - T_inf) v ds(on)``."""
@@ -473,6 +576,59 @@ class FEMModel(Model):
     def neumann(self, v, q, on):
         """Prescribed flux ``q`` INTO the domain on ``on`` (``-q v ds``)."""
         return -q * v * self._ds(on)
+
+    # -- finite-volume (DG0) and weak-boundary helpers ------------------- #
+    def cell_centres(self):
+        """Cell midpoints as a DG0 vector field (cached)."""
+        xc = self.__dict__.get("_xc")
+        if xc is None:
+            gdim = self.mesh.geometry.dim
+            xc = fem.Function(fem.functionspace(self.mesh, ("DG", 0, (gdim,))))
+            xc.interpolate(lambda X: X[:gdim])          # DG0 interpolation = midpoint
+            self._xc = xc
+        return xc
+
+    def two_point_flux(self, k, u, v, on=None):
+        """Cell-centred FV diffusion ``k (u_K - u_L) / d_KL`` over interior
+        facets (``on``: a named interior surface, default all).  Exact for
+        linear fields on orthogonal meshes (boxes, extrusions); on skewed
+        cells it carries the usual non-orthogonality error."""
+        xc = self.cell_centres()
+        d = ufl.sqrt(ufl.dot(ufl.jump(xc), ufl.jump(xc)))
+        dS = self._dS_base if on is None else self._dS(on)
+        k_f = ufl.avg(k) if isinstance(k, ufl.core.expr.Expr) and k.ufl_shape == () \
+            and not isinstance(k, (ufl.constantvalue.ConstantValue, fem.Constant)) else k
+        return k_f * ufl.jump(u) * ufl.jump(v) / d * dS
+
+    def upwind_flux(self, b, u, v, on=None):
+        """First-order upwind advection ``(b.n) u_upwind`` over interior facets
+        (``b`` a velocity field / vector)."""
+        n = self._n
+        bn = ufl.dot(ufl.avg(b) if isinstance(b, fem.Function) else b, n("+"))
+        up = ufl.conditional(ufl.gt(bn, 0), u("+"), u("-"))
+        dS = self._dS_base if on is None else self._dS(on)
+        return bn * up * ufl.jump(v) * dS
+
+    def weak_dirichlet(self, u, v, g, on, k=1.0, kind="auto", penalty=10.0):
+        """``u = g`` on ``on`` imposed weakly.
+
+        ``kind="two_point"`` (DG0 / FV): flux ``k (u - g) / d`` to the face,
+        ``d`` the centre-to-face distance.  ``kind="nitsche"`` (continuous or
+        DG fields): symmetric Nitsche with penalty ``penalty * k / h``.
+        ``"auto"`` picks two-point for degree-0 fields."""
+        ds = self._ds(on)
+        if kind == "auto":
+            deg = u.function_space.ufl_element().embedded_superdegree
+            kind = "two_point" if deg == 0 else "nitsche"
+        if kind == "two_point":
+            d = ufl.dot(ufl.SpatialCoordinate(self.mesh) - self.cell_centres(), self._n)
+            return k * (u - g) / d * v * ds
+        if kind == "nitsche":
+            n, h = self._n, ufl.CellDiameter(self.mesh)
+            return (-k * ufl.dot(ufl.grad(u), n) * v
+                    - k * ufl.dot(ufl.grad(v), n) * (u - g)
+                    + penalty * k / h * (u - g) * v) * ds
+        raise ValueError("weak_dirichlet kind must be 'auto', 'two_point' or 'nitsche'")
 
     # default (empty) hooks -------------------------------------------- #
     def declare_mesh(self, comm):
@@ -501,7 +657,10 @@ class FEMModel(Model):
     # ================================================================== #
     def _build(self):
         comm = self.comm
+        bs = self.build_stats
+        _t0 = time.perf_counter()
         fm = self.declare_mesh(comm)
+        bs["t_mesh"] = time.perf_counter() - _t0
         if not isinstance(fm, FEMMesh):
             raise TypeError("declare_mesh must return a hydrogen.fem.FEMMesh")
         release_heap()   # mesh generator (gmsh) scratch -> back to the OS
@@ -515,7 +674,21 @@ class FEMModel(Model):
         # ---- constants: inputs + time block --------------------------
         self._consts = {}
         for name, comp in self._inputs:
+            if name in self._bundle_inputs or name in self._iface_inputs:
+                continue
             self._consts[name] = fem.Constant(msh, _SCALAR(comp.value))
+        #: generic inputs (one fem.Constant each) as (input index, name)
+        self._gen_in = [(j, name) for j, (name, _) in enumerate(self._inputs)
+                        if name not in self._bundle_inputs and name not in self._iface_inputs]
+        for ii, I in enumerate(self._ifaces):
+            I["in_pos"] = {ch: np.array([j for j, (name, _) in enumerate(self._inputs)
+                                         if self._iface_inputs.get(name, (None, None))[:2]
+                                         == (ii, ch)], dtype=np.int64)
+                           for ch, spec in I["channels"].items() if not spec.output}
+        for bi, b in enumerate(self._bundles):
+            b["in_pos"] = np.array([j for j, (name, _) in enumerate(self._inputs)
+                                    if self._bundle_inputs.get(name, (None,))[0] == bi],
+                                   dtype=np.int64)
         self._tconst = {k: fem.Constant(msh, _SCALAR(0.0)) for k in _T_BLOCK}
         for k, v in zip(("sch_p0", "sch_p1", "sch_a", "sch_b"), (1.0, 0.0, 0.5, 0.5)):
             self._tconst[k].value = v
@@ -553,11 +726,11 @@ class FEMModel(Model):
         else:
             self._dynamic = True
 
-        # ---- interface patches (re-tag facets before measures exist) ----
-        self._patch_measures = {}
-        for b in self._bundles:
-            self._split_patches(b)
+        # ---- interface patches: facet -> patch index ----------------------
+        for b in self._bundles + self._ifaces:
+            self._bundle_facets(b)
 
+        _t0 = time.perf_counter()
         try:
             self._build_forms()
         except _NeedQuadrature:
@@ -565,6 +738,7 @@ class FEMModel(Model):
                       for spec in self._fields.values())
             self._qdeg = 2 * deg
             self._build_forms()
+        bs["t_forms_outputs"] = time.perf_counter() - _t0 - bs.get("t_outputs", 0.0)
 
     def _build_forms(self):
         fm, msh = self.fmesh, self.mesh
@@ -599,9 +773,13 @@ class FEMModel(Model):
         ctx.update(self._u)
         self._mview = MaterialView(mats, self._chi, ctx)
 
-        # ---- patch areas ------------------------------------------------------
+        # ---- interface bundles: facet submesh, flux coefficient, areas -------
+        self._bundle_emaps = []
         for b in self._bundles:
-            self._patch_areas(b)
+            self._bundle_setup(b)
+        for I in self._ifaces:
+            I["wgt"] = self._iface_weight(I)
+            self._bundle_setup(I)
 
         # ---- D() machinery -------------------------------------------------
         self._qexprs = []        # [(placeholder, expr)]
@@ -628,12 +806,17 @@ class FEMModel(Model):
                      "t": self._tconst["t"], "model": self}
         self._n = n_vec
         F = _bind_hook(self.declare_residual, available, "declare_residual")
-        # interface Neumann terms (Q_i into the solid over patch i)
+        # interface Neumann terms: Q_i / A_i into the solid over patch i, as
+        # ONE integral per bundle with a per-facet flux coefficient (one kernel
+        # however many patches; values set by `_set_args`)
         for b in self._bundles:
-            vb = v_ns[b["field"]]
-            ds_b = self._patch_measures[b["name"]]
-            for i, (Q, A) in enumerate(zip(b["Q"], b["areas"])):
-                F = F - (self._consts[f"{b['name']}_Q_{i}"] / A) * vb * ds_b(i)
+            F = F - b["qf"] * v_ns[b["field"]] * self._ds(b["surface"])
+        self._iface_avail = {"f": f_ns, "p": p_ns, "x": x, "n": n_vec, "m": self._mview,
+                             "model": self}
+        for I in self._ifaces:
+            term = self._iface_terms(I, v_ns)
+            if term is not None:
+                F = F + term
 
         # ---- step / init residuals ----------------------------------------
         tc = self._tconst
@@ -677,15 +860,25 @@ class FEMModel(Model):
             prob = fpetsc.NonlinearProblem(
                 self._F[mode], self._unknowns[mode], petsc_options_prefix=prefix,
                 bcs=self._bcs[mode], J=self._J[mode], kind="mpi",
-                petsc_options=opts, entity_maps=self._entity_maps or None,
+                petsc_options=opts,
+                entity_maps=(self._entity_maps + self._bundle_emaps) or None,
                 jit_options=self._jit)
             self._wrap_jacobian(mode, prob)
             self._problems[mode] = prob
             self._compiled_F[mode] = prob.F
             self._compiled_J[mode] = prob.J
 
+        # ---- interface bundle operators (one sparse matrix per bundle) -------
+        for b in self._bundles:
+            self._bundle_operator(b)
+        self._bundle_layout()
+        for I in self._ifaces:
+            self._iface_forms(I)
+
         # ---- outputs -----------------------------------------------------------
+        _to = time.perf_counter()
         self._build_outputs()
+        self.build_stats["t_outputs"] = time.perf_counter() - _to
         self._affine = self._detect_affine() if self._coupling == "nested" else False
         if self._linear_opt is True and not self._affine:
             raise ValueError(f"{type(self).__name__}(linear=True): the problem is not "
@@ -696,6 +889,9 @@ class FEMModel(Model):
         self._memo = None
         self._base = None
         self._step_counter = 0
+        # build-time UFL derivative caches hold forms alive: release them
+        _CONST_INDEX.clear()
+        _DIFF_CACHE.clear()
         self._apply_initial()
 
     def _variable_input_idx(self):
@@ -707,7 +903,8 @@ class FEMModel(Model):
         only change between bases."""
         if self._linear_opt is False:
             return False
-        var_consts = [self._consts[self._inputs[j][0]] for j in self._variable_input_idx()]
+        var_consts = [self._consts[self._inputs[j][0]] for j in self._variable_input_idx()
+                      if self._inputs[j][0] in self._consts]
         for mode, unk in self._unknowns.items():
             for row in self._J[mode]:
                 for Jij in row:
@@ -832,19 +1029,371 @@ class FEMModel(Model):
             J.append(row)
         return J
 
-    def _split_patches(self, b):
-        fm, msh = self.fmesh, self.mesh
-        facets = fm.surface_facets(b["surface"])
-        mids = dmesh.compute_midpoints(msh, fm.fdim, facets) if facets.size else \
-            np.zeros((0, 3))
-        idx = b["partition"].assign(fm, facets, mids.T if mids.size else np.zeros((3, 0)))
-        if idx.size and idx.min() < 0:
+    # ------------------------------------------------------------------ #
+    # interface bundles: facet submesh + one sparse operator per bundle
+    # ------------------------------------------------------------------ #
+    def _bundle_facets(self, b):
+        """Facets of the bundle surface (local, sorted)."""
+        facets = np.unique(np.asarray(self.fmesh.surface_facets(b["surface"]), dtype=np.int32))
+        b["facets"] = facets
+
+    def _bundle_setup(self, b):
+        """Facet submesh of the bundle surface, the per-facet flux coefficient
+        ``qf = Q_i / A_i`` (DG0 on that submesh) and the patch areas -- one
+        assembly however many patches."""
+        fm, msh, fdim = self.fmesh, self.mesh, self.fmesh.fdim
+        n = b["partition"].n
+        sub, emap, _vmap, _gmap = dmesh.create_submesh(msh, fdim, b["facets"])
+        Qf = fem.functionspace(sub, ("DG", 0))
+        imap = sub.topology.index_map(fdim)
+        n_c = imap.size_local + imap.num_ghosts
+        parent = emap.sub_topology_to_topology(np.arange(n_c, dtype=np.int32), inverse=False)
+        mids = (dmesh.compute_midpoints(msh, fdim, parent) if n_c else np.zeros((0, 3)))
+        cell_patch = np.asarray(b["partition"].assign(
+            fm, parent, mids.T if n_c else np.zeros((3, 0))), dtype=np.int64)
+        if cell_patch.size and (cell_patch.min() < 0 or cell_patch.max() >= n):
             raise ValueError(f"bundle {b['name']!r}: some facets of {b['surface']!r} "
                              "were not assigned to a patch")
-        # patches become ordinary named surfaces "{surface}#{i}" of the one
-        # facet MeshTags (dolfinx allows a single subdomain_data per form)
-        b["patch_names"] = fm.split_surface(b["surface"], facets, idx, b["partition"].n)
-        self._patch_measures[b["name"]] = lambda i, _names=b["patch_names"]: self._ds(_names[i])
+        qmap = Qf.dofmap.index_map
+        dof_patch = np.zeros(qmap.size_local + qmap.num_ghosts, dtype=np.int64)
+        dof_patch[Qf.dofmap.list[:n_c, 0]] = cell_patch
+        w = ufl.TestFunction(Qf)
+        wgt = b.get("wgt")
+        af = fem.assemble_vector(fem.form((w if wgt is None else w * wgt)
+                                          * self._ds(b["surface"]), entity_maps=[emap],
+                                          jit_options=self._jit))
+        af.scatter_reverse(dolfinx.la.InsertMode.add)
+        n_own = qmap.size_local
+        A = np.bincount(dof_patch[:n_own], weights=af.array[:n_own],
+                        minlength=n).astype(np.float64)
+        A = self.comm.allreduce(A, op=MPI.SUM) if self.comm.size > 1 else A
+        if np.any(A <= 0):
+            i = int(np.flatnonzero(A <= 0)[0])
+            raise ValueError(f"bundle {b['name']!r}: patch {i} has zero area "
+                             "(partition too fine for the mesh?)")
+        b.update(sub=sub, emap=emap, Qf=Qf, qf=fem.Function(Qf, name=f"q_{b['name']}"),
+                 dof_patch=dof_patch, A=A, areas=[float(a) for a in A], cell_patch=cell_patch)
+        self._bundle_emaps.append(emap)
+
+    def _bundle_operator(self, b):
+        """``K[dof, i] = (1/A_i) int_patch_i phi_dof ds`` (owned field dofs x
+        patches).  The same matrix is the patch-average output row (``T = K^T u``)
+        and, negated, the residual's dependence on the patch heat flows."""
+        V = self._V[b["field"]]
+        if V.dofmap.index_map_bs != 1 or V.value_size != 1:
+            raise NotImplementedError("interface bundles need a scalar field")
+        n = b["partition"].n
+        frm = fem.form(ufl.TrialFunction(b["Qf"]) * ufl.TestFunction(V) * self._ds(b["surface"]),
+                       entity_maps=(self._entity_maps + [b["emap"]]), jit_options=self._jit)
+        Am = fem.assemble_matrix(frm)
+        Am.scatter_reverse()
+        G = Am.to_scipy(ghosted=False).tocsr()
+        # patch of every matrix column: the column map may carry ghosts the
+        # field's own facets do not -- send the owners' values forward
+        cmap = Am.index_map(1)
+        pv = dolfinx.la.vector(cmap, dtype=np.float64)
+        n_own_q = b["Qf"].dofmap.index_map.size_local
+        pv.array[:n_own_q] = b["dof_patch"][:n_own_q]
+        pv.scatter_forward()
+        col_patch = np.rint(pv.array[:G.shape[1]]).astype(np.int64)
+        S = sps.csr_matrix((1.0 / b["A"][col_patch], (np.arange(G.shape[1]), col_patch)),
+                           shape=(G.shape[1], n))
+        K = (G @ S).tocsr()
+        K.eliminate_zeros()
+        b["K"] = K
+        # owned field dofs carrying Dirichlet values (their residual rows do
+        # not depend on the heat flows)
+        n_own = K.shape[0]
+        mask = np.zeros(n_own, dtype=bool)
+        for rec in self._bc_specs:
+            if rec["field"] == b["field"]:
+                d = np.asarray(rec["dofs"])
+                mask[d[d < n_own]] = True
+        b["dir_mask"] = mask
+
+    # ------------------------------------------------------------------ #
+    # generic interfaces (`add_interface`)
+    # ------------------------------------------------------------------ #
+    def _iface_weight(self, I):
+        if I["depth"] is not None:
+            return fem.Constant(self.mesh, _SCALAR(float(I["depth"])))
+        if I["cross_section"] is not None:
+            return fem.Constant(self.mesh, _SCALAR(float(I["cross_section"])))
+        if I["axisymmetric"]:
+            return 2.0 * np.pi * ufl.SpatialCoordinate(self.mesh)[0]
+        return None
+
+    def _facet_function(self, I, per_patch, name):
+        fn = fem.Function(I["Qf"], name=name)
+        fn.x.array[:] = np.asarray(per_patch, dtype=float)[I["dof_patch"]]
+        return fn
+
+    def _facet_sums(self, I, form_c):
+        """Patch sums of a vector form on the facet space (collective)."""
+        vec = fem.assemble_vector(form_c)
+        vec.scatter_reverse(dolfinx.la.InsertMode.add)
+        n_own = I["Qf"].dofmap.index_map.size_local
+        # float64 always: with no local facets bincount returns int64, and a
+        # buffer Allreduce must see the same datatype on every rank
+        loc = np.bincount(I["dof_patch"][:n_own], weights=vec.array[:n_own],
+                          minlength=I["partition"].n).astype(np.float64)
+        if self.comm.size == 1:
+            return loc
+        out = np.empty_like(loc)
+        self.comm.Allreduce(loc, out, op=MPI.SUM)
+        return out
+
+    def _facet_cols(self, I, form_c, n):
+        """Bilinear form (field test x facet trial) -> owned field rows x
+        patches (columns summed per patch).  Collective."""
+        Am = fem.assemble_matrix(form_c)
+        Am.scatter_reverse()
+        G = Am.to_scipy(ghosted=False).tocsr()
+        pv = dolfinx.la.vector(Am.index_map(1), dtype=np.float64)
+        n_own_q = I["Qf"].dofmap.index_map.size_local
+        pv.array[:n_own_q] = I["dof_patch"][:n_own_q]
+        pv.scatter_forward()
+        col_patch = np.rint(pv.array[:G.shape[1]]).astype(np.int64)
+        S = sps.csr_matrix((np.ones(G.shape[1]), (np.arange(G.shape[1]), col_patch)),
+                           shape=(G.shape[1], n))
+        M = (G @ S).tocsr()
+        M.eliminate_zeros()
+        return M
+
+    def _iface_terms(self, I, v_ns):
+        """Coefficients of the interface and its residual terms."""
+        Qf = I["Qf"]
+        I["coef"] = {ch: fem.Function(Qf, name=f"{I['name']}_{ch}")
+                     for ch, sp in I["channels"].items() if not sp.output}
+        I["area_f"] = self._facet_function(I, I["A"], f"{I['name']}_area")
+        avail = dict(self._iface_avail, port=_NS(dict(I["coef"], area=I["area_f"])))
+        w = I["wgt"] if I["wgt"] is not None else ufl.as_ufl(1.0)
+        # the field equations are written per unit depth (planar 2-D) / per
+        # unit cross-section (1-D) and with the full 2*pi*r (axisymmetric):
+        # interface terms enter the residual with that same weight, while
+        # flows and averages use the physical measure `w`
+        rw = w if I["axisymmetric"] else ufl.as_ufl(1.0)
+        ds = self._ds(I["surface"])
+        I["w"], I["rw"], I["dsI"] = w, rw, ds
+        I["flux"] = []                       # (field, coefficient expression)
+        I["out_expr"] = {}                   # channel -> (expr, divide by area)
+        for ch, spec in I["channels"].items():
+            if isinstance(spec, UniformFlux):
+                I["flux"].append((spec.field, -I["coef"][ch] / I["area_f"]))
+            elif isinstance(spec, Distributed):
+                wexpr = _bind_hook(spec.w, avail, f"interface {I['name']!r} weight")
+                norm = self._facet_sums(I, fem.form(
+                    wexpr * w * ufl.TestFunction(Qf) * ds,
+                    entity_maps=self._entity_maps + [I["emap"]], jit_options=self._jit))
+                if np.any(norm <= 0):
+                    raise ValueError(f"interface {I['name']!r}: Distributed weight "
+                                     "integrates to <= 0 on a patch")
+                norm_f = self._facet_function(I, norm, f"{I['name']}_{ch}_norm")
+                I["flux"].append((spec.field, -I["coef"][ch] * wexpr / norm_f))
+            elif isinstance(spec, LocalFlux):
+                # q: flux INTO the field (as the port flow); residual -q v ds
+                q = _bind_hook(spec.q, avail, f"interface {I['name']!r} flux")
+                I["flux"].append((spec.field, -q))
+                I["out_expr"][ch] = (q, False)
+            elif isinstance(spec, Average):
+                I["out_expr"][ch] = (self._u[spec.field], True)
+            elif isinstance(spec, Mean):
+                I["out_expr"][ch] = (_bind_hook(spec.expr, avail, "Mean"), True)
+            elif isinstance(spec, Integral):
+                I["out_expr"][ch] = (_bind_hook(spec.expr, avail, "Integral"), False)
+        term = None
+        for fld, cexpr in I["flux"]:
+            t = cexpr * v_ns[fld] * rw * ds
+            term = t if term is None else term + t
+        return term
+
+    def _iface_forms(self, I):
+        """Compiled forms for the interface's coupling blocks and outputs."""
+        em = self._entity_maps + [I["emap"]]
+        Qf = I["Qf"]
+        dq, wq = ufl.TrialFunction(Qf), ufl.TestFunction(Qf)
+        w, ds = I["w"], I["dsI"]
+        dyn = set(id(u) for u in self._u.values()) | set(id(c) for c in I["coef"].values())
+
+        def static(form):
+            return not any(id(c) in dyn for c in form.coefficients())
+
+        def comp(form):
+            return fem.form(form, entity_maps=em, jit_options=self._jit)
+        ones = fem.Function(Qf)
+        ones.x.array[:] = 1.0
+        # C: dR/d(input channel) per field
+        I["Cform"] = {}
+        for cj, c in I["coef"].items():
+            ent = []
+            for fld in dict.fromkeys(f for f, _ in I["flux"]):
+                v = ufl.TestFunction(self._V[fld])
+                body = sum((ce for f, ce in I["flux"] if f == fld), ufl.as_ufl(0.0))
+                d = _nonempty(ufl.derivative(body * v * I["rw"] * ds, c, dq))
+                if d is not None:
+                    ent.append([fld, comp(d), static(d), None])
+            I["Cform"][cj] = ent
+        # outputs: values, field rows, direct partials
+        I["vform"], I["Lform"], I["dform"] = {}, {}, {}
+        for ch, (expr, _mean) in I["out_expr"].items():
+            I["vform"][ch] = comp(expr * wq * w * ds)
+            rows = []
+            for fld, u in self._u.items():
+                v = ufl.TestFunction(self._V[fld])
+                d = _nonempty(ufl.derivative(expr * dq * w * ds, u, v))
+                if d is not None:
+                    rows.append([fld, comp(d), static(d), None])
+            I["Lform"][ch] = rows
+            parts = []
+            for cj, c in I["coef"].items():
+                d = _nonempty(ufl.derivative(expr * wq * w * ds, c, ones))
+                parts.append([cj, comp(d) if d is not None else None,
+                              d is None or static(d), None])
+            I["dform"][ch] = parts
+
+    def _iface_values(self):
+        """Interface output values and direct partials at the current fields
+        and inputs (collective; cached per field / input update)."""
+        key = (self._xver, self._inver)
+        cache = self.__dict__.get("_iface_cache")
+        if cache is not None and cache[0] == key:
+            return cache[1], cache[2]
+        vals, parts = {}, {}
+        for I in self._ifaces:
+            A = I["A"]
+            for ch, (_expr, mean) in I["out_expr"].items():
+                v = self._facet_sums(I, I["vform"][ch])
+                if mean:
+                    v = v / A
+                pos = I["out_pos"][ch]
+                for i, o in enumerate(pos):
+                    vals[int(o)] = v[i]
+                cols = []
+                for ent in I["dform"][ch]:
+                    _cj, fc, st, cached = ent
+                    if fc is None:
+                        arr = np.zeros(len(pos))
+                    elif st and cached is not None:
+                        arr = cached
+                    else:
+                        arr = self._facet_sums(I, fc)
+                        if mean:
+                            arr = arr / A
+                        if st:
+                            ent[3] = arr
+                    cols.append(arr)
+                for i, o in enumerate(pos):
+                    parts[int(o)] = np.array([c[i] for c in cols]) if cols else np.zeros(0)
+        self._iface_cache = (key, vals, parts)
+        return vals, parts
+
+    def _iface_blocks(self, mode):
+        """dR/d(interface inputs) (n_loc x n_inputs) and d(interface
+        outputs)/d(fields) transposed (n_loc x n_outputs), current state."""
+        n_loc = self._problems[mode].x.getLocalSize()
+        cr, cc, cv, lr, lc, lv = [], [], [], [], [], []
+        for I in self._ifaces:
+            n = I["partition"].n
+            for cj, ents in I["Cform"].items():
+                for ent in ents:
+                    fld, fc, st, cached = ent
+                    M = cached if (st and cached is not None) else self._facet_cols(I, fc, n)
+                    if st:
+                        ent[3] = M
+                    K = M.tocoo()
+                    keep = ~self._dir_mask[fld][K.row]
+                    cr.append(self._field_pos[fld][K.row[keep]])
+                    cc.append(I["in_pos"][cj][K.col[keep]])
+                    cv.append(K.data[keep])
+            for ch, ents in I["Lform"].items():
+                mean = I["out_expr"][ch][1]
+                for ent in ents:
+                    fld, fc, st, cached = ent
+                    k = self._field_names.index(fld)
+                    if self._unknowns[mode][k] is not self._u[fld]:
+                        continue                 # init mode: the unknown is the rate
+                    M = cached if (st and cached is not None) else self._facet_cols(I, fc, n)
+                    if st:
+                        ent[3] = M
+                    K = M.tocoo()
+                    data = K.data / I["A"][K.col] if mean else K.data
+                    lr.append(self._field_pos[fld][K.row])
+                    lc.append(I["out_pos"][ch][K.col])
+                    lv.append(data)
+
+        def _mat(r, c, v, ncol):
+            if not r:
+                return sps.csr_matrix((n_loc, ncol))
+            return sps.csr_matrix((np.concatenate(v), (np.concatenate(r), np.concatenate(c))),
+                                  shape=(n_loc, ncol))
+        return (_mat(cr, cc, cv, len(self._inputs)), _mat(lr, lc, lv, len(self._outputs)))
+
+    def _bundle_layout(self):
+        """Owned dof ``k`` of field ``f`` -> local index in the problem vector."""
+        self._field_pos = {}
+        self._bundle_blk = {}
+        if not self._bundles and not self._ifaces:
+            return
+        prob = self._problems["step"]
+        unk = self._unknowns["step"]
+        vec = prob.x.duplicate()
+        for k, name in enumerate(self._field_names):
+            arrays = [fem.Function(u.function_space) for u in unk]
+            imap = arrays[k].function_space.dofmap.index_map
+            n_own = imap.size_local * arrays[k].function_space.dofmap.index_map_bs
+            arrays[k].x.array[:n_own] = np.arange(1, n_own + 1, dtype=np.float64)
+            fpetsc.assign(arrays, vec)
+            a = vec.getArray(readonly=True)
+            nz = np.flatnonzero(a)
+            pos = np.empty(n_own, dtype=np.int64)
+            pos[np.rint(a[nz]).astype(np.int64) - 1] = nz
+            self._field_pos[name] = pos
+        vec.destroy()
+        self._dir_mask = {}
+        for name in self._field_names:
+            n_own = self._field_pos[name].size
+            mask = np.zeros(n_own, dtype=bool)
+            for rec in self._bc_specs:
+                if rec["field"] == name:
+                    bs = rec["V"].dofmap.index_map_bs
+                    d = np.asarray(rec["dofs"], dtype=np.int64)
+                    d = (d[:, None] * bs + np.arange(bs)).reshape(-1) if bs > 1 else d
+                    mask[d[d < n_own]] = True
+            self._dir_mask[name] = mask
+
+    def _bundle_blocks(self, mode):
+        """Static coupling blocks of all bundles in ``mode``'s problem layout:
+        ``C`` (n_loc x n_inputs) = dR/dQ, ``L`` (n_loc x n_outputs) = dT/dx."""
+        blk = self._bundle_blk.get(mode)
+        if blk is not None:
+            return blk
+        n_loc = self._problems[mode].x.getLocalSize()
+        n_in, n_out = len(self._inputs), len(self._outputs)
+        cr, cc, cv, lr, lc, lv = [], [], [], [], [], []
+        for b in self._bundles:
+            K = b["K"].tocoo()
+            pos = self._field_pos[b["field"]]
+            rows = pos[K.row]
+            keep = ~b["dir_mask"][K.row]
+            cr.append(rows[keep])
+            cc.append(b["in_pos"][K.col[keep]])
+            cv.append(-K.data[keep])
+            k = self._field_names.index(b["field"])
+            if self._unknowns[mode][k] is self._u[b["field"]]:
+                lr.append(rows)
+                lc.append(b["out_pos"][K.col])
+                lv.append(K.data)
+
+        def _mat(r, c, v, ncol):
+            if not r:
+                return sps.csr_matrix((n_loc, ncol))
+            return sps.csr_matrix((np.concatenate(v), (np.concatenate(r), np.concatenate(c))),
+                                  shape=(n_loc, ncol))
+        blk = {"C": _mat(cr, cc, cv, n_in), "L": _mat(lr, lc, lv, n_out)}
+        blk["Cc"] = blk["C"].tocsc()
+        blk["Lc"] = blk["L"].tocsc()
+        self._bundle_blk[mode] = blk
+        return blk
 
     def _region_signatures(self):
         """``{cell tag: frozenset(material regions containing it)}`` and whether
@@ -901,20 +1450,6 @@ class FEMModel(Model):
             changed = True
         return ufl.Form(new) if changed else form
 
-    def _patch_areas(self, b):
-        msh = self.mesh
-        areas = []
-        one = fem.Constant(msh, _SCALAR(1.0))
-        for i in range(b["partition"].n):
-            a_loc = fem.assemble_scalar(self._form(one * self._ds(b["patch_names"][i])))
-            a = self.comm.allreduce(a_loc, op=MPI.SUM)
-            if a <= 0:
-                raise ValueError(f"bundle {b['name']!r}: patch {i} has zero area "
-                                 "(partition too fine for the mesh?)")
-            areas.append(float(a))
-        b["areas"] = areas
-        b["area_consts"] = [fem.Constant(msh, _SCALAR(a)) for a in areas]
-
     # ------------------------------------------------------------------ #
     def _locate_dofs(self, name, surface):
         fm = self.fmesh
@@ -949,8 +1484,7 @@ class FEMModel(Model):
         specs = _bind_hook(self.declare_dirichlet, avail, "declare_dirichlet") or []
         self._bc_specs = []
         bcs_step, bcs_init = [], []
-        const_to_input = {id(c): i for i, (n, _) in enumerate(self._inputs)
-                          for c in [self._consts[n]]}
+        const_to_input = {id(self._consts[n]): j for j, n in self._gen_in}
         for entry in specs:
             field, surface, value = entry
             if field not in self._V:
@@ -965,14 +1499,19 @@ class FEMModel(Model):
                 g = fem.Function(V)
                 g.interpolate(value)
                 gval = g
+            elif np.ndim(value) > 0:                    # vector / tensor value
+                gval = fem.Constant(V.mesh, np.asarray(value, dtype=_SCALAR))
             else:
                 gval = fem.Constant(V.mesh, _SCALAR(float(value)))
             if isinstance(gval, fem.Function):
                 bc = fem.dirichletbc(gval, dofs)
             else:
                 bc = fem.dirichletbc(gval, dofs, V)
-            one = fem.Constant(V.mesh, _SCALAR(1.0))
-            zero = fem.Constant(V.mesh, _SCALAR(0.0))
+            vshape = tuple(V.value_shape) if hasattr(V, "value_shape") else ()
+            one = fem.Constant(V.mesh, np.ones(vshape, dtype=_SCALAR) if vshape
+                               else _SCALAR(1.0))
+            zero = fem.Constant(V.mesh, np.zeros(vshape, dtype=_SCALAR) if vshape
+                                else _SCALAR(0.0))
             rec = {"field": field, "V": V, "dofs": dofs, "bc": bc, "dep": dep,
                    "value": gval,
                    "one": fem.dirichletbc(one, dofs, V),
@@ -985,13 +1524,30 @@ class FEMModel(Model):
 
     def _build_outputs(self):
         """Outputs: bundle patch averages + user outputs (forms / point probes)."""
-        outs = []      # dict(kind, var, form | probe)
-        for b in self._bundles:
-            u = self._u[b["field"]]
-            ds_b = self._patch_measures[b["name"]]
-            for i, (Tv, Ac) in enumerate(zip(b["T"], b["area_consts"])):
-                outs.append({"name": f"{b['name']}_T_{i}", "var": Tv,
-                             "form": (u / Ac) * ds_b(i)})
+        outs = []      # dict(kind, var, form | probe | bundle patch)
+        for bi, b in enumerate(self._bundles):
+            pos = []
+            for i, Tv in enumerate(b["T"]):
+                pos.append(len(outs))
+                # patch average = (K^T u)_i (`_bundle_operator`), no form
+                outs.append({"name": f"{b['name']}_T_{i}", "var": Tv, "kind": "bundle",
+                             "bundle": bi, "patch": i})
+            b["out_pos"] = np.asarray(pos, dtype=np.int64)
+        for ii, I in enumerate(self._ifaces):
+            I["out_pos"] = {}
+            ins = [ch for ch, sp in I["channels"].items() if not sp.output]
+            for ch, spec in I["channels"].items():
+                if not spec.output:
+                    continue
+                pos = []
+                for i, var in enumerate(I["vars"][ch]):
+                    pos.append(len(outs))
+                    deps = ([] if isinstance(spec, Average) else
+                            [int(I["in_pos"][c][i]) for c in ins])
+                    outs.append({"name": f"{I['name']}_{ch}_{i}", "var": var,
+                                 "kind": "iface", "iface": ii, "channel": ch,
+                                 "patch": i, "deps": deps})
+                I["out_pos"][ch] = np.asarray(pos, dtype=np.int64)
         avail = {"f": _NS(dict(self._u)), "m": self._mview, "dx": self._dx,
                  "ds": self._ds, "dS": self._dS, "p": self._p, "x": self._x,
                  "n": self._n, "model": self}
@@ -1026,21 +1582,32 @@ class FEMModel(Model):
                     o["dform"][mode] = row
                     o["linear"][mode] = linear
                 o["direct"] = {}
-                for j, (iname, _) in enumerate(self._inputs):
+                for j, iname in self._gen_in:
                     d = _diff_form_wrt_constant(o["form"], self._consts[iname])
                     if d is not None:
                         o["direct"][j] = self._form(d, entity_maps=self._entity_maps or None)
             o["lcache"] = {}
             if "form" in o:
                 o["dot"] = self._linear_output_rows(o["form"])
+        for k, o in enumerate(outs):
+            o["index"] = k
+            # constant index argument: outputs share one SymPy function class
+            # (one vectorised equation template for all output rows)
+            pname = f"_fem_out_index_{k}"
+            if pname not in self.components:
+                self.add_component(pname, Parameter(float(k)))
+            o["kpar"] = self.components[pname]
         self._outputs = outs
+        self._cheap_idx = [k for k, o in enumerate(outs)
+                           if "form" not in o or o.get("dot")]
+        self._cheap_set = set(self._cheap_idx)
         # derivative of the residual w.r.t. each input constant, per mode
         self._dF = {}
         dF_ufl = {}
         zero_blocks = {}
         for mode, Fb in self._F.items():
             cols = {}
-            for j, (iname, _) in enumerate(self._inputs):
+            for j, iname in self._gen_in:
                 c = self._consts[iname]
                 blocks = [_diff_form_wrt_constant(Fi, c) for Fi in Fb]
                 if all(bk is None for bk in blocks):
@@ -1082,8 +1649,10 @@ class FEMModel(Model):
         self._X_reusable = {}
         for mode, Fb in self._F.items():
             unk = self._unknowns[mode]
-            cols = {}
-            for j, (iname, _) in enumerate(self._inputs):
+            # bundle heat flows: dR/dQ is the static `K` block
+            cols = {j: True for j, (name, _) in enumerate(self._inputs)
+                    if name in self._bundle_inputs}
+            for j, iname in self._gen_in:
                 c = self._consts[iname]
                 dep = False
                 for Fi in Fb:
@@ -1103,6 +1672,13 @@ class FEMModel(Model):
         if self._fields[name].region is not None:
             raise NotImplementedError("point probes on region-restricted fields")
         msh, V = self.mesh, self._V[name]
+        bs = V.dofmap.index_map_bs
+        comp = probe.component
+        if bs > 1 and comp is None:
+            raise ValueError(f"PointProbe on vector field {name!r}: pass component=")
+        comp = 0 if comp is None else int(comp)
+        if not 0 <= comp < bs:
+            raise ValueError(f"PointProbe component {comp} out of range for {name!r}")
         pt = np.zeros(3)
         pt[:probe.point.size] = probe.point
         tree = dolfinx.geometry.bb_tree(msh, msh.topology.dim)
@@ -1121,7 +1697,8 @@ class FEMModel(Model):
             X = msh.geometry.cmaps[0].pull_back(pt.reshape(1, 3)[:, :msh.geometry.dim],
                                             geom[:, :msh.geometry.dim])
             phi = V.element.basix_element.tabulate(0, X)[0, 0, :, 0]
-            rec["dofs"] = V.dofmap.cell_dofs(cell).copy()
+            # entries of the (blocked) dof array: block dof * bs + component
+            rec["dofs"] = (V.dofmap.cell_dofs(cell) * bs + comp).astype(np.int64)
             rec["phi"] = phi.copy()
         return rec
 
@@ -1142,7 +1719,8 @@ class FEMModel(Model):
             # the inputs that appear in its own form: keep exactly those as
             # arguments -- all inputs for every output would make a dense,
             # mostly-zero n_out x n_in block in hydrogen's Jacobian
-            deps = [sorted(o.get("direct", {})) if "form" in o else []
+            deps = [o["deps"] if o.get("kind") == "iface" else
+                    (sorted(o.get("direct", {})) if "form" in o else [])
                     for o in self._outputs]
         else:
             deps = [list(range(len(in_syms)))] * len(self._outputs)
@@ -1153,7 +1731,8 @@ class FEMModel(Model):
                                          self._fem_modules,
                                          deferrable=self._coupling == "monolithic")
         self._out_classes = list(classes)
-        return [o["var"].symbol - cls(*a)
+        self._kpar_index = {o["kpar"].symbol: k for k, o in enumerate(self._outputs)}
+        return [o["var"].symbol - cls(o["kpar"].symbol, *a)
                 for o, cls, a in zip(self._outputs, classes, arg_lists)]
 
     # ================================================================== #
@@ -1161,8 +1740,22 @@ class FEMModel(Model):
     # ================================================================== #
     def _set_args(self, args):
         n_in = len(self._inputs)
-        for (name, _), val in zip(self._inputs, args[:n_in]):
-            self._consts[name].value = val
+        for j, name in self._gen_in:
+            self._consts[name].value = args[j]
+        if self._bundles or self._ifaces:
+            a = np.asarray(args[:n_in], dtype=np.float64)
+            for b in self._bundles:
+                if b["in_pos"].size:
+                    b["qf"].x.array[:] = (a[b["in_pos"]] / b["A"])[b["dof_patch"]]
+            changed = False
+            for I in self._ifaces:
+                for ch, c in I.get("coef", {}).items():
+                    new = a[I["in_pos"][ch]][I["dof_patch"]]
+                    if not np.array_equal(new, c.x.array):
+                        c.x.array[:] = new
+                        changed = True
+            if changed:
+                self._inver += 1
         for k, val in zip(_T_BLOCK, args[n_in:]):
             self._tconst[k].value = val
 
@@ -1275,17 +1868,26 @@ class FEMModel(Model):
                       "out": out, "S": dict(base["S"])}
         return self._memo
 
+    @staticmethod
+    def _write_bc_values(arr, rec):
+        """Dirichlet values of ``rec`` into a field's dof array (blocked spaces:
+        the located dofs are blocks, ``bs`` entries each)."""
+        val = rec["value"]
+        dofs = np.asarray(rec["dofs"], dtype=np.int64)
+        bs = rec["V"].dofmap.index_map_bs
+        idx = (dofs[:, None] * bs + np.arange(bs)).reshape(-1) if bs > 1 else dofs
+        if isinstance(val, fem.Function):
+            arr[idx] = val.x.array[idx]
+        else:
+            v = np.asarray(val.value, dtype=arr.dtype)
+            arr[idx] = np.tile(v.reshape(-1), dofs.size) if v.size > 1 else float(v)
+
     def _impose_init_bc_values(self):
         """At dt = 0 a pinned dynamic field takes its Dirichlet values directly."""
         for rec in self._bc_specs:
             if not self._fields[rec["field"]].dynamic:
                 continue
-            u = self._u[rec["field"]]
-            val = rec["value"]
-            if isinstance(val, fem.Function):
-                u.x.array[rec["dofs"]] = val.x.array[rec["dofs"]]
-            else:
-                u.x.array[rec["dofs"]] = float(val.value)
+            self._write_bc_values(self._u[rec["field"]].x.array, rec)
 
     def _linear_output_rows(self, form):
         """For an output that is LINEAR and homogeneous in the fields (patch
@@ -1293,7 +1895,7 @@ class FEMModel(Model):
         dJ/du}``: the value is then ``sum_f L_f . u_f`` -- a dot product
         instead of an assembly.  ``None`` for anything else (nonlinear, affine
         with a constant part, or weights that depend on inputs)."""
-        in_consts = {id(self._consts[n]) for n, _ in self._inputs}
+        in_consts = {id(c) for c in self._consts.values()}
         fields = list(self._u.values())
         from ufl.algorithms import expand_derivatives
         try:
@@ -1337,9 +1939,19 @@ class FEMModel(Model):
         assemblies, probes the owner's interpolation."""
         idx = range(len(self._outputs)) if only is None else list(only)
         loc = np.zeros(len(idx))
+        bvals = {}
         for k, i in enumerate(idx):
             o = self._outputs[i]
-            if "form" in o:
+            if o.get("kind") == "iface":
+                continue                     # `_iface_values` (all at once)
+            if o.get("kind") == "bundle":
+                v = bvals.get(o["bundle"])
+                if v is None:
+                    b = self._bundles[o["bundle"]]
+                    K = b["K"]
+                    v = bvals[o["bundle"]] = K.T @ self._u[b["field"]].x.array[:K.shape[0]]
+                loc[k] = v[o["patch"]]
+            elif "form" in o:
                 if o.get("dot"):
                     v = 0.0
                     for name, (w, n_own) in self._output_dot_vectors(o).items():
@@ -1352,8 +1964,12 @@ class FEMModel(Model):
                 pr = o["probe"]
                 if self.comm.rank == pr["owner"]:
                     loc[k] = float(self._u[pr["field"]].x.array[pr["dofs"]] @ pr["phi"])
-        vals = self.comm.allreduce(loc, op=MPI.SUM) if self.comm.size > 1 else loc
-        return self.comm.bcast(vals, root=0)
+        if self.comm.size == 1:
+            return loc
+        vals = np.empty_like(loc)
+        self.comm.Allreduce(loc, vals, op=MPI.SUM)
+        self.comm.Bcast(vals, root=0)      # bitwise-identical on every rank
+        return vals
 
     def _output_row(self, o, mode, prob, entry=None):
         """L row of output ``o`` as a PETSc vector in the problem's block layout.
@@ -1369,6 +1985,14 @@ class FEMModel(Model):
                 return rows[id(o)]
         vec = prob.x.duplicate()
         vec.setAttr("_blocks", prob.x.getAttr("_blocks"))
+        if o.get("kind") == "bundle":
+            col = self._bundle_blocks(mode)["Lc"][:, o["index"]]
+            vec.zeroEntries()
+            arr = vec.getArray()
+            arr[col.indices] = col.data
+            vec.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+            cache[mode] = vec
+            return vec
         arrays = [fem.Function(u.function_space) for u in self._unknowns[mode]]
         if "form" in o:
             for fn, df in zip(arrays, o["dform"][mode]):
@@ -1412,7 +2036,12 @@ class FEMModel(Model):
         rhs.setAttr("_blocks", prob.b.getAttr("_blocks"))
         rhs.zeroEntries()
         form = self._dF[mode].get(j)
-        if form is not None:
+        if self._inputs[j][0] in self._bundle_inputs:
+            col = self._bundle_blocks(mode)["Cc"][:, j]
+            arr = rhs.getArray()
+            arr[col.indices] = -col.data          # rhs = -dR/dQ_j
+            del arr
+        elif form is not None:
             static = self._dF_static.get((mode, j))
             ck = None
             if static is not None:
@@ -1474,6 +2103,63 @@ class FEMModel(Model):
             return self._mono_output(o, args)
         return self._solve(args)["out"][o]
 
+    def _mono_cheap_array(self):
+        """All field-only outputs at the current fields (one reduction per
+        field update), as an array over output indices (NaN elsewhere)."""
+        cache = self._mono_ocache
+        if cache.get("xver") != self._xver:
+            cache.clear()
+            cache["xver"] = self._xver
+        arr = cache.get("cheap")
+        if arr is not None and self._ifaces and cache.get("inver") != self._inver:
+            arr = None
+        if arr is None:
+            _t0 = time.perf_counter()
+            arr = np.full(len(self._outputs), np.nan)
+            if self._cheap_idx:
+                arr[self._cheap_idx] = self._eval_outputs(only=self._cheap_idx)
+            if self._ifaces:
+                vals, _parts = self._iface_values()
+                for o, v in vals.items():
+                    arr[o] = v
+                cache["inver"] = self._inver
+            cache["cheap"] = arr
+            self.stats["t_outputs"] += time.perf_counter() - _t0
+        return arr
+
+    def output_values(self, k, args):
+        """Vectorised `output_value`: ``k`` an array of output indices, ``args``
+        one scalar or array (same shape) per argument."""
+        k = np.asarray(k).astype(np.int64)
+        if self._coupling == "monolithic":
+            out = self._mono_cheap_array()[k]
+            bad = np.flatnonzero(np.isnan(out))
+        else:
+            out = np.empty(k.shape)
+            bad = np.arange(k.size)
+        if bad.size:
+            cols = [np.broadcast_to(np.asarray(x, dtype=float), k.shape) for x in args]
+            for i in bad:
+                out[i] = self.output_value(int(k[i]), tuple(c[i] for c in cols))
+        return out
+
+    def _mono_precompute(self, args):
+        """Evaluate every output (and its direct partials) at the current
+        state, collectively.  Afterwards hydrogen's row evaluation only reads
+        caches: no MPI collective runs inside it, so each rank may evaluate
+        just its own rows (distributed 1-D)."""
+        self._mono_cheap_array()
+        n_in = len(self._inputs)
+        tb = [float(a) for a in args[n_in:]]
+        for o, out in enumerate(self._outputs):
+            if o in self._cheap_set:
+                continue
+            deps = self._out_deps[o]
+            sub = tuple([float(args[j]) for j in deps] + tb)
+            self._mono_output(o, sub)
+            for jj in range(len(deps)):
+                self.output_partial(o, jj, sub)
+
     def _mono_set_sub_args(self, o, args):
         """Monolithic outputs carry only their own direct inputs + the time block."""
         deps = self._out_deps[o]
@@ -1491,15 +2177,7 @@ class FEMModel(Model):
         cheap = "form" not in out or bool(out.get("dot"))
         if cheap:
             # fields only (no input / time dependence): one shared reduction
-            vals = cache.get("cheap")
-            if vals is None:
-                _t0 = time.perf_counter()
-                idx = [i for i, oo in enumerate(self._outputs)
-                       if "form" not in oo or oo.get("dot")]
-                vals = dict(zip(idx, self._eval_outputs(only=idx)))
-                cache["cheap"] = vals
-                self.stats["t_outputs"] += time.perf_counter() - _t0
-            return vals[o]
+            return self._mono_cheap_array()[o]
         key = ("v", o, tuple(args))
         if key not in cache:
             _t0 = time.perf_counter()
@@ -1510,6 +2188,8 @@ class FEMModel(Model):
         return cache[key]
 
     def output_partial(self, o, j, args):
+        if self._coupling == "monolithic" and self._outputs[o].get("kind") == "iface":
+            return float(self._iface_values()[1][o][j])
         if self._coupling == "monolithic":
             # only the direct dependence (the field part is the B block);
             # ``j`` indexes this output's own input arguments
@@ -1602,10 +2282,7 @@ class FEMModel(Model):
         for rec in self._bc_specs:
             if not self._fields[rec["field"]].dynamic:
                 continue
-            u = self._u[rec["field"]].x.array
-            val = rec["value"]
-            u[rec["dofs"]] = (val.x.array[rec["dofs"]] if isinstance(val, fem.Function)
-                              else float(val.value))
+            self._write_bc_values(self._u[rec["field"]].x.array, rec)
         self._xver += 1
         self._memo = None
         self.stats["predictions"] += 1
@@ -1651,48 +2328,90 @@ class FEMModel(Model):
         var_inputs = [(j, comp) for j, (_, comp) in enumerate(self._inputs)
                       if not isinstance(comp, Parameter)]
         self._input_fn = None
+        self._input_cols = None
         if var_inputs:
             self._input_idx = [j for j, _ in var_inputs]
-            self._input_fn = lambdify_compat(
-                syms, _sp.Matrix([subs.get(c.symbol, c.symbol) for _, c in var_inputs]),
-                modules=modules, cse=True, docstring_limit=-1)
+            exprs = [subs.get(c.symbol, c.symbol) for _, c in var_inputs]
+            if all(e in var_col for e in exprs):
+                # inputs ARE surviving unknowns (bundle heat flows): gather
+                self._input_cols = np.array([var_col[e] for e in exprs], dtype=np.int64)
+            else:
+                self._input_fn = lambdify_compat(
+                    syms, _sp.Matrix(exprs), modules=modules, cse=True, docstring_limit=-1)
         if self._coupling != "monolithic" or not self._outputs and not self._inputs:
             return
         u_idx, u_expr = [], []
+        var_set = set(var_col)
         for j, (_, comp) in enumerate(self._inputs):
             if isinstance(comp, Parameter):
                 continue
             e = subs.get(comp.symbol, comp.symbol)
-            for sym in sorted(e.free_symbols & set(var_col), key=lambda z: var_col[z]):
+            if e in var_col:                     # the input IS an unknown
+                u_idx.append((j, var_col[e]))
+                u_expr.append(_sp.S.One)
+                continue
+            for sym in sorted(e.free_symbols & var_set, key=lambda z: var_col[z]):
                 d = _sp.diff(e, sym)
                 if d != 0:
                     u_idx.append((j, var_col[sym]))
                     u_expr.append(d)
-        cls_index = {cls: o for o, cls in enumerate(getattr(self, "_out_classes", []))}
+        ext_classes = set(getattr(self, "_out_classes", []))
+        kidx = getattr(self, "_kpar_index", {})
         w_idx, w_expr = [], []
         for row, eq in enumerate(root.improved_equations):
-            apps = [a for a in eq.atoms(_sp.Function) if type(a) in cls_index]
+            apps = [a for a in eq.atoms(_sp.Function) if type(a) in ext_classes]
             for a in apps:
                 w = _sp.Dummy("w")
                 d = _sp.diff(eq.xreplace({a: w}), w).xreplace({w: a})
                 if d != 0:
-                    w_idx.append((cls_index[type(a)], row))
+                    w_idx.append((kidx[a.args[0]], row))
                     w_expr.append(d)
 
         def _lam(exprs):
             if not exprs:
                 return None
+            if all(e.is_Number for e in exprs):
+                # constant derivatives (plain-variable inputs, y - Out rows):
+                # numbers, not a function of every unknown
+                return np.array([float(e) for e in exprs])
             return lambdify_compat(syms, _sp.Matrix(exprs), modules=modules, cse=True,
                                    docstring_limit=-1)
         self._mono_u = (np.asarray(u_idx, dtype=np.int64).reshape(-1, 2), _lam(u_expr))
         self._mono_w = (np.asarray(w_idx, dtype=np.int64).reshape(-1, 2), _lam(w_expr))
         self._mono_n_v = root.n_v
 
+    def _ext_export(self):
+        """What `_ext_capture` derived from the symbolic system, as plain data
+        (instantiate broadcast), or ``None`` when it holds compiled functions
+        of the symbols (expression inputs / non-constant coupling rows)."""
+        if getattr(self, "_input_fn", None) is not None:
+            return None
+        data = {"input_cols": getattr(self, "_input_cols", None),
+                "input_idx": getattr(self, "_input_idx", None)}
+        for k in ("_mono_u", "_mono_w"):
+            spec = getattr(self, k, None)
+            if spec is not None and spec[1] is not None and not isinstance(spec[1], np.ndarray):
+                return None
+            data[k] = spec
+        data["_mono_n_v"] = getattr(self, "_mono_n_v", None)
+        return data
+
+    def _ext_import(self, data):
+        self._input_fn = None
+        self._input_cols = data["input_cols"]
+        if data["input_idx"] is not None:
+            self._input_idx = data["input_idx"]
+        for k in ("_mono_u", "_mono_w", "_mono_n_v"):
+            if data[k] is not None:
+                setattr(self, k, data[k])
+
     @staticmethod
     def _lam_values(spec, vals):
         idx, fn = spec
         if fn is None:
             return idx, np.zeros(0)
+        if isinstance(fn, np.ndarray):
+            return idx, fn
         return idx, np.asarray(fn(*vals), dtype=float).reshape(-1)
 
     def _local_sparse(self, vec):
@@ -1703,6 +2422,12 @@ class FEMModel(Model):
     def _mono_input_column(self, mode, j, prob):
         """``dR/du_j`` in the problem layout (owned part, sparse), including the
         Dirichlet rows when the boundary value is input ``j``."""
+        if self._inputs[j][0] in self._bundle_inputs:
+            col = self._bundle_blocks(mode)["Cc"][:, j]
+            return col.indices.astype(np.int64), col.data.copy()
+        if self._inputs[j][0] in self._iface_inputs:
+            col = self._iface_blocks(mode)[0].tocsc()[:, j]
+            return col.indices.astype(np.int64), col.data.copy()
         static = self._dF_static.get((mode, j))
         ck = None
         if static is not None:
@@ -1806,35 +2531,62 @@ class FEMModel(Model):
         self._mono_refreshing = refreshed
         n_loc, N = prob.x.getLocalSize(), prob.x.getSize()
         n_v = self._mono_n_v
-        # C = sum_j G_j du_j/dy
+        n_in, n_out = len(self._inputs), len(self._outputs)
+        blk = self._bundle_blocks(mode) if self._bundles else None
+        iblk = self._iface_blocks(mode) if self._ifaces else None
+        # C = dR/du du/dy: bundle heat flows through the static block, other
+        # inputs column by column
         _tc = time.perf_counter()
         uidx, uval = self._lam_values(self._mono_u, vals)
-        C = sps.csr_matrix((n_loc, n_v))
-        if uidx.size:
-            js = np.unique(uidx[:, 0])
-            jpos = {j: k for k, j in enumerate(js)}
-            hits = [self._mono_input_column(mode, int(j), prob) for j in js]
-            G = self._stacked_columns(("G", mode), hits, n_loc)
-            D = sps.csr_matrix((uval, ([jpos[j] for j in uidx[:, 0]], uidx[:, 1])),
-                               shape=(len(js), n_v))
-            C = (G @ D).tocsr()
+        memo = self._mono_cmemo.get(("C", mode))
+        if iblk is None and memo is not None and memo[0] is not None \
+                and np.array_equal(memo[0], uidx) and np.array_equal(memo[1], uval):
+            C = memo[2]
+        else:
+            C = sps.csr_matrix((n_loc, n_v))
+            static = True
+            if uidx.size:
+                D = sps.csr_matrix((uval, (uidx[:, 0], uidx[:, 1])), shape=(n_in, n_v))
+                if blk is not None:
+                    C = blk["C"] @ D
+                if iblk is not None:
+                    C = C + iblk[0] @ D
+                gen = [int(j) for j in np.unique(uidx[:, 0])
+                       if self._inputs[j][0] not in self._bundle_inputs
+                       and self._inputs[j][0] not in self._iface_inputs]
+                if gen:
+                    static = False
+                    hits = [self._mono_input_column(mode, j, prob) for j in gen]
+                    G = self._stacked_columns(("G", mode), hits, n_loc)
+                    C = C + G @ D[gen, :]
+                C = C.tocsr()
+            self._mono_cmemo[("C", mode)] = ((uidx.copy(), uval.copy(), C) if static
+                                             else (None, None, None))
         st["t_cblock"] = st.get("t_cblock", 0.0) + time.perf_counter() - _tc
         _tc = time.perf_counter()
         # Bt = sum_o L_o^T dF/dOut_o  (n_loc x n_v)
         widx, wval = self._lam_values(self._mono_w, vals)
         Bt = sps.csr_matrix((n_loc, n_v))
         if widx.size:
-            os_ = np.unique(widx[:, 0])
-            opos = {o: k for k, o in enumerate(os_)}
-            hits = [self._mono_output_row(mode, int(o), prob) for o in os_]
-            L = self._stacked_columns(("L", mode), hits, n_loc)
-            W = sps.csr_matrix((wval, ([opos[o] for o in widx[:, 0]], widx[:, 1])),
-                               shape=(len(os_), n_v))
-            Bt = (L @ W).tocsr()
+            W = sps.csr_matrix((wval, (widx[:, 0], widx[:, 1])), shape=(n_out, n_v))
+            if blk is not None:
+                Bt = blk["L"] @ W
+            if iblk is not None:
+                Bt = Bt + iblk[1] @ W
+            gen = [int(o) for o in np.unique(widx[:, 0])
+                   if self._outputs[o].get("kind") not in ("bundle", "iface")]
+            if gen:
+                hits = [self._mono_output_row(mode, o, prob) for o in gen]
+                L = self._stacked_columns(("L", mode), hits, n_loc)
+                Bt = Bt + L @ W[gen, :]
+            Bt = Bt.tocsr()
         st["t_bblock"] = st.get("t_bblock", 0.0) + time.perf_counter() - _tc
         self._mono_mode = mode
         self._mono_prob = prob
-        self._mono_x0 = prob.x.copy()
+        x0 = getattr(self, "_mono_x0", None)
+        if x0 is None or x0.getLocalSize() != n_loc:
+            x0 = self._mono_x0 = prob.x.duplicate()
+        prob.x.copy(x0)
         return {"A": prob.A, "R": prob.b, "C": C, "Bt": Bt, "n_loc": n_loc, "N": N,
                 "refreshed": refreshed}
 
@@ -1901,6 +2653,7 @@ class FEMModel(Model):
         self._mono_gcache, self._mono_glag = {}, {}
         self._mono_lcache, self._mono_rows = {}, {}
         self._mono_stack = {}
+        self._mono_cmemo = {}
         self._mono_refreshing = True
 
     def _invalidate_base(self):
@@ -1929,6 +2682,13 @@ class FEMModel(Model):
                 self._arg_src.append(("p", par_idx[id(comp)]))
             else:
                 self._arg_src.append(("v", var_idx[id(comp)]))
+        kinds = np.array([k for k, _ in self._arg_src], dtype=object)
+        idx = np.array([i for _, i in self._arg_src], dtype=np.int64)
+        par = np.flatnonzero(kinds == "p") if len(kinds) else np.zeros(0, np.int64)
+        self._arg_arrays = {
+            "par_pos": par.astype(np.int64), "par_idx": idx[par] if par.size else par,
+            "var_pos": (np.flatnonzero(kinds == "v").astype(np.int64) if len(kinds)
+                        else np.zeros(0, np.int64))}
         if self._coupling == "monolithic" and getattr(root, "_ext_newton", None) is None:
             from .monolithic import MonolithicCoupler
             blocks = [b for b in root._ext_blocks_list
@@ -1936,18 +2696,25 @@ class FEMModel(Model):
             root._ext_newton = MonolithicCoupler(root, blocks)
 
     def _root_args(self):
+        """Inputs + time block from the current hydrogen state (a list)."""
         root = self._root
-        params = root.get_param_values()
-        var_vals = {}
-        if getattr(self, "_input_fn", None) is not None:
-            vals = np.asarray(self._input_fn(*root.values), dtype=float).reshape(-1)
-            var_vals = dict(zip(self._input_idx, vals))
-        args = []
-        for j, (kind, i) in enumerate(self._arg_src):
-            args.append(float(var_vals[j]) if kind == "v" else float(params[i]))
+        n_in = len(self._inputs)
+        args = np.empty(n_in + len(_T_BLOCK))
+        src = self._arg_arrays
+        if src["par_pos"].size:
+            args[src["par_pos"]] = np.asarray(root.get_param_values(),
+                                              dtype=float)[src["par_idx"]]
+        if src["var_pos"].size:
+            cols = getattr(self, "_input_cols", None)
+            if cols is not None:
+                # every variable input is a surviving unknown: plain gather
+                args[src["var_pos"]] = root.values[cols]
+            else:
+                vals = np.asarray(self._input_fn(*root.values), dtype=float).reshape(-1)
+                args[np.asarray(self._input_idx, dtype=np.int64)] = vals
         base = 2 * root.n_v + root.n_p
-        args.extend(float(v) for v in root.values[base:base + len(_T_BLOCK)])
-        return args
+        args[n_in:] = root.values[base:base + len(_T_BLOCK)]
+        return args.tolist()
 
     def _ext_reset(self):
         self._apply_initial()

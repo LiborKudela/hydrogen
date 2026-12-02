@@ -97,12 +97,17 @@ def _krylov_options(sys_solver="ilu", distributed=False):
     # detection, workspace headroom: INFO(1) = -9 otherwise).
     #
     # 1-D block on rank 0 only: factor it redundantly (sequential, identical on
-    # every rank).  Distributed 1-D rows: block Jacobi, one ILU per rank (the
-    # rows are split by connected component, so the blocks are nearly
-    # independent) and parallel MUMPS as the fallback.
+    # every rank).  Distributed 1-D rows: additive Schwarz (overlap 1) with
+    # one ILU per rank (rows are split by connected component, so the blocks
+    # are nearly independent; the overlap covers pipes cut across ranks) and
+    # parallel MUMPS as the fallback.
     if distributed:
         if sys_solver == "ilu":
-            opts["fieldsplit_sys_pc_type"] = "bjacobi"
+            # additive Schwarz with one layer of overlap: a pipe cut across
+            # ranks (giant component) keeps its coupling at the cuts --
+            # block Jacobi dropped it (~100 Krylov iterations instead of ~20)
+            opts["fieldsplit_sys_pc_type"] = "asm"
+            opts["fieldsplit_sys_pc_asm_overlap"] = 1
             opts["fieldsplit_sys_sub_pc_type"] = "ilu"
             opts["fieldsplit_sys_sub_pc_factor_levels"] = 1
             opts["ksp_max_it"] = _ILU_MAX_IT
@@ -265,9 +270,9 @@ class MonolithicCoupler:
         1-D Jacobian graph (pipes coupled only through the field fall apart)
         and dealt to ranks largest-first onto the least-loaded rank; a
         component too large for that is cut into contiguous pieces.  Rank
-        ``q`` owns positions ``[lo_q, hi_q)``.  Rows that call FEM outputs
-        are evaluated on every rank (their collective reductions must run
-        everywhere, in the same order); only their owner inserts them."""
+        ``q`` owns positions ``[lo_q, hi_q)`` and evaluates only those rows:
+        FEM outputs are precomputed collectively before the evaluation
+        (`FEMModel._mono_precompute`), so no row needs a collective."""
         from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
         n, size, rank = self.n_v, self.comm.size, self.comm.rank
         rows, cols = self._jac_rows, self._jac_cols
@@ -321,10 +326,9 @@ class MonolithicCoupler:
         self._sys_counts = counts
         self.stats["sys_rows_local"] = self._n_sys_local
         if self._dist:
-            out_rows = np.unique(np.concatenate(
-                [np.asarray(getattr(b, "_mono_w", (np.zeros((0, 2), np.int64),))[0],
-                            dtype=np.int64).reshape(-1, 2)[:, 1] for b in self.blocks]))
-            ev = np.union1d(self._own_eqs, out_rows)
+            # FEM outputs are precomputed collectively (`_mono_precompute`), so
+            # the rows calling them need no longer run on every rank
+            ev = self._own_eqs
             self._row_eval = self.root.make_row_evaluator(ev)
             self.stats["rows_evaluated"] = int(ev.size)
 
@@ -375,9 +379,10 @@ class MonolithicCoupler:
         _t0 = time.perf_counter()
         root.set_vars_values(root.get_vars_values())      # refresh `values`
         vals = root.values
-        for b in self.blocks:
-            b._mono_prepare()
         _o0 = sum(b.stats["t_outputs"] for b in self.blocks)
+        for b in self.blocks:
+            args, _mode = b._mono_prepare()
+            b._mono_precompute(args)
         if self._row_eval is not None:
             # distributed: this rank's rows (+ the rows calling FEM outputs)
             r, jac_vals = self._row_eval(vals)
@@ -538,8 +543,11 @@ class MonolithicCoupler:
             steps.append(dx)
         dpos = sarr[pos[nb]].copy()
         del sarr
-        if comm.size > 1:
-            dpos = np.concatenate(comm.allgather(dpos))
+        if comm.size > 1 and n_v:
+            full = np.empty(int(self._sys_counts.sum()))
+            comm.Allgatherv(np.ascontiguousarray(dpos, dtype=np.float64),
+                            [full, self._sys_counts.astype(np.int64).tolist()])
+            dpos = full
         root.delta_values[:] = dpos[self._varpos] if n_v else dpos
         norm = 0.0
         for b, dx in zip(self.blocks, steps):

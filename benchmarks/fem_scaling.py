@@ -73,8 +73,62 @@ def make_air(kind="bicubic"):
     return air
 
 
-def build(bores, segments, h, solver, jacobian, fast_math, ksp=None, medium="bicubic"):
+def _layout(bores):
+    nx = math.ceil(math.sqrt(bores))
+    ny = math.ceil(bores / nx)
+    centres = [(MARGIN + (k % nx) * PITCH, MARGIN + (k // nx) * PITCH) for k in range(bores)]
+    LX = 2 * MARGIN + (nx - 1) * PITCH
+    LY = 2 * MARGIN + (ny - 1) * PITCH
+    return centres, LX, LY
+
+
+def block_mesh(model, bores, segments, h):
+    """gmsh script of the storage block (run once, in a separate process, by
+    `FEMMesh.from_gmsh`; the result is cached under local_results/meshes)."""
     import gmsh
+    centres, LX, LY = _layout(bores)
+    occ = model.occ
+    box = occ.addBox(0, 0, 0, LX, LY, H)
+    holes = [(3, occ.addCylinder(x, y, 0, 0, 0, H, R_BORE)) for x, y in centres]
+    out, _ = occ.cut([(3, box)], holes)
+    rings = [(1, occ.addCircle(x, y, k * H / segments, R_BORE))
+             for x, y in centres for k in range(1, segments)]
+    occ.fragment(out, rings)
+    occ.synchronize()
+    vols = [t for _, t in model.getEntities(3)]
+    model.addPhysicalGroup(3, vols, 1, name="sand")
+    bore_s = {b: [] for b in range(bores)}
+    outer = []
+    for dim, tag in model.getBoundary([(3, v) for v in vols], oriented=False, combined=True):
+        xmin, ymin, _z0, xmax, ymax, _z1 = model.getBoundingBox(dim, tag)
+        cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+        hit = [b for b, (x, y) in enumerate(centres)
+               if abs(cx - x) < 1e-6 and abs(cy - y) < 1e-6
+               and xmax - xmin < 2 * R_BORE + 1e-6]
+        (bore_s[hit[0]] if hit else outer).append(tag)
+    for b, tags in bore_s.items():
+        model.addPhysicalGroup(2, tags, 100 + b, name=f"bore{b}")
+    model.addPhysicalGroup(2, outer, 99, name="outer")
+    gmsh.option.setNumber("Mesh.CharacteristicLengthMax", h)
+    gmsh.option.setNumber("Mesh.CharacteristicLengthMin", h / 3)
+    f = model.mesh.field
+    dist = f.add("Distance")
+    f.setNumbers(dist, "SurfacesList", [t for ts in bore_s.values() for t in ts])
+    # 20 samples per surface direction: same mesh as 60 (57.1k vs 57.2k cells
+    # at 256 couplings), 3x faster meshing, a third of the mesher's memory
+    f.setNumber(dist, "Sampling", 20)
+    thr = f.add("Threshold")
+    f.setNumber(thr, "InField", dist)
+    f.setNumber(thr, "SizeMin", h / 2)
+    f.setNumber(thr, "SizeMax", h)
+    f.setNumber(thr, "DistMin", 0.005)
+    f.setNumber(thr, "DistMax", 0.05)
+    f.setAsBackgroundMesh(thr)
+    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+    model.mesh.generate(3)
+
+
+def build(bores, segments, h, solver, jacobian, fast_math, ksp=None, medium="bicubic"):
     import numpy as np
     import ufl
 
@@ -83,11 +137,7 @@ def build(bores, segments, h, solver, jacobian, fast_math, ksp=None, medium="bic
     from hydrogen.fem import AlongPath, FEMMesh, FEMModel, Field, Material, PointProbe
 
     air = make_air(medium)
-    nx = math.ceil(math.sqrt(bores))
-    ny = math.ceil(bores / nx)
-    centres = [(MARGIN + (k % nx) * PITCH, MARGIN + (k // nx) * PITCH) for k in range(bores)]
-    LX = 2 * MARGIN + (nx - 1) * PITCH
-    LY = 2 * MARGIN + (ny - 1) * PITCH
+    centres, LX, LY = _layout(bores)
     volume = (LX * LY - bores * math.pi * R_BORE**2) * H
 
     class Sand(Material):
@@ -101,53 +151,9 @@ def build(bores, segments, h, solver, jacobian, fast_math, ksp=None, medium="bic
 
     class Block(FEMModel):
         def declare_mesh(self, comm):
-            gmsh.initialize()
-            gmsh.option.setNumber("General.Terminal", 0)
-            if comm.rank == 0:
-                occ = gmsh.model.occ
-                box = occ.addBox(0, 0, 0, LX, LY, H)
-                holes = [(3, occ.addCylinder(x, y, 0, 0, 0, H, R_BORE)) for x, y in centres]
-                out, _ = occ.cut([(3, box)], holes)
-                rings = [(1, occ.addCircle(x, y, k * H / segments, R_BORE))
-                         for x, y in centres for k in range(1, segments)]
-                occ.fragment(out, rings)
-                occ.synchronize()
-                vols = [t for _, t in gmsh.model.getEntities(3)]
-                gmsh.model.addPhysicalGroup(3, vols, 1, name="sand")
-                bore_s = {b: [] for b in range(bores)}
-                outer = []
-                for dim, tag in gmsh.model.getBoundary([(3, v) for v in vols],
-                                                       oriented=False, combined=True):
-                    xmin, ymin, _z0, xmax, ymax, _z1 = gmsh.model.getBoundingBox(dim, tag)
-                    cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
-                    hit = [b for b, (x, y) in enumerate(centres)
-                           if abs(cx - x) < 1e-6 and abs(cy - y) < 1e-6
-                           and xmax - xmin < 2 * R_BORE + 1e-6]
-                    (bore_s[hit[0]] if hit else outer).append(tag)
-                for b, tags in bore_s.items():
-                    gmsh.model.addPhysicalGroup(2, tags, 100 + b, name=f"bore{b}")
-                gmsh.model.addPhysicalGroup(2, outer, 99, name="outer")
-                gmsh.option.setNumber("Mesh.CharacteristicLengthMax", h)
-                gmsh.option.setNumber("Mesh.CharacteristicLengthMin", h / 3)
-                f = gmsh.model.mesh.field
-                dist = f.add("Distance")
-                f.setNumbers(dist, "SurfacesList", [t for ts in bore_s.values() for t in ts])
-                # 20 samples per surface direction: same mesh as 60 (57.1k vs
-                # 57.2k cells at 256 couplings), 3x faster meshing, and the
-                # distance tree's peak memory on rank 0 drops 1.75 -> 0.58 GB
-                f.setNumber(dist, "Sampling", 20)
-                thr = f.add("Threshold")
-                f.setNumber(thr, "InField", dist)
-                f.setNumber(thr, "SizeMin", h / 2)
-                f.setNumber(thr, "SizeMax", h)
-                f.setNumber(thr, "DistMin", 0.005)
-                f.setNumber(thr, "DistMax", 0.05)
-                f.setAsBackgroundMesh(thr)
-                gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
-                gmsh.model.mesh.generate(3)
-            fm = FEMMesh.from_gmsh_model(gmsh.model, comm, 0, gdim=3)
-            gmsh.finalize()
-            return fm
+            # meshed once (separate process), then read in parallel
+            path = _ROOT / "local_results" / "meshes" / f"fem_scaling_b{bores}_s{segments}_h{h:g}"
+            return FEMMesh.from_gmsh(block_mesh, path, comm, args=(bores, segments, h))
 
         def declare_materials(self):
             return {"sand": Sand()}
@@ -221,7 +227,8 @@ def run(args):
         Plant, air = build(args.bores, args.segments, args.h, args.solver, args.jacobian,
                            args.fast_math, json.loads(args.ksp) if args.ksp else None,
                            args.medium)
-        plant = Plant()                      # builds the mesh + forms
+        plant = Plant()
+        plant["block"]._ext_build()          # mesh (cached file) + forms
         t_mesh = time.perf_counter() - t0
         t0 = time.perf_counter()
         plant.instantiate(aditional_modules=air.modules, max_remove_trival_passes=5)
@@ -244,7 +251,7 @@ def run(args):
     n_cells = msh.topology.index_map(msh.topology.dim).size_global
     n_dofs = sum(V.dofmap.index_map.size_global for V in blk._V.values())
     my_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss = comm.allreduce(my_rss, op=MPI.MAX)          # largest rank (rank 0: gmsh)
+    rss = comm.allreduce(my_rss, op=MPI.MAX)          # largest rank
     rss_sum = comm.allreduce(my_rss, op=MPI.SUM)      # whole job
     per = 1.0 / args.steps
     build_coupling = c["t_build"] - s["t_residual"] - s["t_jacobian"]

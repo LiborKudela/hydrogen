@@ -255,9 +255,12 @@ class Sand(Material):
     def k(self, T):  return 0.25 + 3e-4 * (T - 273.15)      # any UFL expression of
     def cp(self, T): return 750.0 + 0.4 * (T - 273.15)      # fields, t, x, inputs
 
+def battery_mesh(model):                     # gmsh script (module level)
+    ...                                       # physical names -> regions/surfaces
+
 class Battery(FEMModel):
-    def declare_mesh(self, comm):             # gmsh physical names -> regions/surfaces
-        return FEMMesh.from_msh("battery.msh", comm)
+    def declare_mesh(self, comm):             # meshed once (separate process),
+        return FEMMesh.from_gmsh(battery_mesh, "meshes/battery", comm)   # read in parallel
     def declare_materials(self):
         return {"sand": Sand(), "insulation": Material(k=0.04, rho=120, cp=840)}
     def declare_fields(self):
@@ -280,10 +283,30 @@ class Battery(FEMModel):
 #   self.connect(battery.ports["T_core"], pid.ports["feedback"])
 ```
 
-* **Physics** is any UFL weak form: several fields (dynamic or algebraic), fields
-  restricted to a region (submesh), Dirichlet values from hydrogen variables,
-  Neumann/Robin helpers, nonlinear materials; `D(T)` or the energy-conserving
-  `D(m.H(T))` (H derived from `cp` automatically).
+* **Physics** is any UFL weak form: several fields (dynamic or algebraic, scalar,
+  vector or mixed -- e.g. Taylor-Hood velocity/pressure solved in one coupled
+  step), fields restricted to a region (submesh), Dirichlet values from hydrogen
+  variables (scalars, vectors or callables), Neumann/Robin helpers, nonlinear
+  materials; `D(T)` or the energy-conserving `D(m.H(T))` (H derived from `cp`
+  automatically).  3-D, 2-D and 1-D meshes.  Cell-centred finite volume is DG0
+  with interior-facet fluxes: `two_point_flux`, `upwind_flux`, `cell_centres`,
+  and `weak_dirichlet` (two-point for FV, Nitsche for CG).  `PointProbe(f.u, x,
+  component=0)` probes vector fields.  The build (mesh, spaces, forms) runs at
+  `instantiate`, after the model tree exists.
+* **Interfaces**: `add_interface_bundle` (thermal T/Q per patch) or the general
+  `add_interface(name, surface, channels={...}, partition=..., port="auto")`:
+  each port channel is an output (`Average(field)` -- facet-area weighted,
+  `Mean(expr)`, `Integral(expr)`, `LocalFlux(field, q)` -- a flux law on the
+  field side, e.g. Robin `q = h (port.T - f.T)` with the port flow its patch
+  integral) or an input (`Input()` -> `port.<channel>` in expressions,
+  `UniformFlux(field)`, `Distributed(field, w)`).  `port="auto"` adopts the
+  kind of the connected port; `depth=` / `axisymmetric=True` / `cross_section=`
+  make flows physical for 2-D / axisymmetric / 1-D models (planar and 1-D field
+  equations per unit depth / cross-section, axisymmetric ones with `2*pi*r`).
+  Every patch quantity is one sparse operator per interface (a facet submesh
+  coefficient), so build and per-iteration cost do not grow with Python loops
+  over patches.  Two FEM blocks connect through their interfaces (meshes need
+  not match: the patches act as a piecewise-constant mortar).
 * **Linear solvers** (`linear_solver=`): `"direct"` (default; MUMPS LU of the
   bordered matrix, factorisation kept between Newton iterations and reused as a
   GMRES preconditioner) or `"krylov"` (FGMRES + Schur-complement fieldsplit: AMG
@@ -321,17 +344,25 @@ class Battery(FEMModel):
   results match the serial run (direct and Krylov).  From 1000 1-D unknowns
   (`distribute_1d="auto"`; `True` / `False` to force) the 1-D equations are split
   across ranks too: grouped by connected component (each pipe on one rank where
-  possible), each rank evaluates and owns its rows, the 1-D block gets a
-  block-Jacobi ILU per rank.  Rows that call FEM outputs are still evaluated on
-  every rank.  Every rank keeps its own copy of the compiled 1-D model, which
+  possible), each rank evaluates and owns only its rows (FEM outputs are
+  precomputed collectively first), the 1-D block gets additive Schwarz (overlap
+  1) with ILU per rank.  Only rank 0 runs the symbolic instantiate; the other
+  ranks rebuild the evaluators from its numeric plan and generated source
+  (`HYDROGEN_INSTANTIATE_BROADCAST=0` disables).  Every rank keeps its own copy of
+  the compiled 1-D model, which
   is small (~35 MB at 2.4k 1-D unknowns); a process costs ~350 MB before any
   model is built, almost all of it library imports (CoolProp ~70, dolfinx ~60,
   mpi4py ~45, numba ~45 via ffcx, SymPy ~35, the rest numpy/scipy/PETSc/gmsh);
   a `TabulatedMedium` adds ~30 MB, a CoolProp `BICUBIC` medium ~170 MB.
-  Meshing with gmsh runs on rank 0 only and is usually the memory peak
-  (mesh-size `Distance` fields over many surfaces are expensive: keep their
-  `Sampling` low); `FEMModel` returns the freed mesher heap to the OS right
-  after `declare_mesh`.
+  Large meshes: `FEMMesh.from_gmsh(script, path)` meshes once in a separate
+  process and caches the result (`FEMMesh.save` / `load`: io4dolfinx, names in
+  `names.json`); every rank then reads only its part -- no rank holds the whole
+  mesh or the mesher's memory.  gmsh / file meshes get shared-facet ghosts by
+  default (interior-facet integrals under MPI).
+* **Scaling** (coarse mesh, 1024 couplings, 4 ranks): build 90 -> 8 s, step
+  0.245 -> 0.079 s, memory 930 -> 540 MB per rank after the interface
+  operators (one per bundle), shared output templates (constant template count)
+  and the distributed evaluation above.
 * **Output**: probes/outputs are recorded like any variable; `FieldStore` writes
   fields over time (io4dolfinx + ParaView VTX, `index.json` maps snapshots to
   `record` rows); `save_checkpoint` / `load_checkpoint` restart a run, also on a

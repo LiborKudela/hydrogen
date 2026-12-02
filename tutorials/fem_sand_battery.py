@@ -105,63 +105,65 @@ class Insulation(Material):
         return 0.035 + 1.0e-4 * (T - 273.15)
 
 
+def sand_battery_mesh(model, n_seg, mesh_size):
+    """gmsh script of the battery: meshed once, in a separate process, by
+    `FEMMesh.from_gmsh` (cached; every rank then reads its part in parallel)."""
+    occ = model.occ
+    jacket = occ.addCylinder(0, 0, 0, 0, 0, H, R_SAND + T_INS)
+    sand = occ.addCylinder(0, 0, 0, 0, 0, H, R_SAND)
+    bore = occ.addCylinder(0, 0, 0, 0, 0, H, R_BORE)
+    out, _ = occ.cut([(3, jacket), (3, sand)], [(3, bore)])
+    # Split only the bore *surface* at the pipe-segment boundaries: circles
+    # at z = k*H/n_seg fragment the bore face into n_seg faces.  The mesher
+    # must put element edges on those circles (each bore facet then lies in
+    # exactly one segment), but the volume is not cut, so the rest of the
+    # mesh is unchanged.
+    rings = [(1, occ.addCircle(0, 0, k * H / n_seg, R_BORE))
+             for k in range(1, n_seg)]
+    occ.fragment(out, rings)
+    occ.synchronize()
+    vols = model.getEntities(3)
+    # classify volumes by their radial extent
+    sand_v, ins_v = [], []
+    for _, tag in vols:
+        bb = model.getBoundingBox(3, tag)
+        (sand_v if bb[3] < R_SAND + 1e-6 else ins_v).append(tag)
+    model.addPhysicalGroup(3, sand_v, 1, name="sand")
+    model.addPhysicalGroup(3, ins_v, 2, name="insulation")
+    bore_s, outer_s, ends_s = [], [], []
+    for dim, tag in model.getBoundary([(3, t) for t in sand_v + ins_v],
+                                           oriented=False, combined=True):
+        bb = model.getBoundingBox(dim, tag)
+        if abs(bb[2] - bb[5]) < 1e-9:
+            ends_s.append(tag)
+        elif bb[3] < R_BORE + 1e-6:
+            bore_s.append(tag)
+        else:
+            outer_s.append(tag)
+    model.addPhysicalGroup(2, bore_s, 11, name="bore")
+    model.addPhysicalGroup(2, outer_s, 12, name="outer")
+    model.addPhysicalGroup(2, ends_s, 13, name="ends")
+    gmsh.option.setNumber("Mesh.CharacteristicLengthMax", mesh_size)
+    gmsh.option.setNumber("Mesh.CharacteristicLengthMin", mesh_size / 4)
+    # refine near the bore where the gradients are
+    f = model.mesh.field
+    dist = f.add("Distance")
+    f.setNumbers(dist, "SurfacesList", bore_s)
+    thr = f.add("Threshold")
+    f.setNumber(thr, "InField", dist)
+    f.setNumber(thr, "SizeMin", mesh_size / 4)
+    f.setNumber(thr, "SizeMax", mesh_size)
+    f.setNumber(thr, "DistMin", 0.01)
+    f.setNumber(thr, "DistMax", 0.12)
+    f.setAsBackgroundMesh(thr)
+    model.mesh.generate(3)
+
+
 class SandBattery(FEMModel):
     def declare_mesh(self, comm):
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Terminal", 0)
-        if comm.rank == 0:
-            occ = gmsh.model.occ
-            jacket = occ.addCylinder(0, 0, 0, 0, 0, H, R_SAND + T_INS)
-            sand = occ.addCylinder(0, 0, 0, 0, 0, H, R_SAND)
-            bore = occ.addCylinder(0, 0, 0, 0, 0, H, R_BORE)
-            out, _ = occ.cut([(3, jacket), (3, sand)], [(3, bore)])
-            # Split only the bore *surface* at the pipe-segment boundaries: circles
-            # at z = k*H/N_SEG fragment the bore face into N_SEG faces.  The mesher
-            # must put element edges on those circles (each bore facet then lies in
-            # exactly one segment), but the volume is not cut, so the rest of the
-            # mesh is unchanged.
-            rings = [(1, occ.addCircle(0, 0, k * H / N_SEG, R_BORE))
-                     for k in range(1, N_SEG)]
-            occ.fragment(out, rings)
-            occ.synchronize()
-            vols = gmsh.model.getEntities(3)
-            # classify volumes by their radial extent
-            sand_v, ins_v = [], []
-            for _, tag in vols:
-                bb = gmsh.model.getBoundingBox(3, tag)
-                (sand_v if bb[3] < R_SAND + 1e-6 else ins_v).append(tag)
-            gmsh.model.addPhysicalGroup(3, sand_v, 1, name="sand")
-            gmsh.model.addPhysicalGroup(3, ins_v, 2, name="insulation")
-            bore_s, outer_s, ends_s = [], [], []
-            for dim, tag in gmsh.model.getBoundary([(3, t) for t in sand_v + ins_v],
-                                                   oriented=False, combined=True):
-                bb = gmsh.model.getBoundingBox(dim, tag)
-                if abs(bb[2] - bb[5]) < 1e-9:
-                    ends_s.append(tag)
-                elif bb[3] < R_BORE + 1e-6:
-                    bore_s.append(tag)
-                else:
-                    outer_s.append(tag)
-            gmsh.model.addPhysicalGroup(2, bore_s, 11, name="bore")
-            gmsh.model.addPhysicalGroup(2, outer_s, 12, name="outer")
-            gmsh.model.addPhysicalGroup(2, ends_s, 13, name="ends")
-            gmsh.option.setNumber("Mesh.CharacteristicLengthMax", MESH_SIZE)
-            gmsh.option.setNumber("Mesh.CharacteristicLengthMin", MESH_SIZE / 4)
-            # refine near the bore where the gradients are
-            f = gmsh.model.mesh.field
-            dist = f.add("Distance")
-            f.setNumbers(dist, "SurfacesList", bore_s)
-            thr = f.add("Threshold")
-            f.setNumber(thr, "InField", dist)
-            f.setNumber(thr, "SizeMin", MESH_SIZE / 4)
-            f.setNumber(thr, "SizeMax", MESH_SIZE)
-            f.setNumber(thr, "DistMin", 0.01)
-            f.setNumber(thr, "DistMax", 0.12)
-            f.setAsBackgroundMesh(thr)
-            gmsh.model.mesh.generate(3)
-        fm = FEMMesh.from_gmsh_model(gmsh.model, comm, 0, gdim=3)
-        gmsh.finalize()
-        return fm
+        path = Path(local_results_path("tutorials", "fem_sand_battery")) / "mesh"
+        return FEMMesh.from_gmsh(sand_battery_mesh, path, comm,
+                                 kwargs={"n_seg": N_SEG, "mesh_size": MESH_SIZE})
 
     def declare_materials(self):
         return {"sand": Sand(), "insulation": Insulation()}

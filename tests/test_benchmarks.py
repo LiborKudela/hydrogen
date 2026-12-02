@@ -43,6 +43,8 @@ _SCRIPT_ARGS = {
     "bench_segmented.py": ["smoke"],          # cheap N=2 both-engine build
     "bench_feos_vs_coolprop.py": ["5"],       # short stop_time
     "scaling_segmented_pipe.py": ["--smoke"],  # tiny size sweep
+    "fem_scaling.py": ["run", "--bores", "2", "--segments", "4", "--h", "0.08",
+                       "--steps", "2", "--medium", "tabulated"],   # tiny FEM block
 }
 
 _TIMEOUT_S = 1200

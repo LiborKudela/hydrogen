@@ -5,6 +5,11 @@
     python -m tests.fem._mpi_driver bores <solver> <dist 0|1> -> 4 bores x 4 segments
     python -m tests.fem._mpi_driver save  <dir>    -> heater rig, checkpoint at 6 steps
     python -m tests.fem._mpi_driver load  <dir>    -> restart, 6 more steps
+    python -m tests.fem._mpi_driver meshload <dir> -> FEMMesh.load: cells, areas
+    python -m tests.fem._mpi_driver meshgmsh <dir> -> FEMMesh.from_gmsh under MPI
+    python -m tests.fem._mpi_driver fvslab <n> <dir> -> DG0 FV slab, mesh saved/loaded
+    python -m tests.fem._mpi_driver twoblocks <solver> -> two FEM blocks in series
+    python -m tests.fem._mpi_driver iface -> patched Robin interface (sum of flows)
 """
 
 from __future__ import annotations
@@ -23,6 +28,55 @@ def main(argv):
     comm = MPI.COMM_WORLD
     what = argv[0]
     out = {}
+    if what == "iface":
+        import contextlib
+        import io
+
+        from .test_fem_interfaces import MultiPlant, _steady
+        with contextlib.redirect_stdout(io.StringIO()):
+            m = MultiPlant()
+            m.instantiate(lambda_cache_dir=False)
+            m.initialise()
+            _steady(m)
+        out = {"Q": sum(m.state_value(f"MultiPlant.slab.cold_side_Q_dot_{i}") for i in range(4))}
+    if what in ("fvslab", "twoblocks"):
+        import contextlib
+        import io
+
+        from hydrogen.fem import FEMMesh
+
+        from .models import L
+        from .probe_models import FVPlant, TwoBlocks
+        with contextlib.redirect_stdout(io.StringIO()):
+            if what == "fvslab":
+                n = int(argv[1])
+                fm = FEMMesh.box(comm, (0, 0, 0), (L, 0.1, 0.1), (n, 1, 1), cell="hexahedron")
+                import numpy as np
+                fm.tag_surface("hot", lambda x: np.isclose(x[0], 0.0))
+                fm.tag_surface("cold", lambda x: np.isclose(x[0], L))
+                fm.save(argv[2])
+                m, qname = FVPlant(n=n, mesh_dir=argv[2]), "FVPlant.slab.cold_side_Q_0"
+            else:
+                m, qname = TwoBlocks(linear_solver=argv[1]), "TwoBlocks.b.contact_Q_0"
+            m.instantiate(lambda_cache_dir=False)
+            m.initialise()
+            m.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)
+            for _ in range(30):
+                m.solve_dae_step(5e6)
+                m.next_step()
+        out = {"Q": m.state_value(qname)}
+    if what in ("meshload", "meshgmsh"):
+        from .test_fem_mesh_io import _area
+        from hydrogen.fem import FEMMesh
+        if what == "meshgmsh":
+            from ._mesh_build import plate_with_hole
+            fm = FEMMesh.from_gmsh(plate_with_hole, argv[1], comm, kwargs={"h": 0.15})
+        else:
+            fm = FEMMesh.load(argv[1], comm)
+        imap = fm.mesh.topology.index_map(3)
+        out = {"cells": imap.size_global, "hole": _area(fm, "hole"),
+               "outer": _area(fm, "outer"),
+               "ghosts": comm.allreduce(imap.num_ghosts)}
     if what == "pipe":
         # quasi-steady CoolProp pipe + transient steel wall, monolithic coupling
         from hydrogen import CoolPropMedium
@@ -71,7 +125,9 @@ def main(argv):
                "y": np.asarray(m.get_vars_values(), dtype=float).tolist(),
                "dist": bool(c._dist),
                "rows_local": comm.allgather(int(c._n_sys_local)),
-               "fallback": c.stats.get("sys_fallback", 0)}
+               "fallback": c.stats.get("sys_fallback", 0),
+               "fallback_reasons": [int(r) for r in c.stats.get("sys_fallback_reasons", [])],
+               "ksp_its": c.stats.get("ksp_its", 0), "newton": c.stats.get("iterations", 0)}
     elif what == "slab":
         kw = {"linear_solver": argv[1]} if len(argv) > 1 else {}
         m = SlabPlant(n=(24, 3, 3), **kw)

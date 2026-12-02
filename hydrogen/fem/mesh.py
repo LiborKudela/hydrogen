@@ -9,6 +9,10 @@ Sources:
 
 * :meth:`FEMMesh.from_gmsh_model` / :meth:`FEMMesh.from_msh` -- gmsh physical
   groups become the names (``addPhysicalGroup(dim, tags, name="sand")``);
+* :meth:`FEMMesh.from_gmsh` -- run a gmsh script ONCE in a separate process,
+  cache the mesh, and read it in parallel on every run (large meshes: no rank
+  ever holds the whole mesh or the mesher's memory);
+* :meth:`FEMMesh.save` / :meth:`FEMMesh.load` -- parallel mesh + tags + names;
 * :meth:`FEMMesh.box` / :meth:`FEMMesh.interval_box` -- dolfinx builtin meshes
   for tests and quick studies, tagged geometrically with :meth:`tag_region`
   and :meth:`tag_surface`.
@@ -28,6 +32,47 @@ import dolfinx
 from dolfinx import mesh as dmesh
 
 __all__ = ["FEMMesh", "release_heap"]
+
+#: version of the on-disk layout written by `FEMMesh.save`
+_SAVE_VERSION = 1
+
+
+def _partitioner(ghost_mode):
+    """Cell partitioner for ``ghost_mode`` (``"none"`` / ``"shared_facet"`` /
+    a `GhostMode`); ``None`` keeps dolfinx's default."""
+    if ghost_mode is None:
+        return None
+    gm = getattr(dmesh.GhostMode, ghost_mode) if isinstance(ghost_mode, str) else ghost_mode
+    return dmesh.create_cell_partitioner(gm, 2)
+
+
+def _ghost(ghost_mode):
+    gm = "shared_facet" if ghost_mode is None else ghost_mode
+    return getattr(dmesh.GhostMode, gm) if isinstance(gm, str) else gm
+
+
+#: environment variables of MPI launchers: a helper process started from an
+#: MPI rank must not inherit them, or its own MPI_Init tries to join the job
+_MPI_ENV_PREFIXES = ("PMI_", "PMIX_", "HYDRA_", "HYDI_", "MPIR_", "MPICH_",
+                     "OMPI_", "I_MPI_", "MPI_LOCAL", "SLURM_STEP")
+
+
+def _mesh_worker(fn, args, kwargs, path, gdim, key, conn):
+    """Child process of `FEMMesh.from_gmsh`: build, mesh, save (serial)."""
+    try:
+        import gmsh
+        gmsh.initialize()
+        gmsh.option.setNumber("General.Terminal", 0)
+        fn(gmsh.model, *args, **kwargs)
+        fm = FEMMesh.from_gmsh_model(gmsh.model, MPI.COMM_SELF, 0, gdim=gdim)
+        gmsh.finalize()
+        fm.save(path, meta={"key": key})
+        conn.send(None)
+    except BaseException as exc:      # noqa: BLE001 -- reported to the parent
+        import traceback
+        conn.send(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+    finally:
+        conn.close()
 
 
 def release_heap() -> None:
@@ -99,17 +144,161 @@ class FEMMesh:
 
     @classmethod
     def from_gmsh_model(cls, model, comm=MPI.COMM_WORLD, rank: int = 0,
-                        gdim: int = 3) -> "FEMMesh":
-        """From the current in-memory gmsh model (generated on ``rank``)."""
+                        gdim: int = 3, ghost_mode="shared_facet") -> "FEMMesh":
+        """From the current in-memory gmsh model (generated on ``rank``).
+
+        ``ghost_mode="shared_facet"`` (default) gives every rank the cells
+        across its partition facets, which interior-facet integrals (``dS``:
+        DG, finite volume) need under MPI; ``"none"`` saves a little memory
+        for purely continuous-Galerkin models."""
         from dolfinx.io import gmsh as gmshio
-        return cls.from_meshdata(gmshio.model_to_mesh(model, comm, rank, gdim=gdim))
+        return cls.from_meshdata(gmshio.model_to_mesh(
+            model, comm, rank, gdim=gdim, partitioner=_partitioner(ghost_mode)))
 
     @classmethod
     def from_msh(cls, path: str | Path, comm=MPI.COMM_WORLD, rank: int = 0,
-                 gdim: int = 3) -> "FEMMesh":
-        """From a gmsh ``.msh`` file with named physical groups."""
+                 gdim: int = 3, ghost_mode="shared_facet") -> "FEMMesh":
+        """From a gmsh ``.msh`` file with named physical groups (read on
+        ``rank``, then distributed; for large meshes prefer `from_gmsh` /
+        `load`, which read in parallel)."""
         from dolfinx.io import gmsh as gmshio
-        return cls.from_meshdata(gmshio.read_from_msh(str(path), comm, rank, gdim=gdim))
+        return cls.from_meshdata(gmshio.read_from_msh(
+            str(path), comm, rank, gdim=gdim, partitioner=_partitioner(ghost_mode)))
+
+    @classmethod
+    def from_gmsh(cls, build, path: str | Path, comm=MPI.COMM_WORLD, *, args=(),
+                  kwargs=None, gdim: int = 3, ghost_mode="shared_facet",
+                  key=None, rebuild: bool = False) -> "FEMMesh":
+        """Mesh with a gmsh script once, then read the cached mesh in parallel.
+
+        ``build(model, *args, **kwargs)`` creates geometry, physical groups and
+        the mesh on a `gmsh.model` (gmsh is initialised and finalised around
+        it).  It runs in a separate, serial process started by rank 0 (so it
+        must be importable: a module-level function), whose result is saved to
+        ``path`` (`save`).  Every rank then reads its own part (`load`): no
+        rank holds the whole mesh or gmsh's working memory.
+
+        The cache is reused while ``key`` (default: the function's qualified
+        name with ``args`` / ``kwargs``) matches what is stored; pass
+        ``rebuild=True`` to force meshing.
+        """
+        import json
+        kwargs = dict(kwargs or {})
+        path = Path(path)
+        if key is None:
+            key = f"{getattr(build, '__module__', '')}.{getattr(build, '__qualname__', build)}" \
+                  f"{args!r}{sorted(kwargs.items())!r}"
+        key = str(key)
+        err = None
+        if comm.rank == 0:
+            meta = path / "names.json"
+            fresh = (not rebuild and meta.exists()
+                     and json.loads(meta.read_text()).get("meta", {}).get("key") == key)
+            if not fresh:
+                err = cls._run_mesher(build, args, kwargs, path, gdim, key)
+        err = comm.bcast(err, root=0)
+        if err:
+            raise RuntimeError(f"FEMMesh.from_gmsh: meshing failed:\n{err}")
+        return cls.load(path, comm, ghost_mode=ghost_mode)
+
+    @staticmethod
+    def _run_mesher(build, args, kwargs, path, gdim, key):
+        import multiprocessing as mp
+        import os
+        ctx = mp.get_context("spawn")
+        parent, child = ctx.Pipe(duplex=False)
+        saved = {k: os.environ.pop(k) for k in list(os.environ)
+                 if k.startswith(_MPI_ENV_PREFIXES)}
+        # A spawned child re-runs the main script unless told otherwise; that
+        # is only needed when the build function lives in it.  Otherwise hide
+        # the main module from the spawn preparation, so scripts without an
+        # ``if __name__ == "__main__"`` guard work.
+        import sys
+        main = sys.modules.get("__main__")
+        in_main = getattr(build, "__module__", None) == "__main__"
+        hidden = {}
+        if main is not None and not in_main:
+            for attr in ("__spec__", "__file__"):
+                if attr in main.__dict__:
+                    hidden[attr] = main.__dict__.pop(attr)
+            main.__spec__ = None
+        try:
+            proc = ctx.Process(target=_mesh_worker,
+                               args=(build, args, kwargs, str(path), gdim, key, child))
+            proc.start()
+        finally:
+            os.environ.update(saved)
+            if main is not None and not in_main:
+                main.__dict__.pop("__spec__", None)
+                main.__dict__.update(hidden)
+        child.close()
+        try:
+            err = parent.recv()
+        except EOFError:
+            err = ("mesher process died without a result" + (
+                " (the build function is defined in the main script: guard the "
+                "script's top-level code with `if __name__ == \"__main__\":`, or "
+                "move the function into an importable module)" if in_main else ""))
+        proc.join()
+        if err is None and proc.exitcode not in (0, None):
+            err = f"mesher process exited with code {proc.exitcode}"
+        return err
+
+    # ------------------------------------------------------------------ #
+    # parallel save / load (mesh + tags + names)
+    # ------------------------------------------------------------------ #
+    def save(self, path: str | Path, meta: dict | None = None) -> None:
+        """Write mesh, cell / facet tags (io4dolfinx, parallel) and the
+        region / surface names (``names.json``) into directory ``path``.
+        Collective."""
+        import json
+
+        import io4dolfinx
+        path = Path(path)
+        comm = self.mesh.comm
+        if comm.rank == 0:
+            path.mkdir(parents=True, exist_ok=True)
+        comm.Barrier()
+        fname = path / "mesh.bp"
+        io4dolfinx.write_mesh(fname, self.mesh)
+        io4dolfinx.write_meshtags(fname, self.mesh, self.cell_tags, meshtag_name="cell_tags")
+        io4dolfinx.write_meshtags(fname, self.mesh, self.facet_tags, meshtag_name="facet_tags")
+        if comm.rank == 0:
+            info = {"version": _SAVE_VERSION, "tdim": self.tdim,
+                    "gdim": int(self.mesh.geometry.dim),
+                    "regions": {k: list(v) for k, v in self.regions.items()},
+                    "surfaces": {k: list(v) for k, v in self.surfaces.items()},
+                    "meta": dict(meta or {})}
+            tmp = path / "names.json.tmp"
+            tmp.write_text(json.dumps(info, indent=1))
+            tmp.replace(path / "names.json")       # atomic: readers see old or new
+        comm.Barrier()
+
+    @classmethod
+    def load(cls, path: str | Path, comm=MPI.COMM_WORLD,
+             ghost_mode="shared_facet") -> "FEMMesh":
+        """Read a mesh written by `save`; every rank reads its own part."""
+        import json
+
+        import io4dolfinx
+        path = Path(path)
+        info = None
+        if comm.rank == 0:
+            info = json.loads((path / "names.json").read_text())
+        info = comm.bcast(info, root=0)
+        if info.get("version") != _SAVE_VERSION:
+            raise ValueError(f"{path}: unsupported mesh format version {info.get('version')}")
+        fname = path / "mesh.bp"
+        msh = io4dolfinx.read_mesh(fname, comm, ghost_mode=_ghost(ghost_mode))
+        tdim = msh.topology.dim
+        msh.topology.create_connectivity(tdim - 1, tdim)
+        ct = io4dolfinx.read_meshtags(fname, msh, meshtag_name="cell_tags")
+        ft = io4dolfinx.read_meshtags(fname, msh, meshtag_name="facet_tags")
+        fm = cls(msh, ct, ft,
+                 {k: tuple(v) for k, v in info["regions"].items()},
+                 {k: tuple(v) for k, v in info["surfaces"].items()})
+        fm.meta = info.get("meta", {})
+        return fm
 
     @classmethod
     def box(cls, comm, p0, p1, n, cell="tetrahedron") -> "FEMMesh":

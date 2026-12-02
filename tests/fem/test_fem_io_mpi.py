@@ -117,7 +117,7 @@ def test_mpi_distributed_1d_matches_serial(solver):
         assert par["dist"]
         rows = par["rows_local"]
         assert sum(rows) == len(ref["y"]) and max(rows) - min(rows) <= 1
-        assert par["fallback"] == 0
+        assert par["fallback"] == 0, (n, par.get("fallback_reasons"))
         assert par["T_core"] == pytest.approx(ref["T_core"], rel=1e-10)
         assert np.allclose(par["y"], ref["y"], rtol=1e-9, atol=1e-12)
 
