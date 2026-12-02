@@ -21,7 +21,7 @@ import numpy as np
 import sympy as sp
 
 from ...medium import CoolPropMedium
-from ...model import DifferentialVariable, Model, Parameter, Variable
+from ...model import DifferentialVariable, Model, Parameter, ParameterExpression, Variable
 from ...numerics import G_const, smooth_max, smooth_min
 from ...paramspec import ParamSpec, merged_param_specs
 from ..control.control_components import RealSignal
@@ -1933,6 +1933,7 @@ class SegmentedChannel(Model):
                 self.add_component('p_vap', Parameter(
                     self.p_vap,
                     **merged_param_specs(type(self))['p_vap'].param_kwargs()))
+            self._add_ref_state_params(N)
             self._warn_cell_peclet()
 
         # Boundary "into me" mass flows = the inlet/outlet port channels.
@@ -1984,7 +1985,8 @@ class SegmentedChannel(Model):
             return p
         pv = self['p_vap'].symbol
         x = p - pv
-        return pv + (x + sp.sqrt(x ** 2 + self._cav_w ** 2)) / 2
+        w = self['cav_w'].symbol
+        return pv + (x + sp.sqrt(x ** 2 + w ** 2)) / 2
 
     def _wall_compliance_term(self, rhoci, Dh):
         """Korteweg hoop-compliance contribution to the effective cell
@@ -1998,6 +2000,48 @@ class SegmentedChannel(Model):
         e = self['wall_e'].symbol
         c1 = self['wall_c1'].symbol
         return rhoci * Dh * c1 / (e * E)
+
+    def _add_ref_state_params(self, N):
+        """Row-scaling references of the cell-centred levels as (derived)
+        parameters instead of floats baked into the equations: every pipe's
+        rows then share one equation template whatever its size or initial
+        state, and the scalings follow changes of the wall parameters.  Same
+        values as `_ref_state_floats` (density, compressibility incl. the
+        Korteweg wall term, sound speed at ``(p_init, h_std)``)."""
+        m = self.medium
+
+        def sym(n):
+            return self[n].symbol
+
+        self.add_component('p_ref', Parameter(float(self.p_init), "Pa"))
+        self.add_component('h_ref', Parameter(float(self._h_std), "J/kg"))
+        self.add_component('V_cell', Parameter(
+            (_math.pi * self.D ** 2 / 4.0) * (self.L / N), "m^3"))
+
+        def rho_p():
+            e = m.drho_ph_dp(sym('p_ref'), sym('h_ref'))
+            if self.wall_elasticity:
+                e = e + sym('rho_ref') * self.D * sym('wall_c1') / (sym('wall_e') * sym('wall_E'))
+            return sp.Max(e, 1e-7)
+
+        def c_ref():
+            den = sym('rho_p_ref') + m.drho_ph_dh(sym('p_ref'), sym('h_ref')) / sym('rho_ref')
+            return sp.Piecewise((sp.sqrt(1 / den), den > 0), (1000.0, True))
+
+        self.add_component('rho_ref', ParameterExpression(
+            lambda: m.rho_ph(sym('p_ref'), sym('h_ref')), "kg/m^3"))
+        self.add_component('rho_p_ref', ParameterExpression(rho_p, "s^2/m^2"))
+        self.add_component('c_ref', ParameterExpression(c_ref, "m/s"))
+        self.add_component('S_mass', ParameterExpression(
+            lambda: 1 / (sym('V_cell') * sym('rho_p_ref'))))
+        self.add_component('S_energy', ParameterExpression(
+            lambda: 1 / (sym('V_cell') * sym('rho_ref'))))
+        if self.cavitation:
+            self.add_component('S_p_cav', Parameter(float(self._S_p_cav), "Pa"))
+            self.add_component('S_V_cav', Parameter(float(self._S_V_cav), "m^3"))
+            self.add_component('cav_w', Parameter(float(self._cav_w), "Pa"))
+            self.add_component('tau_cav', ParameterExpression(
+                lambda: sym('L_segment') / sym('c_ref'), "s"))
 
     def _ref_state_floats(self):
         """Reference floats at ``(p_init, h_std)`` for constant residual row
@@ -2253,13 +2297,14 @@ class SegmentedChannel(Model):
                 dU_dt = dU_dt - rhoci * hci * der_V_cav
             eqs.append(S_energy * (dU_dt - flux))
             if self.cavitation:
-                a_cav = (pci - self['p_vap'].symbol) / self._S_p_cav
-                b_cav = V_cav / self._S_V_cav
+                S_p_cav, S_V_cav = self['S_p_cav'].symbol, self['S_V_cav'].symbol
+                a_cav = (pci - self['p_vap'].symbol) / S_p_cav
+                b_cav = V_cav / S_V_cav
                 r_cav = sp.sqrt(a_cav ** 2 + b_cav ** 2 + self.cav_eps ** 2)
                 phi = a_cav + b_cav - r_cav
-                dphi_dt = ((1 - a_cav / r_cav) * der_pc / self._S_p_cav
-                           + (1 - b_cav / r_cav) * der_V_cav / self._S_V_cav)
-                tau_cav = (self.L / N) / c_ref
+                dphi_dt = ((1 - a_cav / r_cav) * der_pc / S_p_cav
+                           + (1 - b_cav / r_cav) * der_V_cav / S_V_cav)
+                tau_cav = self['tau_cav'].symbol
                 eqs.append(phi + tau_cav * dphi_dt)
         elif self._pressure_split:
             der_P = self['der_p_pipe'].symbol
@@ -2379,10 +2424,9 @@ class SegmentedChannel(Model):
         # Brunone convective term.  Constant scalars multiply whole residual
         # rows, so they change nothing about the solution manifold -- they only
         # equilibrate the Jacobian.
-        rho_ref, rho_p_ref, c_ref = self._ref_state_floats()
-        V_val = (_math.pi * self.D ** 2 / 4.0) * (self.L / N)
-        S_mass = 1.0 / (V_val * rho_p_ref)
-        S_energy = 1.0 / (V_val * rho_ref)
+        S_mass = self['S_mass'].symbol          # derived parameters
+        S_energy = self['S_energy'].symbol      # (`_add_ref_state_params`)
+        c_ref = self['c_ref'].symbol
 
         def cell_z(i):
             return (z[i] + z[i + 1]) / 2

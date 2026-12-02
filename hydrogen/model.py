@@ -341,6 +341,43 @@ def _lambdify_worker_task(task_idx):
     return task_idx, label, key
 
 
+def _same_structure(a, b, mapping):
+    """``a`` with its symbols renamed by ``mapping`` is node-for-node ``b``
+    (same types, same argument order, same leaves) -- checked by a parallel
+    walk, without building anything."""
+    stack = [(a, b)]
+    while stack:
+        x, y = stack.pop()
+        if x.is_Symbol:
+            if mapping.get(x, x) != y:
+                return False
+            continue
+        if type(x) is not type(y):
+            return False
+        xa, ya = x.args, y.args
+        if not xa:
+            if ya or x != y:
+                return False
+            continue
+        if len(xa) != len(ya):
+            return False
+        stack.extend(zip(xa, ya))
+    return True
+
+
+def _leaf_swap(eqs, mapping):
+    """Rename symbols in already-built equations without re-canonicalising
+    (a structural leaf swap).  Requires an injective ``mapping`` (two symbols
+    merging into one would need the evaluating path to collapse terms)."""
+    with sp.evaluate(False):
+        return [eq.xreplace(mapping) if eq.free_symbols else eq for eq in eqs]
+
+
+def _injective(mapping):
+    vals = list(mapping.values())
+    return len(set(vals)) == len(vals)
+
+
 def _find_external_blocks(model):
     """All components in ``model``'s tree that are external numeric blocks
     (they set ``_is_external_block = True``, e.g. `hydrogen.fem.FEMModel`)."""
@@ -997,8 +1034,11 @@ class Model:
                     break
                 mapping[first_sym] = target
             if ok:
-                replayed = [eq.xreplace(mapping) if eq.free_symbols else eq
-                            for eq in cache['eqs']]
+                if _injective(mapping):
+                    replayed = _leaf_swap(cache['eqs'], mapping)
+                else:
+                    replayed = [eq.xreplace(mapping) if eq.free_symbols else eq
+                                for eq in cache['eqs']]
                 if _VALIDATE_EQUATION_CACHE:
                     self._validate_replayed_equations(replayed)
                 eqs.extend(replayed)
@@ -1044,10 +1084,15 @@ class Model:
                                 break
                             mapping[first_sym] = target
                         if can_replay:
-                            replayed = [eq.xreplace(mapping) if eq.free_symbols else eq
-                                        for eq in cache['eqs']]
-                            if (len(replayed) == len(run_eqs)
-                                    and all(a == b for a, b in zip(replayed, run_eqs))):
+                            # Instance-invariant template?  Compare node for
+                            # node under the symbol mapping (no rebuilding:
+                            # re-canonicalising every equation cost more than
+                            # declaring it, and argument order built under
+                            # `evaluate(False)` never matched a canonical
+                            # rebuild anyway).
+                            if (len(cache['eqs']) == len(run_eqs)
+                                    and all(_same_structure(a, b, mapping)
+                                            for a, b in zip(cache['eqs'], run_eqs))):
                                 cache['state'] = 'cached'
                             else:
                                 cache['state'] = 'no-cache'
@@ -1566,8 +1611,12 @@ class Model:
             hash key is canonicalised.
             """
             out = []
-            for s in eq.free_symbols:
+            fs = eq.free_symbols
+            for s in fs:
                 if s not in raw_var_set or s not in var_set or s in removed_vars:
+                    continue
+                # a match needs another equation over the same other symbols
+                if bucket.get(frozenset(fs - {s}), 0) < 2:
                     continue
                 coeff = eq.coeff(s, 1)
                 if coeff == 0:
@@ -1593,6 +1642,19 @@ class Model:
                         rest = -rest
                 out.append((s, coeff, rest))
             return out
+
+        # Two decompositions can only share a signature `(coeff, rest)` if
+        # their equations have the same symbols apart from the leaf: count
+        # those symbol sets first and skip the (expensive, SymPy-building)
+        # decomposition of every (equation, leaf) pair that is alone in its
+        # bucket -- most of them.  The matching itself is unchanged.
+        bucket = {}
+        eligible = raw_var_set & var_set
+        for eq in equations:
+            fs = eq.free_symbols
+            for s in fs & eligible:
+                k = frozenset(fs - {s})
+                bucket[k] = bucket.get(k, 0) + 1
 
         print("Identifying duplicate equations (structural)")
         for idx, eq in enumerate(equations):
@@ -2728,8 +2790,7 @@ class Model:
 
             if connection_subs:
                 self.improved_equations = [
-                    eq.xreplace(connection_subs) for eq in self.improved_equations
-                ]
+                    eq.xreplace(connection_subs) for eq in self.improved_equations]
                 self.improve_subs.update(connection_subs)
                 removed = set(connection_subs.keys())
                 self.all_improved_symbols = [
@@ -3560,6 +3621,7 @@ class Model:
             self.improve_subs = {}
             self.record['subs'] = {}
 
+        self._setup_derived_params(all_modules)
         self._setup_inputs_events()
 
         _t0_gc = time.time()
@@ -3795,10 +3857,62 @@ class Model:
                      "raw_var_symbols", "raw_prev_var_symbols", "raw_param_symbols",
                      "jacobian"):
             setattr(self, attr, None)
+        self._setup_derived_params(all_modules)
         self._setup_inputs_events()
         print(f"Instantiated from rank 0's plan in {time.time() - _t0:.2f} s "
               f"({self.n_v} unknowns, {len(self._template_lambdas)} templates)")
         return None
+
+    def _setup_derived_params(self, modules):
+        """Compile the `ParameterExpression`s of the tree into one evaluator
+        over the parameter block (dependencies between them are expanded)."""
+        self._derived = None
+        refs = list(self.raw_param_references)
+        derived = [(i, p) for i, p in enumerate(refs) if isinstance(p, ParameterExpression)]
+        if not derived:
+            return
+        exprs = {p.symbol: p.resolve_expr() for _, p in derived}
+        dsyms = set(exprs)
+        for _ in range(len(exprs) + 1):
+            changed = False
+            for s, e in exprs.items():
+                if e.free_symbols & dsyms:
+                    exprs[s] = e.xreplace({d: exprs[d] for d in e.free_symbols & dsyms})
+                    changed = True
+            if not changed:
+                break
+        else:
+            raise ValueError("ParameterExpression: cyclic dependency between "
+                             f"{sorted(str(s) for s in dsyms)}")
+        base = [p.symbol for p in refs]
+        allowed = set(base) - dsyms
+        for s, e in exprs.items():
+            bad = e.free_symbols - allowed
+            if bad:
+                raise ValueError(f"ParameterExpression {s}: depends on non-parameters "
+                                 f"{sorted(str(b) for b in bad)}")
+        fn = lambdify_compat(base, sp.Matrix([exprs[p.symbol] for _, p in derived]),
+                             modules=modules, cse=True, docstring_limit=-1)
+        self._derived = (np.array([i for i, _ in derived], dtype=np.int64),
+                         [p for _, p in derived], fn)
+        # the parameter block is filled at `initialise`; until then evaluate
+        # from the parameters' own values (the block may still be zeros)
+        base = 2 * self.n_v
+        pv = self.values[base:base + self.n_p]
+        pv[:] = [float(p.value) for p in refs]
+        self._update_derived_params()
+
+    def _update_derived_params(self):
+        d = getattr(self, "_derived", None)
+        if d is None:
+            return
+        slots, params, fn = d
+        base = 2 * self.n_v
+        pv = self.values[base:base + self.n_p]
+        vals = np.asarray(fn(*pv), dtype=float).reshape(-1)
+        pv[slots] = vals
+        for p, v in zip(params, vals):
+            p.value = float(v)
 
     def _setup_inputs_events(self):
         # --- time-dependent Input signals --------------------------------------
@@ -3962,6 +4076,7 @@ class Model:
 
     def set_param_values(self, params):
         self.values[2 * self.n_v:2 * self.n_v + self.n_p] = params
+        self._update_derived_params()
 
     def set_prev_vars_values(self, prev_vars):
         self.values[self.n_v:2 * self.n_v] = prev_vars
@@ -4090,6 +4205,8 @@ class Model:
             inp.components['prev'].value = prev
             self.values[base + i_cur] = cur
             self.values[base + i_prev] = prev
+        if getattr(self, "_derived", None) is not None:
+            self._update_derived_params()
 
     # --- evaluation / Newton solve / time stepping -----------------------------------
 
@@ -4750,6 +4867,9 @@ class Model:
 
         `ls_c` is unused (kept for signature stability).
         """
+        # derived parameters follow any `Parameter.set_value` since the last solve
+        if getattr(self, "_derived", None) is not None:
+            self._update_derived_params()
         guess = self.get_vars_values()
         error_norm = np.inf
         i = 0
@@ -6515,6 +6635,33 @@ class Parameter(Model):
     def __repr__(self):
         unit_str = f" {self.unit}" if self.unit else ""
         return f"{super().__repr__()} with value: {self.value}{unit_str}"
+
+
+class ParameterExpression(Parameter):
+    """A parameter computed from other parameters.
+
+    ``expr`` is a SymPy expression -- or a zero-argument callable returning
+    one, evaluated at `instantiate()` once every symbol exists -- of other
+    Parameters' symbols, constants and symbolic medium functions, e.g.::
+
+        self.add_component('S_mass', ParameterExpression(
+            lambda: 1 / (self['V_cell'].symbol * self['rho_p_ref'].symbol)))
+
+    Equations see only its symbol, so instances that differ only in such
+    derived values share one equation template.  The value is recomputed
+    whenever the parameter block is written (`initialise`, `set_param_values`,
+    time-varying inputs) and before every solve, so it follows changes of the
+    parameters it depends on.  Derived parameters may depend on each other
+    (no cycles).
+    """
+
+    def __init__(self, expr, unit=None, description=None):
+        super().__init__(0.0, unit, description)
+        self.expr = expr
+
+    def resolve_expr(self):
+        e = self.expr() if callable(self.expr) else self.expr
+        return sp.sympify(e)
 
 
 class ParameterAlias:

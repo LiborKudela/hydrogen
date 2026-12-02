@@ -36,6 +36,7 @@ from .model import (
     Model,
     NewtonConvergenceFailure,
     Parameter,
+    ParameterExpression,
     Variable,
     set_equation_cache_validation,
 )
@@ -61,6 +62,7 @@ __all__ = [
     # framework
     "Model",
     "Parameter",
+    "ParameterExpression",
     "ParamSpec",
     "Variable",
     "DifferentialVariable",
