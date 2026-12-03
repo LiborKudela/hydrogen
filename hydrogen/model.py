@@ -345,6 +345,9 @@ def _same_structure(a, b, mapping):
     """``a`` with its symbols renamed by ``mapping`` is node-for-node ``b``
     (same types, same argument order, same leaves) -- checked by a parallel
     walk, without building anything."""
+    if isinstance(a, tuple) or isinstance(b, tuple):     # pre-shaped rows
+        return (isinstance(a, tuple) and isinstance(b, tuple) and a[0] == b[0]
+                and tuple(mapping.get(x, x) for x in a[1]) == b[1])
     stack = [(a, b)]
     while stack:
         x, y = stack.pop()
@@ -371,6 +374,30 @@ def _leaf_swap(eqs, mapping):
     merging into one would need the evaluating path to collapse terms)."""
     with sp.evaluate(False):
         return [eq.xreplace(mapping) if eq.free_symbols else eq for eq in eqs]
+
+
+def _cache_key_values(model, names):
+    """Values of the structure flags ``names`` for the equation-template cache
+    key.  A flag that holds a `Parameter` (passed in to be shared, so it
+    becomes a `ParameterAlias` inside the component) only enters the
+    equations as a symbol: it is keyed by its sharing pattern (which flags
+    hold the same Parameter), not by the object -- keying by identity gave
+    every instance its own cache entry (e.g. each pipe segment's shared
+    elevation / length Parameters).  Templates are still validated on the
+    second instance before they are replayed."""
+    out = []
+    seen = {}
+    for name in names:
+        v = getattr(model, name)
+        target = getattr(v, "_target", v)          # ParameterAlias -> Parameter
+        if isinstance(target, Parameter):
+            v = ("<Parameter>", seen.setdefault(id(target), len(seen)))
+        out.append(v)
+    return tuple(out)
+
+
+def _free_of(eq):
+    return set(eq[1]) if isinstance(eq, tuple) else eq.free_symbols
 
 
 def _injective(mapping):
@@ -999,7 +1026,10 @@ class Model:
         return out
 
     @line_profiler.profile
-    def collect_equations(self):
+    def collect_equations(self, store=None):
+        """All equations of this subtree.  With a `hydrogen.shaped.ShapeStore`
+        ``store`` they come back as ``(shape id, symbol tuple)`` pairs and
+        cache-replayed instances never build a SymPy tree."""
         eqs = []
         cls = self.__class__
         eq_cache = _eq_cache_var.get()
@@ -1011,8 +1041,7 @@ class Model:
         # other's template.  Including the flag values gives each variant its
         # own entry, so caching still fires WITHIN a variant while staying
         # correct ACROSS variants.
-        key = (cls, tuple(getattr(self, name)
-                          for name in cache_key_flag_names(cls)))
+        key = (cls, _cache_key_values(self, cache_key_flag_names(cls)))
         # `eq_cache is None` -> running outside `instantiate()` (e.g. via
         # `get_current_system()` or a unit test).  Just rebuild equations
         # every time; the cache exists purely as an `instantiate()` speed-up.
@@ -1033,7 +1062,14 @@ class Model:
                     ok = False
                     break
                 mapping[first_sym] = target
-            if ok:
+            if ok and store is not None and not _VALIDATE_EQUATION_CACHE:
+                shaped = cache.get('shaped')
+                if shaped is None:
+                    shaped = cache['shaped'] = [store.shape(eq) for eq in cache['eqs']]
+                apply = store.apply
+                for sid, ltup in shaped:
+                    eqs.append(apply(sid, tuple([mapping.get(x, x) for x in ltup])))
+            elif ok:
                 if _injective(mapping):
                     replayed = _leaf_swap(cache['eqs'], mapping)
                 else:
@@ -1041,9 +1077,10 @@ class Model:
                                 for eq in cache['eqs']]
                 if _VALIDATE_EQUATION_CACHE:
                     self._validate_replayed_equations(replayed)
-                eqs.extend(replayed)
+                eqs.extend(replayed if store is None else map(store.shape, replayed))
             else:
-                eqs.extend(self.declare_equations())
+                run = self.declare_equations()
+                eqs.extend(run if store is None else map(store.shape, run))
         # Path B: first or second instance of this class -- run normally and
         # either capture (first) or validate (second).  Classes that emit
         # `add_connection` side effects are conservatively marked 'no-cache'
@@ -1063,7 +1100,7 @@ class Model:
                         sym_to_path = {s: p for p, s in sym_paths.items()}
                         used_syms = set()
                         for eq in run_eqs:
-                            used_syms.update(eq.free_symbols)
+                            used_syms.update(_free_of(eq))
                         eq_cache[key] = {
                             'state': 'first',
                             'eqs': run_eqs,
@@ -1098,13 +1135,14 @@ class Model:
                                 cache['state'] = 'no-cache'
                         else:
                             cache['state'] = 'no-cache'
-            eqs.extend(run_eqs)
+            eqs.extend(run_eqs if store is None else map(store.shape, run_eqs))
 
         for c in self.components.values():
             if c.is_composite():
-                eqs.extend(c.collect_equations())
+                eqs.extend(c.collect_equations(store))
             elif isinstance(c, DifferentialVariable):
-                eqs.extend(c.declare_equations())
+                run = c.declare_equations()
+                eqs.extend(run if store is None else map(store.shape, run))
         return eqs
 
     def _validate_replayed_equations(self, replayed):
@@ -2292,12 +2330,15 @@ class Model:
             except AttributeError:
                 pass
 
-            # v_p = -(c0 + sum_{j != p} cj * vj) / cp.  Build from the
-            # CURRENT (mutated) form of the eq, NOT the original coeffs --
-            # earlier xreplaces may have rewritten the symbols.
+            # v_p = -(c0 + sum_{j != p} cj * sj) / cp over EVERY other term
+            # of the equation -- surviving variables and also parameters,
+            # previous-step values, time (indeterminates of the classifier
+            # that are not pivot candidates).  Build from the CURRENT
+            # (mutated) form of the eq, NOT the original coeffs -- earlier
+            # xreplaces may have rewritten the symbols.
             rest = -c0
-            for s, c in live.items():
-                if s is pivot:
+            for s, c in coeffs.items():
+                if s is pivot or c == 0:
                     continue
                 rest = rest - c * s
             sol = rest / cp
@@ -2435,6 +2476,34 @@ class Model:
         new_eqs = [eq for i, eq in enumerate(equations) if i not in drop]
         new_syms = [sym for sym in var_symbols if sym not in removed]
         return new_eqs, new_syms, substitutions
+
+    def _reduce(self, kind, **kw):
+        """One reduction pass over ``self.improved_equations`` -- shaped
+        (`hydrogen.shaped`) or the SymPy reference implementation."""
+        store = getattr(self, "_shape_store", None)
+        eqs, syms = self.improved_equations, self.all_improved_symbols
+        if store is None:
+            fn = {"trivial": self.remove_trivial_equations,
+                  "duplicate": self.remove_duplicate_equations,
+                  "linear_block": self.remove_linear_block_equations,
+                  "output_only": self.remove_output_only_equations}[kind]
+            return fn(eqs, syms, **kw)
+        from . import shaped as _sh
+        fn = {"trivial": _sh.remove_trivial, "duplicate": _sh.remove_duplicates,
+              "linear_block": _sh.remove_linear_block,
+              "output_only": _sh.remove_output_only}[kind]
+        return fn(self, store, eqs, syms, **kw)
+
+    def _compose_subs(self, pass_subs):
+        """Push ``pass_subs`` through the stored substitutions, then merge."""
+        store = getattr(self, "_shape_store", None)
+        if store is not None:
+            from .shaped import compose_into
+            compose_into(store, self.improve_subs, pass_subs)
+            return
+        for prev_key in list(self.improve_subs.keys()):
+            self.improve_subs[prev_key] = self.improve_subs[prev_key].xreplace(pass_subs)
+        self.improve_subs.update(pass_subs)
 
     # --- compilation ------------------------------------------------------------------
 
@@ -2598,7 +2667,19 @@ class Model:
         # their CoolProp-laden symbolic equations from scratch; subsequent
         # siblings replay via a path-based symbol remap + a single `xreplace`
         # per eq.
-        self.all_raw_equations = self.collect_equations()
+        # Shaped mode (default): equations are carried as (shape id, symbol
+        # tuple) pairs through every reduction pass -- see `hydrogen.shaped`.
+        # ``HYDROGEN_SHAPED=0`` selects the per-equation SymPy reference path.
+        from .shaped import ShapeStore
+        store = (ShapeStore() if os.environ.get("HYDROGEN_SHAPED", "1") != "0"
+                 else None)
+        self._shape_store = store
+        from .shaped import ACTIVE_STORE
+        _store_tok = ACTIVE_STORE.set(store if not _VALIDATE_EQUATION_CACHE else None)
+        try:
+            self.all_raw_equations = self.collect_equations(store)
+        finally:
+            ACTIVE_STORE.reset(_store_tok)
         _t_collect = time.time() - _t0
         _timings.append(("collect_equations", _t_collect, []))
         # Connections are now resolved (`connect()` ran inside the
@@ -2788,7 +2869,17 @@ class Model:
                         connection_subs[der_s_prev] = (
                             der_rep_prev if sign_to_rep == +1 else -der_rep_prev)
 
-            if connection_subs:
+            if connection_subs and store is not None:
+                from .shaped import apply_to_equations
+                conn_shaped = {k: store.shape(v) for k, v in connection_subs.items()}
+                self.improved_equations = apply_to_equations(
+                    store, self.improved_equations, conn_shaped)
+                self.improve_subs.update(conn_shaped)
+                removed = set(connection_subs.keys())
+                self.all_improved_symbols = [
+                    s for s in self.all_improved_symbols if s not in removed
+                ]
+            elif connection_subs:
                 self.improved_equations = [
                     eq.xreplace(connection_subs) for eq in self.improved_equations]
                 self.improve_subs.update(connection_subs)
@@ -2797,6 +2888,8 @@ class Model:
                     s for s in self.all_improved_symbols if s not in removed
                 ]
             if deferred_eqs:
+                if store is not None:
+                    deferred_eqs = [store.shape(e) for e in deferred_eqs]
                 self.improved_equations = list(self.improved_equations) + deferred_eqs
             n_signed = sum(1 for _, _, s in connections if s == -1)
             _t_uf = time.time() - uf_start
@@ -2816,7 +2909,8 @@ class Model:
             for i in range(max_remove_trival_passes):
                 print(f"Removing trivial pass {i+1}")
                 _t_pass = time.time()
-                self.improved_equations, self.all_improved_symbols, pass_subs = self.remove_trivial_equations(self.improved_equations, self.all_improved_symbols, allow_param_coeffs=eliminate_param_linear)
+                self.improved_equations, self.all_improved_symbols, pass_subs = self._reduce(
+                    "trivial", allow_param_coeffs=eliminate_param_linear)
                 _trivial_pass_times.append(time.time() - _t_pass)
                 # Accumulate substitutions across passes ONLY when this pass produced
                 # new substitutions: the inner xreplace below would otherwise be 1k+
@@ -2825,9 +2919,7 @@ class Model:
                     # Push the new pass's subs through the RHS of previously stored
                     # ones so every entry stays expressed in terms of the latest-
                     # surviving symbols, then merge the new entries in.
-                    for prev_key in list(self.improve_subs.keys()):
-                        self.improve_subs[prev_key] = self.improve_subs[prev_key].xreplace(pass_subs)
-                    self.improve_subs.update(pass_subs)
+                    self._compose_subs(pass_subs)
                 # Step C early-exit BEFORE the next pass walks every equation again.
                 #
                 # The reducer is deterministic per equation, so the only way the
@@ -2850,7 +2942,8 @@ class Model:
                 if new_size == curent_size:
                     break
                 if not pass_subs or not any(
-                    rhs.is_Number for rhs in pass_subs.values()
+                    (store.is_number(rhs[0]) if store is not None else rhs.is_Number)
+                    for rhs in pass_subs.values()
                 ):
                     break
                 curent_size = new_size
@@ -2890,17 +2983,13 @@ class Model:
                 pass_before_n = len(self.improved_equations)
                 _t_pass = time.time()
                 self.improved_equations, self.all_improved_symbols, dup_subs = (
-                    self.remove_duplicate_equations(
-                        self.improved_equations, self.all_improved_symbols)
-                )
+                    self._reduce("duplicate"))
                 _dup_pass_times.append(time.time() - _t_pass)
                 if not dup_subs:
                     break
                 # Stitch the new substitutions into the running improve_subs
                 # map exactly the same way the trivial-pass loop does.
-                for prev_key in list(self.improve_subs.keys()):
-                    self.improve_subs[prev_key] = self.improve_subs[prev_key].xreplace(dup_subs)
-                self.improve_subs.update(dup_subs)
+                self._compose_subs(dup_subs)
                 total_subs += len(dup_subs)
                 if len(self.improved_equations) == pass_before_n:
                     break
@@ -2933,16 +3022,12 @@ class Model:
                 pass_before_n = len(self.improved_equations)
                 _t_pass = time.time()
                 self.improved_equations, self.all_improved_symbols, lb_subs = (
-                    self.remove_linear_block_equations(
-                        self.improved_equations, self.all_improved_symbols,
-                        allow_param_coeffs=eliminate_param_linear)
-                )
+                    self._reduce("linear_block",
+                                 allow_param_coeffs=eliminate_param_linear))
                 _lb_pass_times.append(time.time() - _t_pass)
                 if not lb_subs:
                     break
-                for prev_key in list(self.improve_subs.keys()):
-                    self.improve_subs[prev_key] = self.improve_subs[prev_key].xreplace(lb_subs)
-                self.improve_subs.update(lb_subs)
+                self._compose_subs(lb_subs)
                 total_lb_subs += len(lb_subs)
                 if len(self.improved_equations) == pass_before_n:
                     break
@@ -2963,13 +3048,9 @@ class Model:
         if eliminate_output_only:
             _t_oo = time.time()
             self.improved_equations, self.all_improved_symbols, oo_subs = (
-                self.remove_output_only_equations(
-                    self.improved_equations, self.all_improved_symbols,
-                    mode=eliminate_output_only))
+                self._reduce("output_only", mode=eliminate_output_only))
             if oo_subs:
-                for prev_key in list(self.improve_subs.keys()):
-                    self.improve_subs[prev_key] = self.improve_subs[prev_key].xreplace(oo_subs)
-                self.improve_subs.update(oo_subs)
+                self._compose_subs(oo_subs)
                 improved_symbols_set = set(self.all_improved_symbols)
                 self.improved_vars = [s for s in self.raw_var_symbols
                                       if s in improved_symbols_set]
@@ -3056,7 +3137,14 @@ class Model:
         template_to_instances = {}
         n_constant_dropped = 0
         _Symbol = sp.Symbol
-        for i, eq in enumerate(improved_equations_list):
+        if store is not None:
+            # shaped equations: the shape IS the template
+            for i, (sid, tup) in enumerate(improved_equations_list):
+                if not tup and store.T[sid] == 0:
+                    n_constant_dropped += 1
+                    continue
+                template_to_instances.setdefault(store.T[sid], []).append((i, list(tup)))
+        for i, eq in enumerate(() if store is not None else improved_equations_list):
             # Single preorder walk (matches `sp.preorder_traversal` order):
             # emit a flat token stream capturing the tree structure and collect
             # the equation's symbols in first-occurrence order.
@@ -3563,6 +3651,13 @@ class Model:
         # lambdified tail (`_lambdified_raw_subs`) that's built lazily on first
         # use -- for runs that never call `record_state`/plot, this saves both a
         # full lambdify and the closure RAM that comes with it.
+        if store is not None:
+            # hand downstream code plain SymPy: substitutions materialised
+            # once, equations on demand
+            from .shaped import LazyEquations
+            self.improve_subs = {k: store.expr(*v) for k, v in self.improve_subs.items()}
+            self.improved_equations = LazyEquations(store, self.improved_equations)
+            self.all_raw_equations = None
         improved_index = {s: i for i, s in enumerate(self.improved_vars)}
         passthrough_dst = []
         passthrough_src = []
@@ -3606,7 +3701,7 @@ class Model:
             if _cap is not None:
                 _cap(self)
         gc_targets = [
-            "all_raw_equations", "improved_equations",
+            "all_raw_equations", "improved_equations", "_shape_store",
             "all_raw_symbols", "all_improved_symbols",
             "all_improved_symbols_matrix",
             "raw_var_symbols", "raw_prev_var_symbols", "raw_param_symbols",
@@ -6743,7 +6838,7 @@ class ParameterAlias:
     def get_equations(self):
         return []
 
-    def collect_equations(self):
+    def collect_equations(self, store=None):
         return []
 
     def collect_connections(self):

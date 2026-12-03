@@ -2358,7 +2358,22 @@ class FEMModel(Model):
         ext_classes = set(getattr(self, "_out_classes", []))
         kidx = getattr(self, "_kpar_index", {})
         w_idx, w_expr = [], []
-        for row, eq in enumerate(root.improved_equations):
+        eqs = root.improved_equations
+        store = getattr(root, "_shape_store", None)
+        if store is not None and hasattr(eqs, "_eqs"):
+            # shaped: only rows whose shape calls an output are materialised
+            has = {}
+            rows = []
+            for row, (sid, tup) in enumerate(eqs._eqs):
+                h = has.get(sid)
+                if h is None:
+                    h = has[sid] = any(type(a) in ext_classes
+                                       for a in store.T[sid].atoms(_sp.Function))
+                if h:
+                    rows.append((row, store.expr(sid, tup)))
+        else:
+            rows = list(enumerate(eqs))
+        for row, eq in rows:
             apps = [a for a in eq.atoms(_sp.Function) if type(a) in ext_classes]
             for a in apps:
                 w = _sp.Dummy("w")

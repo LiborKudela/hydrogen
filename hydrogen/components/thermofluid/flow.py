@@ -24,6 +24,7 @@ from ...medium import CoolPropMedium
 from ...model import DifferentialVariable, Model, Parameter, ParameterExpression, Variable
 from ...numerics import G_const, smooth_max, smooth_min
 from ...paramspec import ParamSpec, merged_param_specs
+from ...shaped import CellTemplate
 from ..control.control_components import RealSignal
 from .local_loss import LocalLossModel, LossFlowState
 from .ports import FluidPort_phm, PermeationPort_pN, ThermalPort_TQ
@@ -2456,13 +2457,12 @@ class SegmentedChannel(Model):
                     cp=cp, **real))
         elif N > 1:
             diff_ref = self._primitive_diff_placeholder_syms()
-            diff_tpl = [self._primitive_diff_residual(
-                count=count, A=A, L_seg=L_seg, Dh=Dh, cp=cp, **diff_ref)]
-            with sp.evaluate(False):
-                for j in range(1, N):
-                    real = self._primitive_diff_real_syms(j)
-                    mapping = {ph: real[k] for k, ph in diff_ref.items()}
-                    eqs.extend(eq.xreplace(mapping) for eq in diff_tpl)
+            diff_tpl = CellTemplate([self._primitive_diff_residual(
+                count=count, A=A, L_seg=L_seg, Dh=Dh, cp=cp, **diff_ref)])
+            for j in range(1, N):
+                real = self._primitive_diff_real_syms(j)
+                mapping = {ph: real[k] for k, ph in diff_ref.items()}
+                eqs.extend(diff_tpl.rename(mapping))
         elif N == 1:
             pass  # only insulated end faces (already zeroed above)
 
@@ -2484,14 +2484,13 @@ class SegmentedChannel(Model):
                 **real, V_cell=V_cell, area_conv=area_conv, Dh=Dh, **cell_kw))
         else:
             ref = self._primitive_cell_placeholder_syms()
-            cell_tpl = self._primitive_cell_residuals(
-                **ref, V_cell=V_cell, area_conv=area_conv, Dh=Dh, **cell_kw)
-            with sp.evaluate(False):
-                for i in range(N):
-                    real = self._primitive_cell_real_syms(i)
-                    mapping = {ph: real[k] for k, ph in ref.items()
-                               if real.get(k) is not None}
-                    eqs.extend(eq.xreplace(mapping) for eq in cell_tpl)
+            cell_tpl = CellTemplate(self._primitive_cell_residuals(
+                **ref, V_cell=V_cell, area_conv=area_conv, Dh=Dh, **cell_kw))
+            for i in range(N):
+                real = self._primitive_cell_real_syms(i)
+                mapping = {ph: real[k] for k, ph in ref.items()
+                           if real.get(k) is not None}
+                eqs.extend(cell_tpl.rename(mapping))
 
         # Compressible level: anchor the pipe-level thermodynamic pressure to
         # the mean cell pressure.  `p_pipe` is thereby pinned ALGEBRAICALLY by
@@ -2547,14 +2546,13 @@ class SegmentedChannel(Model):
         elif N > 1:
             # One template, rename leaves per face.
             mom_ref = self._primitive_mom_interior_placeholder_syms()
-            mom_tpl = [self._primitive_mom_residual(
-                L_mom=L_seg, Dh=Dh, c_ref=c_ref, **mom_ref)]
-            with sp.evaluate(False):
-                for j in range(1, N):
-                    real = self._primitive_mom_interior_real_syms(j, z)
-                    mapping = {ph: real[k] for k, ph in mom_ref.items()
-                               if real.get(k) is not None}
-                    eqs.extend(eq.xreplace(mapping) for eq in mom_tpl)
+            mom_tpl = CellTemplate([self._primitive_mom_residual(
+                L_mom=L_seg, Dh=Dh, c_ref=c_ref, **mom_ref)])
+            for j in range(1, N):
+                real = self._primitive_mom_interior_real_syms(j, z)
+                mapping = {ph: real[k] for k, ph in mom_ref.items()
+                           if real.get(k) is not None}
+                eqs.extend(mom_tpl.rename(mapping))
 
         return eqs
 
@@ -2653,14 +2651,13 @@ class SegmentedChannel(Model):
             return eqs
 
         ref = self._cell_placeholder_syms()
-        template = self._cell_residuals(
-            0, A_in=A, A_out=A, P_avg=P, L_seg=L_seg, count=count, Dh=Dh, **ref)
-        with sp.evaluate(False):
-            for i in range(N):
-                real = self._cell_real_syms(i)
-                mapping = {ph: real[k] for k, ph in ref.items()
-                           if real[k] is not None}
-                eqs.extend(eq.xreplace(mapping) for eq in template)
+        template = CellTemplate(self._cell_residuals(
+            0, A_in=A, A_out=A, P_avg=P, L_seg=L_seg, count=count, Dh=Dh, **ref))
+        for i in range(N):
+            real = self._cell_real_syms(i)
+            mapping = {ph: real[k] for k, ph in ref.items()
+                       if real[k] is not None}
+            eqs.extend(template.rename(mapping))
         return eqs
 
     #: Per-cell residual symbol fields whose ``in``/``out`` ends map to faces
