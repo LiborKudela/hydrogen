@@ -1,5 +1,8 @@
 # dolfinx blocks in hydrogen — roadmap
 
+Order of work, spec/templates/diagnostics and the example catalogue: see
+[`docs/fem_platform_plan.md`](fem_platform_plan.md).
+
 Goal: any dolfinx-based model (FEM, DG, cell-centred FV) is a first-class
 hydrogen block. A user picks a dolfinx model, gives a weak form (or a PDE in
 conservation form), a mesh source, fields, materials, outputs and interfaces,
@@ -43,17 +46,28 @@ Cluster runs (40-core box, at most 30 ranks; `local_results/benchmarks/cluster/`
   - ~810 MB per rank;
   - identical T_core on 1-30 ranks, no fallbacks.
 - 1.9M cells / 1024 couplings: 0.87 s/step on 16 ranks, 7.6 s build from the cached mesh.
-- Limits now:
-  - the 1-D Krylov block (iterations grow from ~50 to ~100 beyond 4 ranks at 4096 couplings, as pipes are cut across many ranks);
-  - rank-0 symbolic instantiate (94-126 s at 37k 1-D unknowns).
+- Re-run 2026-12-03 after shaped instantiate (`local_results/benchmarks/cluster/2026-12-03/`):
+  - 4096 couplings: instantiate 93.6 -> 7.6 s on 1 rank, 125.8 -> 17.2 s on 30 ranks;
+    1024 couplings: 22.4 -> 2.0 s (1 rank), 30.4 -> 4.2 s (30 ranks);
+  - step times unchanged (4096: 1.45 s serial, 0.37 s on 30 ranks); ~720 MB per rank;
+  - 1.9M cells / 1024 couplings: instantiate 3.4-4.2 s (was ~20 s), 0.86 s/step on
+    16 ranks, 0.94 s on 30 (Krylov 12 -> 32 iterations);
+  - identical T_core on 1-30 ranks for every size, no fallbacks.
+- Limits now (see `docs/performance_plan.md`):
+  - the 1-D Krylov block: iterations ~49 on 1-4 ranks, 92-100 on 8-30 ranks at
+    4096 couplings (12 -> 42 already at 256); the linear solve is 0.28 of the
+    0.37 s step on 30 ranks;
+  - instantiate under MPI is ~2x the serial time (7.6 s vs 14-17 s).
 
 Still open from below:
 
 - phase 2 (conformal / mortar FEM-FEM interfaces beyond patches);
 - phase 3 Navier-Stokes specifics (stabilisation, PCD/LSC fieldsplit, backflow, fluid port);
 - phases 4-5;
-- instantiate time of the symbolic 1-D pipeline itself (~2 ms per equation on rank 0: component-level templating);
-- TabulatedMedium extensions.
+- performance items (instantiate, 1-D Krylov block at high rank counts,
+  TabulatedMedium extensions): see [`docs/performance_plan.md`](performance_plan.md).
+  Instantiate since this status: 4096 couplings 43 -> 7.3 s locally (shaped
+  equations); the cluster numbers above predate that.
 
 ## Where we were (2026-12-02)
 
@@ -237,15 +251,6 @@ interfaces matches a single-mesh reference; contact conductance tested; MPI.
 
 ## Performance and infrastructure (in parallel)
 
-- Per-coupling Python loops that run on every rank (output rows,
-  `_mono_input_column`, `_set_args`): vectorise / distribute. Main limit for
-  1000+ couplings.
-- Instantiate time of large 1-D models (symbolic work per equation instance).
-- Meshing in a separate process, or from a `.msh` file, so rank 0 never holds
-  the gmsh peak.
-- `TabulatedMedium`:
-  - lazy tile extension on a fixed lattice;
-  - windows crossing the critical pressure;
-  - MPI-safe cache (rank 0 builds, atomic write);
-  - CoolProp version and reference state in the cache key.
-- Adjoint / optimisation layer (planned, not started).
+Moved to [`docs/performance_plan.md`](performance_plan.md) (done, next steps,
+measurements).  Not covered there: an adjoint / optimisation layer (planned,
+not started).
