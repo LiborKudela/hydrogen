@@ -302,6 +302,18 @@ def _vectorise_callable(fn):
     return wrapper
 
 
+def _vectorise_module_globals(fn, modules):
+    """Swap the module callbacks (medium property functions, external-block
+    outputs) in ``fn``'s globals for array-tolerant wrappers."""
+    g = fn.__globals__
+    for m in modules:
+        if isinstance(m, dict):
+            for name, v in m.items():
+                raw = g.get(name)
+                if callable(raw) and not getattr(raw, "_hydrogen_vectorised", False):
+                    g[name] = _vectorise_callable(raw)
+
+
 def _wrap_modules_for_vectorisation(aditional_modules):
     """Return a copy of `aditional_modules` whose dict entries have been
     swapped for vectorised wrappers (other entries pass through unchanged).
@@ -3538,7 +3550,11 @@ class Model:
                     f"in {_t_blt:.2f} s"
                 )
                 _timings.append(("BLT decomposition", _t_blt, []))
-                if largest > 1:
+                # Tearing is a structural analysis only (it does not change
+                # the solve path, see `_compute_tearing`): opt-in, it cost
+                # ~20 % of instantiate on large pipe networks.
+                if largest > 1 and os.environ.get("HYDROGEN_TEARING_ANALYSIS", "") \
+                        .strip().lower() in ("1", "true", "yes", "on"):
                     t_tear = time.time()
                     self._compute_tearing()
                     _t_tear = time.time() - t_tear
@@ -3666,7 +3682,18 @@ class Model:
         # lambdified tail (`_lambdified_raw_subs`) that's built lazily on first
         # use -- for runs that never call `record_state`/plot, this saves both a
         # full lambdify and the closure RAM that comes with it.
+        self._raw_sub_groups = None
+        self._raw_sub_fns = None
         if store is not None:
+            # Raw-variable reconstruction per SHAPE: the substituted raw
+            # variables grouped by the shape of their substitution, one small
+            # lambdify per shape (disk-cached like the residual templates),
+            # evaluated vectorised over its instances -- instead of one
+            # lambdify over every substitution expression (~1 s at 1000
+            # couplings, paid at the first recorded step or, under MPI, at
+            # instantiate for the broadcast).
+            self._raw_sub_groups = self._raw_sub_plan(
+                store, self.improve_subs, all_sym_to_state_idx)
             # hand downstream code plain SymPy: substitutions materialised
             # once, equations on demand
             from .shaped import LazyEquations
@@ -3766,7 +3793,7 @@ class Model:
         print(f"| {'Total'.ljust(_name_w)} | {_t_total:8.2f} | {100.0:5.1f}  |")
         print(_sep)
 
-    def _lambdify_with_cache(self, label, args, expr, modules, cse):
+    def _lambdify_with_cache(self, label, args, expr, modules, cse, kind=None):
         """Disk-cached `lambdify_compat`.
 
         On a cache hit the expensive sympy code-gen + Python parse is skipped
@@ -3775,8 +3802,12 @@ class Model:
         names are baked into the saved source).
         """
         cache_dir = self._lambda_cache_dir
+        # ``kind`` separates cache namespaces whose keys would otherwise
+        # collide (e.g. a raw-variable reconstruction of shape ``ph_0`` vs
+        # the residual template ``ph_0``, which returns [value, derivative])
+        sig = self._lambda_modules_sig + ([f"<kind:{kind}>"] if kind else [])
         if cache_dir is not None:
-            key = lambda_cache_key(args, expr, self._lambda_modules_sig, cse)
+            key = lambda_cache_key(args, expr, sig, cse)
             namespace = self._build_lambdify_namespace(modules)
             cached = load_lambdified_source(cache_dir, key, namespace)
             if cached is not None:
@@ -3784,7 +3815,7 @@ class Model:
                 return cached
         func = lambdify_compat(args, expr, modules=modules, cse=cse, docstring_limit=-1)
         if cache_dir is not None:
-            save_lambdified_source(cache_dir, key, func, self._lambda_modules_sig)
+            save_lambdified_source(cache_dir, key, func, sig)
             print(f"  [lambda-cache MISS for {label}: {key[:8]} (saved)]")
         return func
 
@@ -3909,14 +3940,18 @@ class Model:
                 raise RuntimeError(f"{type(blk).__name__} cannot be exported")
             ext.append(data)
         raw_index = {v.symbol: i for i, v in enumerate(self.raw_vars_references)}
-        raw_sub = None
-        if self._raw_sub_dst.size:
+        raw_sub = raw_groups = None
+        if self._raw_sub_dst.size and getattr(self, "_raw_sub_groups", None) is not None:
+            raw_groups = [(self._function_source(fn), n, pos, idx) for fn, (_T, n, pos, idx)
+                          in zip(self._get_raw_sub_fns(), self._raw_sub_groups)]
+        elif self._raw_sub_dst.size:
             raw_sub = self._function_source(self._get_lambdified_raw_subs())
         return {
             "plain": {k: getattr(self, k) for k in self._PLAN_ATTRS},
             "improved": [raw_index[s] for s in self.improved_vars],
             "templates": [self._function_source(fn) for fn in self._template_lambdas],
             "raw_sub": raw_sub,
+            "raw_groups": raw_groups,
             "record": {k: v for k, v in self.record.items() if k != "subs"},
             "ext": ext,
         }
@@ -3958,6 +3993,15 @@ class Model:
             name, src = img["raw_sub"]
             self._lambdified_raw_subs = self._exec_source(
                 name, src, self._build_lambdify_namespace(all_modules))
+        self._raw_sub_groups = self._raw_sub_fns = None
+        if img.get("raw_groups") is not None:
+            fns = []
+            for (name, src), _n, _pos, _idx in img["raw_groups"]:
+                fn = self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
+                _vectorise_module_globals(fn, all_modules)
+                fns.append(fn)
+            self._raw_sub_groups = [(None, n, pos, idx) for _s, n, pos, idx in img["raw_groups"]]
+            self._raw_sub_fns = fns
         self.record.update(img["record"])
         self.record["subs"] = {}
         self.improve_subs = {}
@@ -4405,6 +4449,57 @@ class Model:
         )
         return self._lambdified_raw_subs
 
+    def _raw_sub_plan(self, store, shaped_subs, sym_index):
+        """``[(template, n_ph, positions, index matrix)]`` for the substituted
+        raw variables (same order as ``_raw_sub_dst``), or ``None`` when some
+        substitution refers to a symbol outside the state vector (then the
+        single-lambdify path is used)."""
+        improved = set(self.improved_vars)
+        groups = {}
+        pos = 0
+        try:
+            for var in self.raw_vars_references:
+                sub = shaped_subs.get(var.symbol)
+                if sub is None and var.symbol in improved:
+                    continue
+                sid, tup = sub if sub is not None else store.shape(var.symbol)
+                g = groups.setdefault(sid, ([], []))
+                g[0].append(pos)
+                g[1].append([sym_index[x] for x in tup])
+                pos += 1
+        except KeyError:
+            return None
+        return [(store.T[sid], store.n[sid], np.asarray(ps, dtype=np.int64),
+                 np.asarray(rows, dtype=np.int64).reshape(len(ps), store.n[sid]))
+                for sid, (ps, rows) in groups.items()]
+
+    def _get_raw_sub_fns(self):
+        """Lambdify (and cache) the per-shape raw-variable reconstruction."""
+        if self._raw_sub_fns is None:
+            from .shaped import ph
+            fns = []
+            for k, (T, n, _pos, _idx) in enumerate(self._raw_sub_groups):
+                args = sp.Matrix([ph(j) for j in range(n)]) if n else sp.Matrix([sp.Dummy()])
+                fn = self._lambdify_with_cache(f"raw_sub_{k:02d}", args, T,
+                                               self._raw_modules, self._raw_cse,
+                                               kind="raw_sub")
+                _vectorise_module_globals(fn, self._raw_modules)
+                fns.append(fn)
+            self._raw_sub_fns = fns
+        return self._raw_sub_fns
+
+    def _eval_raw_subs(self, values):
+        out = np.empty(self._raw_sub_dst.size)
+        vals = np.asarray(values, dtype=float)
+        for fn, (_T, n, pos, idx) in zip(self._get_raw_sub_fns(), self._raw_sub_groups):
+            if n:
+                r = fn(*(vals[idx[:, j]] for j in range(n)))
+            else:
+                r = fn(0.0)
+            out[pos] = np.broadcast_to(np.asarray(r, dtype=float).reshape(-1)
+                                       if np.ndim(r) else r, pos.shape)
+        return out
+
     def lambdified_raw_vars(self, *values):
         """Materialise the full original-variable vector from the improved-state values.
 
@@ -4416,8 +4511,11 @@ class Model:
             improved_vec = np.asarray(values[: self.n_v])
             full_state[self._raw_passthrough_dst] = improved_vec[self._raw_passthrough_src]
         if self._raw_sub_dst.size:
-            f = self._get_lambdified_raw_subs()
-            sub_vals = np.asarray(f(*values)).reshape(-1)
+            if getattr(self, "_raw_sub_groups", None) is not None:
+                sub_vals = self._eval_raw_subs(values)
+            else:
+                f = self._get_lambdified_raw_subs()
+                sub_vals = np.asarray(f(*values)).reshape(-1)
             full_state[self._raw_sub_dst] = sub_vals
         return full_state
 

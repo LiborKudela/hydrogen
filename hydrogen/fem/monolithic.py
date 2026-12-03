@@ -103,11 +103,15 @@ def _krylov_options(sys_solver="ilu", distributed=False):
     # parallel MUMPS as the fallback.
     if distributed:
         if sys_solver == "ilu":
-            # additive Schwarz with one layer of overlap: a pipe cut across
-            # ranks (giant component) keeps its coupling at the cuts --
-            # block Jacobi dropped it (~100 Krylov iterations instead of ~20)
+            # additive Schwarz with overlap: a pipe cut across ranks (giant
+            # component) keeps its coupling at the cuts -- block Jacobi
+            # dropped it (~100 Krylov iterations instead of ~20).  Overlap 4,
+            # measured on the cluster (4096 couplings, 4 pipes of 1024
+            # segments): 8 ranks 98 -> 50 iterations (0.64 -> 0.35 s/step),
+            # 30 ranks 91 -> 75 (0.36 -> 0.34 s); overlap 1 left the cuts
+            # visible, 8 or 16 gained nothing more.
             opts["fieldsplit_sys_pc_type"] = "asm"
-            opts["fieldsplit_sys_pc_asm_overlap"] = 1
+            opts["fieldsplit_sys_pc_asm_overlap"] = 4
             opts["fieldsplit_sys_sub_pc_type"] = "ilu"
             opts["fieldsplit_sys_sub_pc_factor_levels"] = 1
             opts["ksp_max_it"] = _ILU_MAX_IT

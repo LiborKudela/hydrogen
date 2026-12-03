@@ -34,25 +34,39 @@ Interleaved with the FEM platform work as phases P0/P1 of
    unchanged (1.45 s serial, 0.37 s on 30 ranks).  1.9M cells: instantiate
    ~20 -> 3.4 s, 0.86 s/step on 16 ranks, 0.94 s on 30.  Same T_core on 1-30
    ranks, no fallbacks.  Confirms items 2 and 4 as the limits.
-2. **1-D Krylov block at high rank counts.**  At 4096 couplings iterations
-   are ~49 on 1-4 ranks and 92-100 on 8-30 ranks (256 couplings: 12 -> 42);
-   the linear solve is 0.28 of the 0.37 s step on 30 ranks; on the 1.9M-cell
-   mesh 30 ranks are slower than 16 (Krylov 12 -> 32).  Pipes cut across ranks.
-   Options: a pipe-aware partition of the 1-D system (each pipe on one rank),
-   or a stronger 1-D preconditioner.  Main step-time limit at scale.
+2. ~~**1-D Krylov block at high rank counts.**~~ P1, 2026-12-03.  Cause: a
+   pipe cut across ranks loses its end-to-end coupling under additive Schwarz
+   with overlap 1.  Cluster, 4096 couplings (4 pipes of 1024 segments):
+
+   | 1-D preconditioner | 4 ranks | 8 ranks | 16 ranks | 30 ranks |
+   |---|---|---|---|---|
+   | ASM overlap 1 + ILU(1) (old default) | 49 its, 0.48 s | 98, 0.64 s | 93, 0.43 s | 91, 0.36 s |
+   | ASM overlap 4 (**new default**) | 49, 0.48 s | 50, 0.35 s | – | 75, 0.34 s |
+   | ASM overlap 8 / 16 | – | 50, 0.35 s | 59, 0.30-0.32 s | 71-77, 0.32-0.33 s |
+   | exact MUMPS LU of the 1-D block | 46, 2.80 s | 47, 2.04 s | – | 46, 1.32 s |
+
+   Exact LU barely lowers the iterations, so the remaining ~46-49 come from
+   the field block / Schur coupling, not the 1-D preconditioner; the growth
+   left at 16-30 ranks is the problem being small for that many ranks (~1000
+   field dofs per rank).  Next lever, if needed: the field-block AMG at small
+   per-rank sizes (e.g. telescoping / a coarser GAMG setup), measured on the
+   1.9M-cell case where 30 ranks were slower than 16.
 3. **Rest of instantiate.**  4096 couplings: 5.7 s spread over collect 1.4 s,
-   duplicates 0.8 s, "other" 1.7 s, assign_symbols 0.5 s.  Pipe tree:
-   instantiate (1.1 s at 127 pipes) is now no larger than initialise (1.3 s).
-   Small wins: profile "other"; skip the tearing analysis (0.25 s, diagnostic
-   only) by default.  Level 2 (skip declaring the first instances by inferring
-   the cell pattern) is not worth it now.
-4. **Instantiate under MPI ~2x slower than serial** (4096 couplings: 7.6 s on
-   1 rank, 13.9-17.2 s on 4-30 ranks; was 56 vs 80 s before shaped instantiate).
-   Non-root ranks rebuild in 0.06 s, so likely contention while rank 0 works
-   (busy-polling waiting ranks, lower clock under load).  Try a blocking wait
-   instead of the busy-wait broadcast; confirm in the item-1 run.
-5. **BLT gives no speed-up** (0.99x / 1.00x in `bench_blt`).  Find a workload
-   where it pays, or default it off and save the analysis.
+   duplicates 0.8 s, "other" 1.7 s, assign_symbols 0.5 s.  Done in P1: the
+   tearing analysis (structural statistics only, never used by the solver) is
+   opt-in (`HYDROGEN_TEARING_ANALYSIS=1`): 127-pipe tree 1.14 -> 0.90 s.
+   Level 2 (skip declaring the first instances) is not worth it now.
+4. ~~**Instantiate under MPI ~2x slower than serial.**~~ P1.  Cause: rank 0
+   built the raw-variable reconstruction eagerly for the broadcast -- one
+   lambdify over every substitution (0.7 s at 1024 couplings; in serial runs
+   the same cost was paid at the first recorded step).  Now built per shape
+   (4 shapes for 3099 substitutions at 1024 couplings), disk-cached,
+   evaluated vectorised; identical values.  Cluster, 4096 couplings:
+   instantiate 13.9 -> 9.3 s on 4 ranks, 17.2 -> 11.6 s on 30 (serial 7.6 s);
+   the rest is the broadcast and rebuild.
+5. **BLT gives no speed-up** (0.99x / 1.00x in `bench_blt`).  Kept on: it
+   costs 0.02 s; the tearing analysis that came with it (0.25 s) is now
+   opt-in.  Revisit when a workload with real block structure shows up.
 6. **`TabulatedMedium` robustness:** lazy table extension when a run leaves its
    range; windows crossing the critical pressure; MPI-safe cache (rank 0
    builds, atomic write); CoolProp version and reference state in the cache key.
@@ -63,4 +77,3 @@ Interleaved with the FEM platform work as phases P0/P1 of
 
 - `benchmarks/plots/*.png` regenerated but not committed; the hammer chart is
   from the 20 ms smoke run -- regenerate from a full run before committing.
-- `docs/fem_roadmap.md` cluster numbers predate shaped instantiate (item 1).
