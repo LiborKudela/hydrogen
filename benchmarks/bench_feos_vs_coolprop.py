@@ -159,9 +159,19 @@ def _run_in_process(provider, stop_time):
 
 
 def main():
-    import numpy as np
-
+    from benchmarks._report import Report
     stop_time = float(sys.argv[1]) if len(sys.argv) > 1 else 20.0
+    with Report("bench_feos_vs_coolprop", "feos vs CoolProp medium",
+                purpose="The same network (pressure source, valve, 100-segment "
+                        "pipe, tank) run on CoolProp and on feos (Peng-Robinson "
+                        "plus constant-cp ideal gas): cost per backend and the "
+                        "agreement of the tank pressure and temperature.",
+                config={"stop_time_s": stop_time, "integrator": STRATEGY["name"]}) as rep:
+        _main(rep, stop_time)
+
+
+def _main(rep, stop_time):
+    import numpy as np
 
     print("=" * 84)
     print("saved_system_2 — CoolProp vs feos medium  (PressureSource -> Valve -> "
@@ -176,6 +186,12 @@ def main():
         res = _run_in_process(provider, stop_time)
         if "error" in res:
             print(f"  {provider} FAILED:\n{res['error']}")
+            first = res["error"].strip().splitlines()[0]
+            if "feos" in res["error"] and ("No module named" in res["error"]
+                                           or "not installed" in res["error"]):
+                rep.skip(f"{provider} backend not available: {first}")
+            else:
+                rep.check(f"{provider} run completes", False, first)
             return
         results[provider] = res
         print(f"  instantiate={res['t_instantiate']:.2f}s  run={res['t_run']:.2f}s  "
@@ -213,6 +229,24 @@ def main():
           f"(end T: CoolProp={cp['T_tank'][-1]:.2f} K, feos={fe['T_tank'][-1]:.2f} K)")
     print("\nNote: feos here is by-name Peng-Robinson (cubic) + constant-cp ideal "
           "gas;\nexpect modest density differences vs CoolProp's reference EOS.")
+
+    rep.table("Cost per backend", [
+        {"backend": r["provider"], "inst": r["t_instantiate"], "run": r["t_run"],
+         "steps": r["steps"], "rej": r["rejections"],
+         "us": 1e6 * r["t_run"] / max(r["steps"], 1), "stop": r["stop_reason"]}
+        for r in (cp, fe)], columns=[
+        ("backend", "Backend", None), ("inst", "Instantiate [s]", "{:.2f}"),
+        ("run", "Run [s]", "{:.2f}"), ("steps", "Steps", None), ("rej", "Rejected", None),
+        ("us", "Time per step [µs]", "{:.0f}"), ("stop", "Stop reason", None)])
+    rep.metric("feos run time relative to CoolProp", run_ratio, "x", "{:.2f}")
+    rep.metric("feos cost per step relative to CoolProp", per_step_ratio, "x", "{:.2f}")
+    rep.metric("tank pressure, max relative difference", p_rel, "", "{:.2e}")
+    rep.metric("tank temperature, max relative difference", T_rel, "", "{:.2e}")
+    rep.check("both backends reach the stop time",
+              cp["stop_reason"] == "stop_time" and fe["stop_reason"] == "stop_time",
+              f"{cp['stop_reason']} / {fe['stop_reason']}")
+    rep.text("feos is the by-name Peng-Robinson cubic with a constant-cp ideal gas, "
+             "so modest density differences against CoolProp's reference EOS are expected.")
 
 
 if __name__ == "__main__":

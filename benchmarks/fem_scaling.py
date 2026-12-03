@@ -39,6 +39,7 @@ import io
 import itertools
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -274,6 +275,13 @@ def run(args):
             "t_residual", "t_jacobian", "t_outputs", "t_1d", "t_coupling_build", "t_linear"))
         for k, v in vals.items():
             b.put(k, v)
+        if b.pass_ == "timing" and "HYDROGEN_BENCH_PASS" not in os.environ \
+                and comm.rank == 0:
+            row = {**b.values, **vals, "ranks": comm.size,
+                   **{f"t_{k}": v for k, v in b.phases.items()}}
+            _report([row], {k: getattr(args, k) for k in
+                            ("bores", "segments", "h", "solver", "medium", "steps", "dt")},
+                    note="Single run (`fem_scaling.py run`), not a median.")
         if b.profiling:
             # PETSc event times (max over ranks) per step
             for n in ev_names:
@@ -290,6 +298,42 @@ _COLS = [("ranks", "{:>3}"), ("cells", "{:>8}"), ("dofs", "{:>7}"), ("couplings"
 _HEAD = ["rk", "cells", "dofs", "cpl", "n_1d", "inst[s]", "step[s]", "Nwt", "KSP",
          "resid", "jac", "outp", "1-D", "cplbld", "linsol", "other", "build", "RSSmax",
          "RSSsum"]
+
+
+_REPORT_COLS = [
+    ("ranks", "Ranks", None), ("couplings", "Couplings", None), ("cells", "Cells", None),
+    ("dofs", "FEM dofs", None), ("n_1d", "1-D unknowns", None),
+    ("t_instantiate", "Instantiate [s]", "{:.1f}"), ("t_step", "Step [s]", "{:.3f}"),
+    ("newton_per_step", "Newton its/step", "{:.1f}"), ("ksp_per_solve", "Krylov its/solve", "{:.1f}"),
+    ("t_residual", "Field residual [s]", "{:.3f}"), ("t_jacobian", "Field Jacobian [s]", "{:.3f}"),
+    ("t_1d", "1-D model [s]", "{:.3f}"), ("t_linear", "Linear solve [s]", "{:.3f}"),
+    ("peak_rss_mb", "Peak RSS/rank [MB]", "{:.0f}"), ("T_core", "T_core [K]", "{:.3f}")]
+
+
+def _report(rows, config, note=""):
+    from benchmarks._report import Report
+    with Report("fem_scaling", "FEM heat battery coupled to 1-D air pipes: scaling",
+                purpose="A sand block with parallel bores, each coupled patch by patch "
+                        "to its own 1-D air pipe, solved monolithically (`FEMModel` + "
+                        "hydrogen 1-D).  Build, instantiate and per-step cost against "
+                        "mesh size, number of couplings and MPI ranks.  Step times split "
+                        "into field residual / Jacobian, 1-D model and linear solve.",
+                config=config) as rep:
+        rep.table("Configurations (timing pass: median of uninstrumented runs)", rows,
+                  _REPORT_COLS, note=note)
+        if rows:
+            big = max(rows, key=lambda r: (r.get("couplings", 0), r.get("cells", 0)))
+            rep.metric(f"step time, {big.get('couplings')} couplings, {big.get('ranks')} "
+                       f"rank(s)", big.get("t_step"), "s", "{:.3f}")
+            rep.metric("instantiate time, same case", big.get("t_instantiate"), "s", "{:.1f}")
+            tc = [r["T_core"] for r in rows if isinstance(r.get("T_core"), float)]
+            same = {}
+            for r in rows:
+                same.setdefault((r.get("h"), r.get("bores"), r.get("segments")), set()).add(
+                    round(r.get("T_core", float("nan")), 6))
+            rep.check("same T_core across rank counts for each configuration",
+                      all(len(v) == 1 for v in same.values()),
+                      f"{len(tc)} runs")
 
 
 def _table(rows):
@@ -352,6 +396,10 @@ def sweep(args):
             w.writerows(all_rows)
     print(f"\ntimes in seconds (timing pass: median of {args.repeats} uninstrumented runs, "
           f"warm caches); CSV (all passes): {csv_path}; history: {history}")
+    _report(rows, {"h": args.h, "bores": args.bores, "segments": args.segments,
+                   "ranks": args.ranks, "solver": args.solver, "medium": args.medium,
+                   "steps": args.steps, "repeats": args.repeats},
+            note=f"All passes in `{csv_path}`.")
 
 
 def main(argv=None):

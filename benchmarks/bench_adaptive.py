@@ -170,6 +170,19 @@ def _interp_p_at(t, p_v, t_query):
 
 
 def main():
+    from benchmarks._report import Report
+    with Report("bench_adaptive", "Adaptive vs fixed time step (fill_vessel)",
+                purpose="Vessel filling from a pressure source, t = 0 .. "
+                        f"{T_END:g} s.  A fine fixed-step run (dt/50) is the "
+                        "reference; the coarse fixed step and four adaptive "
+                        "strategies are compared on cost (wall time, Newton "
+                        "iterations, steps) and accuracy (vessel pressure in the "
+                        "steep early transient).",
+                config={"t_end_s": T_END, "dt_s": DT}) as rep:
+        _main(rep)
+
+
+def _main(rep):
     print("=== Adaptive vs fixed dt benchmark on fill_vessel ===")
     print(f"Simulating t = 0 .. {T_END:g} s "
           f"(p_source = {P_SOURCE/1e5:.2f} bar, p_vessel_0 = {P_VESSEL_INIT/1e5:.2f} bar)")
@@ -251,6 +264,30 @@ def main():
           f"(absolute err in p_vessel @ t={t_probe:g}s)")
     print(f"  PC steps:      {pc['n_steps']} accepted, {pc['n_rejections']} rejected, "
           f"dt grew from {pc['dt_min_used']:.4f}s to {pc['dt_max_used']:.4f}s")
+
+    rows = []
+    for r in [ref] + runs:
+        rows.append({"label": r["label"], "wall": r["wall_s"], "iters": r["n_iters"],
+                     "steps": r["n_steps"], "rej": r["n_rejections"],
+                     "err": abs(_interp_p_at(r["t"], r["p_v"], t_probe) - p_ref_at_probe),
+                     "dt": (f"{r['dt_min_used']:.4f} .. {r['dt_max_used']:.4f}"
+                            if "dt_min_used" in r else "fixed")})
+    rep.metric("Newton iterations saved by adaptive (PC 1e-2) vs coarse fixed",
+               speedup_iters, "x", "{:.2f}")
+    rep.metric("Wall-time speed-up (PC 1e-2) vs coarse fixed", speedup_wall, "x", "{:.2f}")
+    rep.metric(f"Pressure error at t = {t_probe:g} s, adaptive PC 1e-2", err_pc, "Pa", "{:.2f}")
+    rep.metric(f"Pressure error at t = {t_probe:g} s, coarse fixed", err_fixed, "Pa", "{:.2f}")
+    rel_pc = err_pc / abs(p_ref_at_probe)
+    rep.check("adaptive PC 1e-2: pressure error within its local tolerance (relative)",
+              rel_pc <= 1e-2, f"{rel_pc:.1e} relative ({err_pc:.1f} Pa)")
+    rep.check("adaptive PC 1e-2 needs fewer Newton iterations than the coarse fixed step",
+              pc["n_iters"] < fixed_coarse["n_iters"],
+              f"{pc['n_iters']} vs {fixed_coarse['n_iters']}")
+    rep.table("All runs", rows, columns=[
+        ("label", "Run", None), ("wall", "Wall [s]", "{:.3f}"), ("iters", "Newton its", None),
+        ("steps", "Steps", None), ("rej", "Rejected", None),
+        ("err", f"|p error| at {t_probe:g} s [Pa]", "{:.3f}"), ("dt", "dt range [s]", None)],
+        note=f"Reference p_vessel({t_probe:g} s) = {p_ref_at_probe:.3f} Pa.")
 
 
 if __name__ == "__main__":

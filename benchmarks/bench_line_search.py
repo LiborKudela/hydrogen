@@ -106,23 +106,64 @@ def run(name, *, multiphase, relaxation, n_ramp, line_search, q_factor,
                 x_max=x_max, fail=fail)
 
 
-if __name__ == "__main__":
-    print("=" * 132)
-    print("REGIME 1 -- strictly subcooled liquid (q ramps to 0.18*q_dry, never reaches x=0)")
-    print("           => isolates OVERHEAD when every full step is feasible. grow=inf is a pure feasibility guard.")
-    print("-" * 132)
-    run("liquid: damped Newton",          multiphase="HEM", relaxation=1.0, n_ramp=20, line_search=False, q_factor=0.18)
-    run("liquid: line search grow=2",     multiphase="HEM", relaxation=1.0, n_ramp=20, line_search=True,  q_factor=0.18, ls_grow=2.0)
-    run("liquid: line search grow=inf",   multiphase="HEM", relaxation=1.0, n_ramp=20, line_search=True,  q_factor=0.18, ls_grow=np.inf)
+CASES = [
+    ("liquid", "liquid: damped Newton",          dict(relaxation=1.0, n_ramp=20, line_search=False, q_factor=0.18)),
+    ("liquid", "liquid: line search grow=2",     dict(relaxation=1.0, n_ramp=20, line_search=True,  q_factor=0.18, ls_grow=2.0)),
+    ("liquid", "liquid: line search grow=inf",   dict(relaxation=1.0, n_ramp=20, line_search=True,  q_factor=0.18, ls_grow=np.inf)),
+    ("dome", "dome: full step, NO globalization", dict(relaxation=1.0, n_ramp=60, line_search=False, q_factor=1.3)),
+    ("dome", "dome: manual damping (coarse ramp)", dict(relaxation=0.2, n_ramp=60, line_search=False, q_factor=1.3)),
+    ("dome", "dome: manual damping (fine ramp)",   dict(relaxation=0.2, n_ramp=150, line_search=False, q_factor=1.3)),
+    ("dome", "dome: line search grow=2  (coarse)", dict(relaxation=1.0, n_ramp=60, line_search=True, q_factor=1.3, ls_grow=2.0)),
+    ("dome", "dome: line search grow=inf(coarse)", dict(relaxation=1.0, n_ramp=60, line_search=True, q_factor=1.3, ls_grow=np.inf)),
+    ("dome", "dome: line search grow=2  (fine)",   dict(relaxation=1.0, n_ramp=150, line_search=True, q_factor=1.3, ls_grow=2.0)),
+]
 
-    print("=" * 132)
-    print("REGIME 2 -- cross the boiling dome to superheated steam (q ramps to 1.3*q_dry)")
-    print("           => robustness + cost. Full Newton steps overshoot the density cliff without globalization.")
-    print("-" * 132)
-    run("dome: full step, NO globalization", multiphase="HEM", relaxation=1.0,  n_ramp=60,  line_search=False, q_factor=1.3)
-    run("dome: manual damping (coarse ramp)", multiphase="HEM", relaxation=0.2, n_ramp=60,  line_search=False, q_factor=1.3)
-    run("dome: manual damping (fine ramp)",   multiphase="HEM", relaxation=0.2, n_ramp=150, line_search=False, q_factor=1.3)
-    run("dome: line search grow=2  (coarse)", multiphase="HEM", relaxation=1.0, n_ramp=60,  line_search=True,  q_factor=1.3, ls_grow=2.0)
-    run("dome: line search grow=inf(coarse)", multiphase="HEM", relaxation=1.0, n_ramp=60,  line_search=True,  q_factor=1.3, ls_grow=np.inf)
-    run("dome: line search grow=2  (fine)",   multiphase="HEM", relaxation=1.0, n_ramp=150, line_search=True,  q_factor=1.3, ls_grow=2.0)
-    print("=" * 132)
+
+def main():
+    from benchmarks._report import Report
+    with Report("bench_line_search", "Newton globalisation: line search vs damping",
+                purpose="A boiler pipe heated in a quasi-steady ramp.  Regime 1 "
+                        "stays subcooled (the overhead of the line search when "
+                        "every full step is feasible); regime 2 boils through the "
+                        "dome to superheated steam (robustness: full Newton steps "
+                        "overshoot the density cliff).") as rep:
+        rows = []
+        for regime, name, kw in CASES:
+            if name == CASES[0][1] or (regime == "dome" and rows and rows[-1]["regime"] == "liquid"):
+                print("=" * 132)
+                print("REGIME 1 -- strictly subcooled liquid" if regime == "liquid"
+                      else "REGIME 2 -- cross the boiling dome to superheated steam")
+                print("-" * 132)
+            r = run(name, multiphase="HEM", **kw)
+            g = kw.get("ls_grow", 2.0)
+            rows.append({"regime": regime, "name": name,
+                         "ls": "yes" if kw["line_search"] else "no",
+                         "relax": kw["relaxation"],
+                         "grow": "inf" if g == np.inf else g,
+                         "done": f"{r['ok']}/{kw['n_ramp']}", "iters": r["iters"],
+                         "resid": r["resid"], "wall": r["wall"], "x_max": r["x_max"],
+                         "result": ("broke (" + r["fail"] + ")") if r["fail"] else
+                                   ("steam" if r["x_max"] > 1 else
+                                    "two-phase" if r["x_max"] > 0 else "liquid")})
+        print("=" * 132)
+        cols = [("name", "Case", None), ("ls", "Line search", None),
+                ("relax", "Relaxation", None), ("grow", "ls_grow", None),
+                ("done", "Ramp steps done", None), ("iters", "Newton its", None),
+                ("resid", "Residual evals", None), ("wall", "Wall [s]", "{:.2f}"),
+                ("x_max", "Max quality", "{:.3f}"), ("result", "Result", None)]
+        rep.table("Regime 1: subcooled liquid (overhead)",
+                  [r for r in rows if r["regime"] == "liquid"], cols)
+        rep.table("Regime 2: through the dome to steam (robustness)",
+                  [r for r in rows if r["regime"] == "dome"], cols)
+        ls_dome = [r for r in rows if r["regime"] == "dome" and r["ls"] == "yes"]
+        rep.check("every line-search run reaches superheated steam",
+                  all(r["result"] == "steam" for r in ls_dome),
+                  ", ".join(f"{r['name']}: {r['result']}" for r in ls_dome))
+        liq = [r for r in rows if r["regime"] == "liquid"]
+        rep.metric("line-search overhead in the liquid regime (wall, grow=2 vs damped)",
+                   liq[1]["wall"] / liq[0]["wall"] if liq[0]["wall"] else float("nan"),
+                   "x", "{:.2f}")
+
+
+if __name__ == "__main__":
+    main()

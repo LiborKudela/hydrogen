@@ -47,6 +47,9 @@ SIZES = [
     dict(N=2, K=2, M=2),  # 7 pipes
     dict(N=3, K=2, M=3),  # 15 pipes
     dict(N=4, K=2, M=3),  # 31 pipes
+    dict(N=5, K=2, M=3),  # 63 pipes
+    dict(N=6, K=2, M=3),  # 127 pipes
+    dict(N=7, K=2, M=3),  # 255 pipes
 ]
 
 
@@ -126,12 +129,22 @@ def main(argv=None):
         return
     args = ap.parse_args(argv)
 
-    from hydrogen import local_results_path
-    history = Path(local_results_path("benchmarks", "bench_pipe_tree.jsonl"))
-    prof_dir = Path(local_results_path("benchmarks", "bench_pipe_tree_prof")) \
-        if args.cprofile else None
+    from benchmarks._report import results_dir
+    history = results_dir() / "bench_pipe_tree.jsonl"      # raw per-pass rows
+    prof_dir = results_dir() / "bench_pipe_tree_prof" if args.cprofile else None
     passes = passes_from(args)
 
+    from benchmarks._report import Report
+    rep = Report("bench_pipe_tree", "Pipe tree: instantiate, initialise and solve cost",
+                 purpose="Binary trees of air pipes (N levels, K branches, M segments "
+                         "per pipe) from `tutorials/pipe_tree.py`.  Each size runs in "
+                         "fresh processes: a timing pass (median of uninstrumented "
+                         "runs), optionally a cold-cache pass, and a profile pass "
+                         "(tracemalloc, peak RSS) reported separately.  The leaf-flow "
+                         "hash checks the answer does not change between runs.",
+                 config={"sizes": [SIZES[k] for k in args.sizes], "repeats": args.repeats,
+                         "passes": list(passes)})
+    rows = []
     print(f"{'pipes':>5} {'n_v':>5} | {'inst':>7} {'init':>6} {'5 steps':>8} | "
           f"{'cold inst':>9} | {'prof inst':>9} {'RSS':>6} {'py heap':>7} | hash")
     for k in args.sizes:
@@ -151,8 +164,28 @@ def main(argv=None):
               f"{f(c, 't_instantiate'):>9} | {f(pr, 't_instantiate'):>9} "
               f"{f(pr, 'peak_rss_mb', '{:.0f}'):>6} {f(pr, 'py_heap_peak_mb', '{:.1f}'):>7} | "
               f"{t['leaf_m_dot_hash']}", flush=True)
+        rows.append({"pipes": t["n_pipes"], "n_v": t["n_vars_active"],
+                     "inst": t.get("t_instantiate"), "init": t.get("t_initialise"),
+                     "solve": t.get("t_solve5"), "cold": c.get("t_instantiate"),
+                     "rss": pr.get("peak_rss_mb"), "heap": pr.get("py_heap_peak_mb"),
+                     "hash": t["leaf_m_dot_hash"],
+                     "hash_ok": all(r.get("leaf_m_dot_hash") == t["leaf_m_dot_hash"]
+                                    for r in res.values())})
     print(f"\ntimes in s: timing pass = median of {args.repeats} uninstrumented runs; "
           f"'prof' = profile pass (tracemalloc on); rows appended to {history}")
+    with rep:
+        rep.table("Per tree size", rows, columns=[
+            ("pipes", "Pipes", None), ("n_v", "Unknowns", None),
+            ("inst", "Instantiate [s]", "{:.2f}"), ("init", "Initialise [s]", "{:.2f}"),
+            ("solve", "5 steps [s]", "{:.3f}"), ("cold", "Cold instantiate [s]", "{:.2f}"),
+            ("rss", "Peak RSS [MB] (profile)", "{:.0f}"),
+            ("heap", "Python heap [MB] (profile)", "{:.1f}"), ("hash", "Leaf-flow hash", None)],
+            note=f"Timing pass: median of {args.repeats} run(s). Raw rows: `{history}`.")
+        rep.check("same answer in every pass (leaf-flow hash)",
+                  all(r["hash_ok"] for r in rows), f"{len(rows)} size(s)")
+        if rows:
+            rep.metric(f"instantiate, {rows[-1]['pipes']} pipes", rows[-1]["inst"], "s", "{:.2f}")
+            rep.metric(f"5 steps, {rows[-1]['pipes']} pipes", rows[-1]["solve"], "s", "{:.3f}")
 
 
 if __name__ == "__main__":

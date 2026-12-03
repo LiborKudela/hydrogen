@@ -65,6 +65,17 @@ def _run_fixed_step(dt):
 
 
 def main(smoke=False):
+    from benchmarks._report import Report
+    with Report("analytical_integrator", "Crank-Nicolson against closed-form solutions",
+                purpose="Fixed-step Crank-Nicolson runs of an exponential decay "
+                        "y' = -y and an oscillator (cos(omega t)) to t = "
+                        f"{T_END:g} s, compared with the exact solutions; the "
+                        "error must fall with the second power of the step.",
+                config={"omega": OMEGA, "t_end_s": T_END, "smoke": smoke}) as rep:
+        _main(rep, smoke)
+
+
+def _main(rep, smoke):
     print("=" * 76)
     print("Analytical integrator benchmark (Crank-Nicolson vs closed form)")
     print("-" * 76)
@@ -91,15 +102,28 @@ def main(smoke=False):
         order_osc = np.log(eo_a / eo_b) / ratio
         print(f"observed order: decay~{order_decay:.2f}  osc~{order_osc:.2f} "
               f"(Crank-Nicolson is 2nd order)")
+        rep.metric("observed order, decay", order_decay, "", "{:.2f}", "expected 2")
+        rep.metric("observed order, oscillator", order_osc, "", "{:.2f}", "expected 2")
+        rep.check("second-order convergence (both cases, order > 1.8)",
+                  order_decay > 1.8 and order_osc > 1.8,
+                  f"{order_decay:.2f} / {order_osc:.2f}")
+    rep.table("Error against the exact solution", [
+        {"dt": r[0], "steps": r[1], "wall": 1e3 * r[2], "ed": r[3], "eo": r[4]} for r in rows],
+        columns=[("dt", "dt [s]", "{:.3f}"), ("steps", "Steps", None),
+                 ("wall", "Wall [ms]", "{:.1f}"), ("ed", "Max error, decay", "{:.3e}"),
+                 ("eo", "Max error, oscillator", "{:.3e}")])
 
     # Correctness assertions: dt-scaled budgets (generous but regression-catching).
     print("\nCorrectness check (finest dt):")
     dt = dts[-1]
     t, y_decay, y_osc, _ = _run_fixed_step(dt)
-    compare_to_analytical(t, y_decay, lambda tt: np.exp(-tt),
-                          atol=max(2e-3, 5.0 * dt ** 2), label="exp decay")
-    compare_to_analytical(t, y_osc, lambda tt: np.cos(OMEGA * tt),
-                          atol=max(5e-2, 60.0 * dt ** 2), label="oscillator")
+    for y, f, atol, label in (
+            (y_decay, lambda tt: np.exp(-tt), max(2e-3, 5.0 * dt ** 2), "exp decay"),
+            (y_osc, lambda tt: np.cos(OMEGA * tt), max(5e-2, 60.0 * dt ** 2), "oscillator")):
+        err = float(np.max(np.abs(y - f(t))))
+        rep.check(f"{label}: max error within budget at dt = {dt:g} s", err <= atol,
+                  f"{err:.2e} <= {atol:.2e}")
+        compare_to_analytical(t, y, f, atol=atol, label=label)
     print("=" * 76)
     print("analytical_integrator OK")
 

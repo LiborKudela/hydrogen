@@ -199,7 +199,7 @@ def build_model(ds: dict, N: int, dispersion: str = "conduction"):
 
 
 def run_case(name: str, N: int, dispersion: str = "conduction",
-             numba: bool = False):
+             numba: bool = False, rep=None):
     import time as _time
     path = _ROOT / "benchmarks" / f"{name}.csv"
     ds = load_dataset(path)
@@ -272,6 +272,19 @@ def run_case(name: str, N: int, dispersion: str = "conduction",
     fig.savefig(out_png, dpi=130)
     plt.close(fig)
     print(f"  outlet RMSE = {rmse:.2f} C -> chart written to {out_png}")
+    if rep is not None:
+        rep.metric(f"{name}: outlet temperature RMSE vs measurement", rmse, "°C", "{:.2f}")
+        rep.check(f"{name}: run reaches the end of the measured trace",
+                  summary["stop_reason"] == "stop_time", summary["stop_reason"])
+        rep.table(f"Measured pipe transient {name}", [{
+            "N": N, "disp": dispersion, "steps": summary["steps"], "inst": t_inst,
+            "init": t_init, "run": t_run, "ms": 1e3 * t_run / max(1, summary["steps"]),
+            "rmse": rmse}], columns=[
+            ("N", "Cells", None), ("disp", "Dispersion", None), ("steps", "Steps", None),
+            ("inst", "Instantiate [s]", "{:.1f}"), ("init", "Initialise [s]", "{:.1f}"),
+            ("run", "Run [s]", "{:.1f}"), ("ms", "ms/step", "{:.1f}"),
+            ("rmse", "Outlet RMSE [°C]", "{:.2f}")])
+        rep.figure(out_png, f"ULg pipe transient {name}: measured vs model outlet temperature")
     return rmse
 
 
@@ -365,7 +378,7 @@ def run_dispersion_model(N, D_axial, scheme="U2D1", t_end=180.0):
     return t, T_out, W_DISP
 
 
-def run_dispersion_validation(N=40):
+def run_dispersion_validation(N=40, rep=None):
     print(f"Dispersion validation: L={L_DISP} m, D={D_DISP} m, "
           f"w~{W_DISP} m/s, imposed D_eff={D_EFF_DISP} m^2/s")
     Pe_cell = W_DISP * (L_DISP / N) / D_EFF_DISP
@@ -427,6 +440,22 @@ def run_dispersion_validation(N=40):
     plt.close(fig)
     print(f"  N={N} RMSE vs analytical = {rmse:.3f} C; "
           f"convergence {rmses} -> chart written to {out_png}")
+    if rep is not None:
+        rep.metric(f"dispersion: RMSE vs analytical (N = {N})", rmse, "°C", "{:.3f}")
+        rep.table("Dispersion: grid convergence to the analytical solution",
+                  [{"N": n, "pe": W_DISP * (L_DISP / n) / D_EFF_DISP, "rmse": r}
+                   for n, r in rmses.items()], columns=[
+                      ("N", "Cells", None), ("pe", "Cell Peclet", "{:.2f}"),
+                      ("rmse", "RMSE [°C]", "{:.3f}")])
+        ns = sorted(rmses)
+        rep.check("dispersion: finest grid more accurate than the coarsest",
+                  rmses[ns[-1]] < rmses[ns[0]],
+                  ", ".join(f"N{n}: {rmses[n]:.3f}" for n in ns))
+        rep.check(f"dispersion: RMSE below 0.1 °C at N = {N}", rmse < 0.1, f"{rmse:.3f} °C")
+        rep.text("The error stops falling beyond about 20 cells (a floor of ~0.07 °C): "
+                 "the remaining difference is not spatial resolution.")
+        rep.figure(out_png, "Advection-dispersion against the Ogata-Banks solution, "
+                            "and grid convergence")
     return rmse
 
 
@@ -447,10 +476,21 @@ if __name__ == "__main__":
                          "be compiled, the tabulated njit twins can)")
     args = ap.parse_args()
 
-    if args.tab or args.numba:
-        use_tabulated_water()
-    if args.mode in ("dispersion", "all"):
-        run_dispersion_validation(N=40)
-    if args.mode in ("experiment", "all"):
-        run_case(args.dataset, args.N, dispersion=args.dispersion,
-                 numba=args.numba)
+    from benchmarks._report import Report
+    with Report("bench_advection_validation",
+                "Advective pipe level: dispersion and measured pipe transients",
+                purpose="(1) A 20 m test pipe with an imposed axial dispersion, "
+                        "compared with the Ogata-Banks analytical solution of the "
+                        "advection-dispersion equation, plus grid convergence.  "
+                        "(2) Measured hot-water transients in a long pipe (ULg data): "
+                        "model outlet temperature against the measured outlet.",
+                config={"mode": args.mode, "dataset": args.dataset, "N": args.N,
+                        "dispersion": args.dispersion, "tabulated": args.tab or args.numba,
+                        "numba": args.numba}) as rep:
+        if args.tab or args.numba:
+            use_tabulated_water()
+        if args.mode in ("dispersion", "all"):
+            run_dispersion_validation(N=40, rep=rep)
+        if args.mode in ("experiment", "all"):
+            run_case(args.dataset, args.N, dispersion=args.dispersion,
+                     numba=args.numba, rep=rep)

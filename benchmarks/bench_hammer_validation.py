@@ -105,6 +105,7 @@ XS = GEO["x_sensors"]                       # {"s1": x/L, ...}
 E_STEEL = 193e9                             # Pa, stainless 1.4541
 T_PRE = 0.05                                # s of steady pre-closure replay
 N_DEFAULT = 12
+NEWTON_TOL = 1e-5                           # see run_case: HEOS noise floor
 
 
 def _load_case(case: str):
@@ -290,7 +291,7 @@ def _sensor_series(sys, N):
 
 
 def run_case(case: str, N: int = N_DEFAULT, stop: float | None = None,
-             trim_exp: float = 2.0, tab: bool = False):
+             trim_exp: float = 2.0, tab: bool = False, rep=None):
     print(f"=== PS-LN2-{case} ===")
     med = CoolPropMedium("Nitrogen", disable_warnings=True, backend="HEOS",
                          scalar_cache_maxsize=4000)
@@ -323,12 +324,18 @@ def run_case(case: str, N: int = N_DEFAULT, stop: float | None = None,
                    line_search=True, steady=True)
 
     dt_wave = (L_PIPE / N) / a / 4.0
+    # Newton tolerance (scaled step norm).  The HEOS p-h flash carries
+    # ~1e-12 relative noise; for a nearly incompressible liquid that noise
+    # shows up amplified in the cell pressure rates (der_pc ~ drho / (rho_p
+    # dt)), a scaled floor of ~1e-7..4e-6 (a few Pa/s against a 7.5e5 Pa/s
+    # scale).  A 1e-8 tolerance is below that floor and is never met.
+    tol = NEWTON_TOL
     t0 = time.time()
     summary = sys.run(
         stop_time=t_stop,
         strategy={"name": "tr_bdf2", "tol_local": 1e-3, "atol": 0.5},
         dt_start=1e-4, dt_min=1e-10, dt_max=dt_wave, grow=1.5, shrink=0.5,
-        max_retries=40, relaxation=1.0, tol=1e-8, max_iter=300,
+        max_retries=40, relaxation=1.0, tol=tol, max_iter=300,
         raise_on_no_convergence=False)
     print(f"  run: {summary['steps']} steps in {time.time() - t0:.0f} s, "
           f"stop={summary['stop_reason']}")
@@ -396,6 +403,32 @@ def run_case(case: str, N: int = N_DEFAULT, stop: float | None = None,
     fig.savefig(out_png, dpi=130)
     plt.close(fig)
     print(f"  chart written to {out_png}")
+    if rep is not None:
+        rows = [{"s": s.upper(), "x": XS[s], "rmse": metrics[s][0] / 1e5,
+                 "meas": metrics[s][1] / 1e5, "mod": metrics[s][2] / 1e5,
+                 "err": 100 * (metrics[s][2] / metrics[s][1] - 1) if metrics[s][1] else None}
+                for s in ("s1", "s2", "s3")]
+        rep.table(f"PS-LN2-{case}: sensors (window up to t = {t_m[-1] - T_PRE:.3f} s "
+                  f"after the trigger)", rows, columns=[
+                      ("s", "Sensor", None), ("x", "x/L", "{:.3f}"),
+                      ("rmse", "RMSE [bar]", "{:.2f}"),
+                      ("meas", "Peak rise measured [bar]", "{:.1f}"),
+                      ("mod", "Peak rise model [bar]", "{:.1f}"),
+                      ("err", "Peak error [%]", "{:+.0f}")],
+                  note=f"Korteweg wave speed {a:.0f} m/s, Joukowsky dp "
+                       f"{dp_jouk / 1e5:.1f} bar; {summary['steps']} steps in "
+                       f"{time.time() - t0:.0f} s; max vapour-cavity fraction "
+                       f"{v_cav.max() / V_cell:.3f} of a cell.")
+        rep.check(f"{case}: run reaches the stop time", summary["stop_reason"] == "stop_time",
+                  f"{summary['stop_reason']} at t = {t_m[-1]:.4f} s")
+        full = stop is None
+        if full:
+            for s in ("s1", "s2", "s3"):
+                e = metrics[s][2] / metrics[s][1] - 1 if metrics[s][1] else float("nan")
+                rep.metric(f"{case} {s.upper()}: first peak error", 100 * e, "%", "{:+.1f}")
+                rep.check(f"{case} {s.upper()}: first pressure peak within 15 % of measured",
+                          abs(e) <= 0.15, f"{100 * e:+.1f} %")
+        rep.figure(out_png, f"PS-LN2-{case}: measured vs model sensor pressures")
     return metrics
 
 
@@ -417,6 +450,21 @@ if __name__ == "__main__":
                          "faster; tables disk-cached after the first build)")
     args = ap.parse_args()
     cases = sorted(META["cases"]) if args.all else [args.case]
-    for c in cases:
-        run_case(c, N=args.N, stop=args.stop, trim_exp=args.trim,
-                 tab=args.tab)
+    from benchmarks._report import Report
+    with Report("bench_hammer_validation",
+                "Fluid hammer in liquid nitrogen against DLR measurements",
+                purpose="DLR PS-LN2 experiments: a fast-closing valve stops a flow of "
+                        "subcooled liquid nitrogen in a 9.29 m pipe.  The acoustic pipe "
+                        "level (Korteweg wall, vapour-cavity model, choked valve "
+                        "replaying the measured valve position) against the measured "
+                        "pressures at three sensors.  The first pressure peak is the "
+                        "Joukowsky rise; later the line cavitates.",
+                config={"cases": cases, "N": args.N, "stop_s": args.stop,
+                        "trim": args.trim, "medium": "tabulated" if args.tab else "HEOS"}) as rep:
+        if args.stop is not None:
+            rep.text(f"Short run (`--stop {args.stop}`): only the first "
+                     f"{args.stop * 1e3:.0f} ms after the trigger; the peak checks need "
+                     "the full trace.")
+        for c in cases:
+            run_case(c, N=args.N, stop=args.stop, trim_exp=args.trim,
+                     tab=args.tab, rep=rep)

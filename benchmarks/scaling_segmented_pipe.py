@@ -73,19 +73,29 @@ def check_engine_match(n_segments=5, stop_time=3.0, tol=1e-6):
     print(f"  segmented: p_tank={p_g / 1e5:.6f} bar  T_tank={T_g:.4f} K")
     print(f"  rel dp={rel_p:.3e}  rel dT={rel_T:.3e}  (tol {tol:.0e}) -> "
           f"{'OK' if max(rel_p, rel_T) <= tol else 'FAIL'}")
-    assert rel_p <= tol and rel_T <= tol, (
-        f"segmented vs straight mismatch: rel dp={rel_p:.3e} rel dT={rel_T:.3e}")
     print("=" * 76)
+    return dict(p_s=p_s, T_s=T_s, p_g=p_g, T_g=T_g, rel_p=rel_p, rel_T=rel_T, tol=tol)
 
 
 def main(smoke=False, leaky=False):
+    from benchmarks._report import Report
+    with Report("scaling_segmented_pipe", "Segmented pipe: cost against segment count",
+                purpose="Instantiate, initialise and per-step solve time of the "
+                        "source-valve-pipe-tank network as the pipe gets more "
+                        "segments (segmented engine), plus a check that the "
+                        "segmented engine reproduces the straight-pipe engine.",
+                config={"smoke": smoke, "permeation": leaky}) as rep:
+        _main(rep, smoke, leaky)
+
+
+def _main(rep, smoke, leaky):
     if leaky:
         bs.PERMEATION = True
 
     sizes = [5, 10] if smoke else [10, 50, 100, 300, 1000]
     label = (f"Segmented pipe scaling  (engine=segmented, "
              f"permeation={'on' if leaky else 'off'})")
-    run_scaling(
+    res = run_scaling(
         label,
         build=lambda n: bs.build_model(n, "segmented"),
         sizes=sizes,
@@ -96,7 +106,24 @@ def main(smoke=False, leaky=False):
     )
 
     # Correctness is engine-independent of N; check at a small size to keep it cheap.
-    check_engine_match(n_segments=5, stop_time=3.0)
+    rep.table("Cost per segment count", [
+        {"n": r.size, "n_v": r.n_v, "collect": r.t_collect, "inst": r.t_instantiate,
+         "init": r.t_initialise, "step": 1e3 * r.t_solve} for r in res], columns=[
+        ("n", "Segments", None), ("n_v", "Unknowns", None),
+        ("collect", "Collect [s]", "{:.2f}"), ("inst", "Instantiate [s]", "{:.2f}"),
+        ("init", "Initialise [s]", "{:.2f}"), ("step", "Solve [ms/step]", "{:.1f}")])
+    if len(res) >= 2:
+        a, b = res[0], res[-1]
+        rep.metric(f"instantiate growth {a.size} -> {b.size} segments",
+                   b.t_instantiate / a.t_instantiate, "x", "{:.1f}",
+                   f"{b.size / a.size:.0f}x more segments")
+        rep.metric(f"solve-step growth {a.size} -> {b.size} segments",
+                   b.t_solve / a.t_solve, "x", "{:.1f}")
+    m = check_engine_match(n_segments=5, stop_time=3.0)
+    ok = rep.check("segmented engine matches the straight engine (N = 5, 3 s)",
+                   max(m["rel_p"], m["rel_T"]) <= m["tol"],
+                   f"rel dp {m['rel_p']:.1e}, rel dT {m['rel_T']:.1e} (tol {m['tol']:.0e})")
+    assert ok, f"segmented vs straight mismatch: {m}"
     print("scaling_segmented_pipe OK")
 
 

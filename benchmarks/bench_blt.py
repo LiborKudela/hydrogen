@@ -61,7 +61,8 @@ def bench_run_system(enable_blt, label):
     print(f"  inst={t_inst:.2f}s init={t_init:.2f}s solve{n_steps}={t_solve:.3f}s "
           f"(per-step={t_solve/n_steps*1000:.2f}ms, n_iters_total={n_iters_total}) "
           f"n_v={model.n_v} fp={_hash(model)}")
-    return t_solve
+    return dict(t_inst=t_inst, t_init=t_init, t_solve=t_solve, n_steps=n_steps,
+                iters=n_iters_total, n_v=model.n_v, fp=_hash(model))
 
 
 def bench_pipe_tree(enable_blt, label, N=3, K=2, M=3):
@@ -99,26 +100,48 @@ def bench_pipe_tree(enable_blt, label, N=3, K=2, M=3):
     print(f"  inst={t_inst:.2f}s init={t_init:.2f}s solve{n_steps}={t_solve:.3f}s "
           f"(per-step={t_solve/n_steps*1000:.2f}ms, n_iters_total={n_iters_total}) "
           f"n_v={system.n_v} fp={_hash(system)}")
-    return t_solve
+    return dict(t_inst=t_inst, t_init=t_init, t_solve=t_solve, n_steps=n_steps,
+                iters=n_iters_total, n_v=system.n_v, fp=_hash(system))
 
 
 def main():
-    results = {}
+    from benchmarks._report import Report
+    rep = Report("bench_blt", "BLT decomposition: solve time with BLT on vs off",
+                 purpose="Newton solve time of two workloads (the `run_system` "
+                         "tutorial, 30 steps of 0.04 s; a 15-pipe tree, 20 steps of "
+                         "0.05 s) with the BLT block solver off and on.  Both "
+                         "settings must give the same answer.")
+    with rep:
+        results = {}
+        print("\n========== run_system ==========")
+        results['run_system'] = (bench_run_system(enable_blt=False, label="off"),
+                                 bench_run_system(enable_blt=True, label="on"))
+        print("\n========== pipe_tree N=3 ==========")
+        results['pipe_tree_N3'] = (bench_pipe_tree(enable_blt=False, label="off", N=3),
+                                   bench_pipe_tree(enable_blt=True, label="on", N=3))
 
-    print("\n========== run_system ==========")
-    t_off = bench_run_system(enable_blt=False, label="off")
-    t_on = bench_run_system(enable_blt=True, label="on")
-    results['run_system'] = (t_off, t_on)
-
-    print("\n========== pipe_tree N=3 ==========")
-    t_off = bench_pipe_tree(enable_blt=False, label="off", N=3)
-    t_on = bench_pipe_tree(enable_blt=True, label="on", N=3)
-    results['pipe_tree_N3'] = (t_off, t_on)
-
-    print("\n\n========== SUMMARY (solve time only) ==========")
-    print(f"{'workload':<20}  {'BLT off (s)':>12}  {'BLT on (s)':>12}  {'speedup':>10}")
-    for name, (t_off, t_on) in results.items():
-        print(f"{name:<20}  {t_off:>12.3f}  {t_on:>12.3f}  {t_off/t_on:>9.2f}x")
+        print("\n\n========== SUMMARY (solve time only) ==========")
+        print(f"{'workload':<20}  {'BLT off (s)':>12}  {'BLT on (s)':>12}  {'speedup':>10}")
+        rows = []
+        for name, (off, on) in results.items():
+            sp_ = off["t_solve"] / on["t_solve"]
+            print(f"{name:<20}  {off['t_solve']:>12.3f}  {on['t_solve']:>12.3f}  {sp_:>9.2f}x")
+            rows.append({"workload": name, "n_v": on["n_v"], "steps": on["n_steps"],
+                         "off_ms": 1e3 * off["t_solve"] / off["n_steps"],
+                         "on_ms": 1e3 * on["t_solve"] / on["n_steps"],
+                         "speedup": sp_, "iters_off": off["iters"], "iters_on": on["iters"],
+                         "inst_off": off["t_inst"], "inst_on": on["t_inst"]})
+            rep.metric(f"{name}: speed-up with BLT", sp_, "x", "{:.2f}")
+            rep.check(f"{name}: same answer with BLT on and off", off["fp"] == on["fp"],
+                      f"fingerprint {off['fp']} / {on['fp']}")
+        rep.table("Solve time per step", rows, columns=[
+            ("workload", "Workload", None), ("n_v", "Unknowns", None),
+            ("steps", "Steps", None),
+            ("off_ms", "BLT off [ms/step]", "{:.2f}"), ("on_ms", "BLT on [ms/step]", "{:.2f}"),
+            ("speedup", "Speed-up", "{:.2f}x"),
+            ("iters_off", "Newton its (off)", None), ("iters_on", "Newton its (on)", None),
+            ("inst_off", "Instantiate off [s]", "{:.2f}"),
+            ("inst_on", "Instantiate on [s]", "{:.2f}")])
 
 
 if __name__ == "__main__":

@@ -234,7 +234,8 @@ def run_boiler(med, label, n_ramp=N_RAMP, numba=False):
           f"energy defect={e_bal:.2e} of h_fg")
     return {"label": label, "Q": Q, "h_out": h_out, "p_out": p_out,
             "T_out": T_out, "x_out": x_out, "h_ref": h_ref,
-            "e_bal": e_bal, "t_ramp": t_ramp, "med": med}
+            "e_bal": e_bal, "t_ramp": t_ramp, "med": med, "t_inst": t_inst,
+            "n_solve": n_solve, "n_ramp": n_ramp, "stuck": stuck}
 
 
 def make_chart(runs, out_png):
@@ -285,6 +286,18 @@ def make_chart(runs, out_png):
 
 
 def main():
+    from benchmarks._report import Report
+    with Report("bench_boiling_multiphase", "Boiling through the dome (HEM)",
+                purpose=f"Water at {P_OP / 1e5:.0f} bar heated in a steady pipe "
+                        f"({N_SEG} segments) by a quasi-steady heat ramp from "
+                        "subcooled liquid through the two-phase dome to superheated "
+                        "steam, on CoolProp and on the tabulated medium.  Energy "
+                        "balance against the exact steady enthalpy rise, and "
+                        "agreement between the two property paths.") as rep:
+        _main(rep)
+
+
+def _main(rep):
     ap = argparse.ArgumentParser()
     ap.add_argument("--medium", choices=("coolprop", "tab", "both"),
                     default="both")
@@ -318,9 +331,31 @@ def main():
               f"max |dT_out| = {dT:.3f} K, max |dh_out| = {dh:.0f} J/kg, "
               f"tab speedup = {speed:.1f}x")
 
+        rep.metric("CoolProp vs tabulated: max outlet temperature difference", dT, "K",
+                   "{:.3f}")
+        rep.metric("tabulated speed-up over CoolProp (ramp)", speed, "x", "{:.1f}")
+
     out_dir = _ROOT / "benchmarks" / "plots"
     out_dir.mkdir(exist_ok=True)
     make_chart(runs, out_dir / "boiling_multiphase.png")
+    rep.config.update({"steps": args.steps, "medium": args.medium, "numba": args.numba})
+    rep.table("Heat ramp per medium", [{
+        "label": r["label"], "inst": r["t_inst"], "points": len(r["Q"]),
+        "n_ramp": r["n_ramp"], "solves": r["n_solve"], "ramp": r["t_ramp"],
+        "x0": r["x_out"][0], "x1": r["x_out"][-1], "e": r["e_bal"],
+        "done": "stopped (ill-conditioned)" if r["stuck"] else "complete"} for r in runs],
+        columns=[("label", "Medium", None), ("inst", "Instantiate [s]", "{:.1f}"),
+                 ("points", "Steady points", None), ("n_ramp", "Planned", None),
+                 ("solves", "Solves", None), ("ramp", "Ramp [s]", "{:.1f}"),
+                 ("x0", "Quality start", "{:.2f}"), ("x1", "Quality end", "{:.2f}"),
+                 ("e", "Energy defect (of h_fg)", "{:.1e}"), ("done", "Ramp", None)])
+    for r in runs:
+        rep.check(f"{r['label']}: reaches superheated steam (quality > 1)",
+                  r["x_out"][-1] > 1.0, f"end quality {r['x_out'][-1]:.2f}")
+        rep.check(f"{r['label']}: energy balance (defect < 1e-3 of h_fg)",
+                  r["e_bal"] < 1e-3, f"{r['e_bal']:.1e}")
+    rep.figure(out_dir / "boiling_multiphase.png",
+               "Outlet state through the heat ramp, CoolProp and tabulated")
 
 
 if __name__ == "__main__":

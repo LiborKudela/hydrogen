@@ -134,9 +134,10 @@ def build_model(n_segments: int, engine: str, dynamic: str = "static",
     return BenchSystem()
 
 
-def smoke(dynamic="static", engines=("straight", "segmented")):
+def smoke(dynamic="static", engines=("straight", "segmented"), rep=None):
     # Instantiate-only check of the full wired system (ports connected) at a
     # small N for both engines, reporting the reduced system size.
+    rows = []
     for engine in engines:
         m = build_model(2, engine, dynamic)
         t0 = time.perf_counter()
@@ -148,6 +149,11 @@ def smoke(dynamic="static", engines=("straight", "segmented")):
         n_states = len(getattr(m, "state_vars", []) or [])
         print(f"  engine={engine:9s} N=2  instantiate={dt:6.2f}s  "
               f"states={n_states}")
+        rows.append({"engine": engine, "inst": dt, "n_v": m.n_v})
+    if rep is not None:
+        rep.table("Instantiate, N = 2 (smoke)", rows, columns=[
+            ("engine", "Engine", None), ("n_v", "Unknowns", None),
+            ("inst", "Instantiate [s]", "{:.2f}")])
     print("smoke OK")
 
 
@@ -205,7 +211,7 @@ def _media_list(tab_speedup=False, tab_only=False):
 
 
 def run(n_segments: int, engines=("straight", "segmented"), dynamic="static",
-        tab_speedup=False, tab_only=False, warm_cache=False, numba=False):
+        tab_speedup=False, tab_only=False, warm_cache=False, numba=False, rep=None):
     media = _media_list(tab_speedup=tab_speedup, tab_only=tab_only)
 
     if warm_cache:
@@ -233,6 +239,11 @@ def run(n_segments: int, engines=("straight", "segmented"), dynamic="static",
         print(f"ENGINE MATCH (coolprop): rel dp={dp:.3e}  rel dT={dT:.3e}")
         print(f"ENGINE SPEEDUP: instantiate {s['t_inst']/g['t_inst']:.2f}x  "
               f"run {s['t_run']/max(g['t_run'],1e-9):.2f}x")
+        if rep is not None:
+            rep.check("straight and segmented engines agree (tank end state, CoolProp)",
+                      max(dp, dT) <= 1e-6, f"rel dp {dp:.1e}, rel dT {dT:.1e}")
+            rep.metric("segmented engine instantiate speed-up over straight",
+                       s["t_inst"] / g["t_inst"], "x", "{:.2f}")
 
     # Property-backend cross-check: tab vs coolprop, per engine.
     if tab_speedup and not tab_only:
@@ -250,6 +261,20 @@ def run(n_segments: int, engines=("straight", "segmented"), dynamic="static",
             print(f"  [{engine}] SPEEDUP tab/coolprop: "
                   f"instantiate {cp['t_inst']/max(tb['t_inst'],1e-9):.2f}x  "
                   f"run {cp['t_run']/max(tb['t_run'],1e-9):.2f}x")
+            if rep is not None:
+                rep.metric(f"[{engine}] tabulated vs CoolProp: tank p difference", dp,
+                           "", "{:.1e}")
+                rep.metric(f"[{engine}] run speed-up tabulated over CoolProp",
+                           cp["t_run"] / max(tb["t_run"], 1e-9), "x", "{:.2f}")
+    if rep is not None:
+        rep.table(f"Runs, {n_segments} segments, 100 s", [
+            {"engine": e, "medium": ml, "inst": r["t_inst"], "run": r["t_run"],
+             "steps": r["steps"], "stop": r["stop"], "p": r["p_end"] / 1e5, "T": r["T_end"]}
+            for (e, ml), r in results.items()], columns=[
+            ("engine", "Engine", None), ("medium", "Medium", None),
+            ("inst", "Instantiate [s]", "{:.2f}"), ("run", "Run [s]", "{:.2f}"),
+            ("steps", "Steps", None), ("stop", "Stop reason", None),
+            ("p", "Tank p end [bar]", "{:.5f}"), ("T", "Tank T end [K]", "{:.4f}")])
 
 
 if __name__ == "__main__":
@@ -301,12 +326,25 @@ if __name__ == "__main__":
     engines = only or ("straight", "segmented")
     if dynamic != "static":
         engines = ("segmented",)
-    if args and args[0] == "smoke":
-        smoke(dynamic=dynamic, engines=engines)
+    from benchmarks._report import Report
+    mode = args[0] if args else "help"
+    rep = Report("bench_segmented", "Straight vs segmented pipe engine",
+                 purpose="Source-valve-pipe-tank network built with the straight "
+                         "(one component per segment) and the segmented (one "
+                         "component, N cells) pipe engine: instantiate and run "
+                         "cost, and agreement of the tank end state.",
+                 config={"mode": mode, "n_segments": args[1] if len(args) > 1 else 2,
+                         "dynamic": dynamic, "engines": "/".join(engines),
+                         "tabulated": "only" if tab_only else tab_speedup,
+                         "numba": numba})
+    if mode == "smoke":
+        with rep:
+            smoke(dynamic=dynamic, engines=engines, rep=rep)
     elif len(args) >= 2 and args[0] == "run":
-        run(int(args[1]), engines=engines, dynamic=dynamic,
-            tab_speedup=tab_speedup, tab_only=tab_only, warm_cache=warm_cache,
-            numba=numba)
+        with rep:
+            run(int(args[1]), engines=engines, dynamic=dynamic,
+                tab_speedup=tab_speedup, tab_only=tab_only, warm_cache=warm_cache,
+                numba=numba, rep=rep)
     elif len(args) >= 2 and args[0] == "inst":
         # Instantiate-only timing (no simulation); useful for the very large N
         # where the engine-independent solve would dominate wall time.
@@ -314,13 +352,20 @@ if __name__ == "__main__":
         if warm_cache:
             _warm_lambda_cache(int(args[1]), engines, dynamic, media,
                                numba=numba)
-        for engine in engines:
-            for med_label, med in media:
-                m = build_model(int(args[1]), engine, dynamic, med)
-                t0 = time.perf_counter()
-                _instantiate(m, med, numba=numba)
-                print(f"INST engine={engine:9s} medium={med_label:8s} "
-                      f"numba={numba}  N={args[1]}  "
-                      f"instantiate={time.perf_counter() - t0:8.2f}s")
+        with rep:
+            rows = []
+            for engine in engines:
+                for med_label, med in media:
+                    m = build_model(int(args[1]), engine, dynamic, med)
+                    t0 = time.perf_counter()
+                    _instantiate(m, med, numba=numba)
+                    ti = time.perf_counter() - t0
+                    print(f"INST engine={engine:9s} medium={med_label:8s} "
+                          f"numba={numba}  N={args[1]}  instantiate={ti:8.2f}s")
+                    rows.append({"engine": engine, "medium": med_label, "n_v": m.n_v,
+                                 "inst": ti})
+            rep.table(f"Instantiate only, N = {args[1]}", rows, columns=[
+                ("engine", "Engine", None), ("medium", "Medium", None),
+                ("n_v", "Unknowns", None), ("inst", "Instantiate [s]", "{:.2f}")])
     else:
         print(__doc__)
