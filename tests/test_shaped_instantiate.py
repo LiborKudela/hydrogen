@@ -122,3 +122,48 @@ def test_linear_block_keeps_parameter_terms(shaped, monkeypatch, tmp_path):
     b, c = m.state_value("b"), m.state_value("c")
     assert b == pytest.approx(2.0) and c == pytest.approx(3.0)
     assert m.state_value(".a") == pytest.approx(10.0 - b - c)
+
+
+class _Drop(Model):
+    """``x = a - b`` with ``a`` / ``b`` possibly the same shared Parameter
+    (then the template is ``x = 0``)."""
+
+    _cache_key_params = ("a", "b")
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+        super().__init__()
+
+    def declare_components(self):
+        self.add_component("x", Variable(0.0))
+        self.add_component("a", Parameter(self.a))
+        self.add_component("b", Parameter(self.b))
+
+    def declare_equations(self):
+        return [self["x"].symbol - (self["a"].symbol - self["b"].symbol)]
+
+
+class _DropRig(Model):
+    def declare_components(self):
+        self.add_component("p", Parameter(5.0))
+        self.add_component("q", Parameter(2.0))
+        p, q = self["p"], self["q"]
+        # first two instances share one Parameter for both ends (x = 0 template)
+        self.add_component("d0", _Drop(p, p))
+        self.add_component("d1", _Drop(q, q))
+        # then distinct Parameters: must NOT replay the cancelled template
+        self.add_component("d2", _Drop(p, q))
+        self.add_component("d3", _Drop(q, p))
+
+
+@pytest.mark.parametrize("shaped", [False, True])
+def test_cache_keys_on_parameter_sharing_pattern(shaped, monkeypatch, tmp_path):
+    monkeypatch.setenv("HYDROGEN_SHAPED", "1" if shaped else "0")
+    m = _DropRig()
+    with contextlib.redirect_stdout(io.StringIO()):
+        m.instantiate(lambda_cache_dir=tmp_path / "lam")
+        m.initialise(tol=1e-12, max_iter=20)
+    assert m.state_value("d0.x") == pytest.approx(0.0, abs=1e-12)
+    assert m.state_value("d1.x") == pytest.approx(0.0, abs=1e-12)
+    assert m.state_value("d2.x") == pytest.approx(3.0)
+    assert m.state_value("d3.x") == pytest.approx(-3.0)

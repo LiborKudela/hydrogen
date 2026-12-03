@@ -396,6 +396,20 @@ def _cache_key_values(model, names):
     return tuple(out)
 
 
+def _sharing_pattern(model, names):
+    """Which of the arguments ``names`` hold the same `Parameter` (passed in
+    to be shared): equal labels = same Parameter, ``None`` = a plain value
+    (the component makes its own Parameter).  Values never enter."""
+    seen = {}
+    out = []
+    for name in names:
+        v = getattr(model, name, None)
+        target = getattr(v, "_target", v)
+        out.append(seen.setdefault(id(target), len(seen))
+                   if isinstance(target, Parameter) else None)
+    return tuple(out)
+
+
 def _free_of(eq):
     return set(eq[1]) if isinstance(eq, tuple) else eq.free_symbols
 
@@ -1041,7 +1055,8 @@ class Model:
         # other's template.  Including the flag values gives each variant its
         # own entry, so caching still fires WITHIN a variant while staying
         # correct ACROSS variants.
-        key = (cls, _cache_key_values(self, cache_key_flag_names(cls)))
+        key = (cls, _cache_key_values(self, cache_key_flag_names(cls)),
+               _sharing_pattern(self, getattr(cls, "_cache_key_params", ())))
         # `eq_cache is None` -> running outside `instantiate()` (e.g. via
         # `get_current_system()` or a unit test).  Just rebuild equations
         # every time; the cache exists purely as an `instantiate()` speed-up.

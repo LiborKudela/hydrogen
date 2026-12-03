@@ -95,6 +95,17 @@ _SPEC_Z_OUT = ParamSpec("Elevation of the outlet face (gravity head).",
 _SPEC_EPSILON = ParamSpec("Absolute wall roughness (friction).", unit="m",
                           default=1e-6)
 _SPEC_L = ParamSpec("Flow length.", unit="m", default=1.0, structural=True)
+# A single segment turns z_in / z_out / L straight into live Parameters (no
+# Python-level use of the values), so for it they are NOT structural: a value
+# edit needs no rebuild.  Their sharing pattern (which of them are the same
+# Parameter) still keys the equation cache -- see
+# `TwoPortSegment._cache_key_params`.  The pipe assemblies keep the structural
+# specs above: they derive per-segment values from these floats at build time.
+_SPEC_SEG_Z_IN = ParamSpec("Elevation of the inlet face (gravity head).",
+                           unit="m", default=0.0)
+_SPEC_SEG_Z_OUT = ParamSpec("Elevation of the outlet face (gravity head).",
+                            unit="m", default=0.0)
+_SPEC_SEG_L = ParamSpec("Flow length.", unit="m", default=1.0)
 _SPEC_COUNT = ParamSpec(
     "Number of identical parallel segments this one component represents "
     "(multiplicity >= 1).  A live Parameter (NOT structural): retuning it "
@@ -407,6 +418,12 @@ class TwoPortSegment(Model):
     #: Allowed values for the `multiphase` flag.
     _MULTIPHASE_MODES = ("single", "HEM")
 
+    #: Arguments that may be passed as shared Parameters: only WHICH of them
+    #: are the same Parameter can change the equations (e.g. ``z_out - z_in``
+    #: cancels when both are one Parameter), so the equation cache keys on that
+    #: sharing pattern -- never on their values.
+    _cache_key_params = ("z_in", "z_out", "L", "A_in", "A_out", "P_in", "P_out")
+
     def __init__(
         self,
         medium: CoolPropMedium,
@@ -418,9 +435,9 @@ class TwoPortSegment(Model):
                        "(hydraulic diameter).", unit="m", default=0.1)],
         P_out: Annotated[float, ParamSpec("Outlet-face wetted perimeter "
                         "(hydraulic diameter).", unit="m", default=0.1)],
-        z_in: Annotated[float, _SPEC_Z_IN],
-        z_out: Annotated[float, _SPEC_Z_OUT],
-        L: Annotated[float, _SPEC_L],
+        z_in: Annotated[float, _SPEC_SEG_Z_IN],
+        z_out: Annotated[float, _SPEC_SEG_Z_OUT],
+        L: Annotated[float, _SPEC_SEG_L],
         epsilon: Annotated[float, _SPEC_EPSILON],
         f_factor_func: Annotated[Callable, ParamSpec(
             "Callable f(Re, epsilon, Dh) returning the Darcy friction factor "
