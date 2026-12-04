@@ -114,7 +114,7 @@ class CoolPropMedium:
 
     def __init__(self, medium, p=101325, T=293.15, disable_warnings=False,
                  backend="HEOS", scalar_cache_maxsize=None,
-                 hem_fd_dh=5000.0, hem_fd_dp=5000.0):
+                 hem_fd_dh=5000.0, hem_fd_dp=5000.0, batch=False):
         self.medium = medium
         self.backend = backend
         # Finite-difference smoothing bands for the HEM property partials
@@ -125,6 +125,9 @@ class CoolPropMedium:
         self.abstarct_state_pT = CP.AbstractState(backend, self.medium)
         self.abstarct_state_ps = CP.AbstractState(backend, self.medium)
         self.disable_warnings = disable_warnings
+        # CoolProp's analytic d(mu|k)/d(p|h); switched off at the first
+        # failure (see `_transport_partial`).
+        self._analytic_transport_partials = True
         # Saturation-line transport (mu_l, mu_v, k_l, k_v) per pressure, for
         # the two-phase mixture rule in `_transport`.  Lazily built state.
         self._abstract_state_sat = None
@@ -225,10 +228,11 @@ class CoolPropMedium:
             {f"{medium}_ddrho_ph_hem_dh_dp": self.eval_d2rho_ph_hem_dpdh}, {f"{medium}_ddrho_ph_hem_dh_dh": self.eval_d2rho_ph_hem_dh2},
         ]
         # `self.batch_modules` exposes the batch-aware (`numpy-array`-friendly)
-        # variants for users who manually build models that benefit from
-        # batched property evaluation -- e.g. a single template with many
-        # instances and zero cross-template aliasing.  Not used by default
-        # because the lru_cache cross-template savings dominate for HEOS.
+        # variants: a vectorised template hands them all its instances at
+        # once (one pooled state per element, no per-call wrapper and cache
+        # lookup); scalar calls delegate to the cached scalar evaluators.
+        # With ``batch=True`` they ARE `self.modules` (see the end of
+        # `__init__`); media built from a spec / the UI default to that.
         self.batch_modules = [
             {f"{medium}_h_pT":   self.eval_h_pT_batch},   {f"{medium}_dh_pT_dp":  self.eval_dh_pT_dp_batch},  {f"{medium}_dh_pT_dT":  self.eval_dh_pT_dT_batch},
             {f"{medium}_rho_ph": self.eval_rho_ph_batch}, {f"{medium}_drho_ph_dp": self.eval_drho_ph_dp_batch}, {f"{medium}_drho_ph_dh": self.eval_drho_ph_dh_batch},
@@ -247,6 +251,14 @@ class CoolPropMedium:
             {f"{medium}_ddrho_ph_hem_dp_dp": self.eval_d2rho_ph_hem_dp2_batch}, {f"{medium}_ddrho_ph_hem_dp_dh": self.eval_d2rho_ph_hem_dpdh_batch},
             {f"{medium}_ddrho_ph_hem_dh_dp": self.eval_d2rho_ph_hem_dpdh_batch}, {f"{medium}_ddrho_ph_hem_dh_dh": self.eval_d2rho_ph_hem_dh2_batch},
         ]
+        # Same keys either way: `scalar_modules` keeps the scalar set.
+        # Measured on a water pipe (BICUBIC&HEOS, results bit-identical):
+        # the batch set is as fast at 10 cells and 17-24 % faster at
+        # 100-300 cells; with full HEOS the flash dominates and both tie.
+        self.batch = bool(batch)
+        self.scalar_modules = self.modules
+        if self.batch:
+            self.modules = self.batch_modules
 
     @functools.lru_cache(maxsize=1)
     def set_state_ph(self, p, h):
@@ -319,34 +331,49 @@ class CoolPropMedium:
         """
         return None  # see comment; per-element scalar fallback is fine
 
+    def _transport_getter(self, which, key, wrt, const):
+        """Batch getter for d(mu|k): CoolProp's analytic partial while it
+        works, None (use the scalar central difference) once it has failed."""
+        if not self._analytic_transport_partials:
+            return None
+
+        def get(state):
+            try:
+                return state.first_partial_deriv(key, wrt, const)
+            except Exception:
+                self._analytic_transport_partials = False
+                raise
+        return get
+
     def _batch_eval_ph(self, p, h, scalar_method, getter):
         """Apply `getter(state)` to every element of a `(p, h)` batch input.
 
         Falls back to `scalar_method(p, h)` when args are scalars (the
-        per-instance Newton path) OR when an individual `getter(state)`
-        raises (the same finite-difference fallback the scalar `eval_*`
-        functions use for unsupported partial derivatives).
+        per-instance Newton path), when `getter` is None, and from the first
+        element whose `getter(state)` raises on (the scalar `eval_*` carry
+        the finite-difference fallback for unsupported partial derivatives).
         """
         if not (self._is_array(p) or self._is_array(h)):
             return scalar_method(p, h)
         shape = np.broadcast_shapes(np.shape(p), np.shape(h))
         p_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(p, dtype=float), shape))
         h_arr = np.ascontiguousarray(np.broadcast_to(np.asarray(h, dtype=float), shape))
-        states = self._ensure_states_ph(p_arr, h_arr)
         out = np.empty(p_arr.size, dtype=float)
-        try:
-            for i in range(p_arr.size):
-                out[i] = getter(states[i])
-        except Exception:
-            # Per-element fallback (typically only reached for unsupported
-            # mu/k partial derivatives -- mu's `first_partial_deriv` doesn't
-            # always work in CoolProp, and the scalar `eval_dmu_*` already
-            # handles the finite-difference fallback).
-            for i in range(p_arr.size):
-                try:
+        p_flat, h_flat = p_arr.ravel(), h_arr.ravel()
+        i = 0
+        if getter is not None:
+            states = self._ensure_states_ph(p_arr, h_arr)
+            try:
+                for i in range(p_arr.size):
                     out[i] = getter(states[i])
-                except Exception:
-                    out[i] = scalar_method(float(p_arr.flat[i]), float(h_arr.flat[i]))
+                return out.reshape(p_arr.shape)
+            except Exception:
+                pass
+        # Scalar evaluation from the first failing element on: the scalar
+        # `eval_*` handle what the getter cannot (CoolProp's missing mu/k
+        # partials -> central difference, states inside the dome).
+        for j in range(i, p_arr.size):
+            out[j] = scalar_method(float(p_flat[j]), float(h_flat[j]))
         return out.reshape(p_arr.shape)
 
     # --- enthalpy h(p, T) -------------------------------------------------------------
@@ -489,16 +516,20 @@ class CoolPropMedium:
         st = self.abstarct_state_ph
         eval_func = self.eval_mu_ph if which == "mu" else self.eval_k_ph
         two_phase = self._two_phase_quality(st) is not None
-        if not two_phase:
+        if not two_phase and self._analytic_transport_partials:
             ikey = CP.iviscosity if which == "mu" else CP.iconductivity
             try:
                 if wrt == "p":
                     return st.first_partial_deriv(ikey, CP.iP, CP.iHmass)
                 return st.first_partial_deriv(ikey, CP.iHmass, CP.iP)
             except Exception:
+                # CoolProp >= 8 raises here for every state (about 3 us per
+                # call, at every Jacobian evaluation of every cell): after the
+                # first failure this medium goes straight to the difference.
+                self._analytic_transport_partials = False
                 if not self.disable_warnings:
-                    print(f"Warning: partial derivative of {which}_ph w.r.t. {wrt} failed, "
-                          f"using finite difference instead")
+                    print(f"Warning: CoolProp has no analytic partial of {which}_ph; "
+                          f"transport partials use central differences from now on")
         # Central difference.  The steps must sit well above the flash
         # round-off: CoolProp >= 8 has no analytic transport partials even in
         # single phase, and a 1e-3 Pa pressure step (the old default) gives
@@ -732,11 +763,11 @@ class CoolPropMedium:
         # `eval_dmu_ph_dp` (which uses finite differences) on a per-element
         # basis when the batch getter raises.
         return self._batch_eval_ph(p, h, self.eval_dmu_ph_dp,
-                                   lambda s: s.first_partial_deriv(CP.iviscosity, CP.iP, CP.iHmass))
+                                   self._transport_getter("mu", CP.iviscosity, CP.iP, CP.iHmass))
 
     def eval_dmu_ph_dh_batch(self, p, h):
         return self._batch_eval_ph(p, h, self.eval_dmu_ph_dh,
-                                   lambda s: s.first_partial_deriv(CP.iviscosity, CP.iHmass, CP.iP))
+                                   self._transport_getter("mu", CP.iviscosity, CP.iHmass, CP.iP))
 
     def eval_T_ph_batch(self, p, h):
         return self._batch_eval_ph(p, h, self.eval_T_ph,
@@ -769,11 +800,11 @@ class CoolPropMedium:
     def eval_dk_ph_dp_batch(self, p, h):
         # Same `iconductivity` partial-deriv caveat as `dmu_ph_*`.
         return self._batch_eval_ph(p, h, self.eval_dk_ph_dp,
-                                   lambda s: s.first_partial_deriv(CP.iconductivity, CP.iP, CP.iHmass))
+                                   self._transport_getter("k", CP.iconductivity, CP.iP, CP.iHmass))
 
     def eval_dk_ph_dh_batch(self, p, h):
         return self._batch_eval_ph(p, h, self.eval_dk_ph_dh,
-                                   lambda s: s.first_partial_deriv(CP.iconductivity, CP.iHmass, CP.iP))
+                                   self._transport_getter("k", CP.iconductivity, CP.iHmass, CP.iP))
 
     # --- saturation-line sampling (consumed by `TabulatedMedium`) ----------------------
 
@@ -817,6 +848,27 @@ class CoolPropMedium:
                 except Exception:
                     pass  # left NaN; interpolated by the table builder
         out["T_sat"] = out["T_l"]
+        return out
+
+    def critical_point(self):
+        """Critical state as a dict ``p, h, T, rho, s, mu, k`` (floats; a
+        transport property CoolProp cannot evaluate there is NaN).  Consumed
+        by `TabulatedMedium` for windows that cross the critical pressure."""
+        try:
+            st = CP.AbstractState(self.backend, self.medium)
+            st.p_critical()
+        except Exception:
+            st = CP.AbstractState("HEOS", self.medium)
+        p_c, T_c, rho_c = st.p_critical(), st.T_critical(), st.rhomass_critical()
+        st.update(CP.DmassT_INPUTS, rho_c, T_c)
+        out = {"p": float(p_c), "T": float(T_c), "rho": float(rho_c),
+               "h": float(st.hmass()), "s": float(st.smass()),
+               "mu": np.nan, "k": np.nan}
+        for key, fn in (("mu", st.viscosity), ("k", st.conductivity)):
+            try:
+                out[key] = float(fn())
+            except Exception:
+                pass
         return out
 
     # --- introspection helpers --------------------------------------------------------

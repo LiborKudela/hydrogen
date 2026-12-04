@@ -37,7 +37,7 @@ from hydrogen.components.control.control_components import SmoothRamp, Step
 from hydrogen.components.thermofluid.assemblies import Pipe
 from hydrogen.components.thermofluid.flow import (
     ClosedEnd,
-    IncompressibleValve,
+    ThrottleValve,
     PressureOutlet,
     PressureSource,
     SegmentedChannel,
@@ -245,7 +245,7 @@ def _hammer_system(med, *, elastic):
                 n_segments=N_HAM, layers=[], outer_thermal="adiabatic",
                 dynamic="acoustic", T_wall_init=T_HAM, p_init=P_OUT,
                 wall_elasticity=elastic, wall_E=E_WALL, wall_e=e_WALL))
-            self.add_component("valve", IncompressibleValve(
+            self.add_component("valve", ThrottleValve(
                 med, Kv=5.0, D=D_HAM, opening=1.0))
             self.add_component("cmd", SmoothRamp(
                 offset=1.0, height=-1.0, duration=DUR_CLOSE,
@@ -521,7 +521,7 @@ def _cavitation_system(med):
                 n_segments=N_HAM, layers=[], outer_thermal="adiabatic",
                 dynamic="acoustic", T_wall_init=T_HAM, p_init=P_OUT_CAV,
                 cavitation=True))
-            self.add_component("valve", IncompressibleValve(
+            self.add_component("valve", ThrottleValve(
                 med, Kv=5.0, D=D_HAM, opening=1.0))
             self.add_component("cmd", SmoothRamp(
                 offset=1.0, height=-1.0, duration=DUR_CAV,

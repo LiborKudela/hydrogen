@@ -3,7 +3,7 @@
 Components: AmbientInlet, AmbientOutlet, TwoPortSegment, AdiabaticPump,
 PressureOutlet, Splitter, PressureSource, MassSource, PressureVessel,
 MixingJunction, LoopBuffer, StraightPipe, SegmentedChannel, valves
-(IncompressibleValve / CompressibleValve) and LocalResistance (a
+(ThrottleValve, liquid or gas Kv law) and LocalResistance (a
 correlation-driven local / minor pressure loss).
 
 The typed connectors (`FluidPort_phm`, `ThermalPort_TQ`, `PermeationPort_pN`)
@@ -493,14 +493,14 @@ class TwoPortSegment(Model):
         self.add_component('h_out', Variable(self._h_std, "J/kg"))
         self.add_component('m_dot_out', Variable(0.0, "kg/s"))
         self.add_component('w_out', Variable(0.1, "m/s"))
-        self.add_component('T_in',   Variable(293.15,         "K"))
-        self.add_component('T_out',  Variable(293.15,         "K"))
-        self.add_component('rho_in', Variable(self._rho_std,  "kg/m^3"))
-        self.add_component('rho_out',Variable(self._rho_std,  "kg/m^3"))
-        self.add_component('mu_in',  Variable(self._mu_std,   "Pa*s"))
-        self.add_component('mu_out', Variable(self._mu_std,   "Pa*s"))
-        self.add_component('k_in',   Variable(self._k_std,    "W/m/K"))
-        self.add_component('k_out',  Variable(self._k_std,    "W/m/K"))
+        self.add_component('T_in',   Variable(293.15, "K", min=0.0))
+        self.add_component('T_out',  Variable(293.15, "K", min=0.0))
+        self.add_component('rho_in', Variable(self._rho_std, "kg/m^3", min=0.0))
+        self.add_component('rho_out',Variable(self._rho_std, "kg/m^3", min=0.0))
+        self.add_component('mu_in',  Variable(self._mu_std, "Pa*s", min=0.0))
+        self.add_component('mu_out', Variable(self._mu_std, "Pa*s", min=0.0))
+        self.add_component('k_in',   Variable(self._k_std, "W/m/K", min=0.0))
+        self.add_component('k_out',  Variable(self._k_std, "W/m/K", min=0.0))
         self.add_component('count', Parameter(self.count, **spec['count'].param_kwargs()))
         self.add_component('A_in', Parameter(self.A_in, **spec['A_in'].param_kwargs()))
         self.add_component('A_out', Parameter(self.A_out, **spec['A_out'].param_kwargs()))
@@ -689,7 +689,7 @@ class TwoPortSegment(Model):
                 - g*(z_out - z_in)*A_avg*rho             (buoyancy)
             == 0
 
-        Subclasses (e.g. `Valve`) override this to substitute a different
+        Subclasses (e.g. `ThrottleValve`) override this to substitute a different
         pressure/flow relation while reusing every other segment equation.
         """
         delta_P_friction = f_avg * (self['L'].symbol / Dh_avg) * (rho_avg * abs(w_avg) * w_avg / 2)
@@ -1193,6 +1193,20 @@ class SegmentedChannel(Model):
 
     _MULTIPHASE_MODES = ("single", "HEM")
     _DYNAMIC_LEVELS = ("static", "advective", "compressible", "acoustic")
+
+    #: acoustic level: the two END faces carry inertia too (True, the
+    #: validated default: pressure waves reflect correctly off the ports --
+    #: dropping it lost the near-boundary peak of the DLR hammer validation).
+    #: False makes them quasi-steady (half a cell of inertia dropped at each
+    #: end).  An inertial end face against something that fixes the flow
+    #: algebraically (a closed valve, a volumeless splitter) leaves the joint
+    #: pressure undetermined at t = 0 only; `Model.initialise` handles that
+    #: with a tiny implicit step.
+    _inertial_end_faces = True
+
+    #: lumped devices (the acoustic valve): keep the acoustic level's per-cell
+    #: pressure states but close every face algebraically (no face inertia)
+    _algebraic_faces = False
     #: Instance flags that change the emitted equation structure, so the
     #: per-class template cache keeps heated / leaky / multiphase / sized
     #: variants distinct (see `Model.collect_equations`).
@@ -1355,6 +1369,10 @@ class SegmentedChannel(Model):
         self._pressure_split = dynamic == "compressible"
         self._mass_storage = dynamic in ("compressible", "acoustic")
         self._momentum_inertia = dynamic == "acoustic"
+        #: face velocities carry inertia (acoustic level); lumped devices
+        #: that keep per-cell pressure storage but have algebraic faces (the
+        #: two-cavity acoustic valve) switch it off via `_algebraic_faces`
+        self._face_inertia = self._momentum_inertia and not self._algebraic_faces
         self.p_init = float(p_init)
         if fsi:
             raise NotImplementedError(
@@ -1493,6 +1511,49 @@ class SegmentedChannel(Model):
         super().__init__()
 
     # --- constitutive correlations (same as StraightPipe) ------------------
+    def seed_state(self, p_in, p_out=None, T=293.15, m_dot=0.0):
+        """Set a consistent flowing start state (initial values, before
+        ``initialise``): pressure linear from ``p_in`` to ``p_out``, uniform
+        temperature ``T``, axial mass flow ``m_dot`` (> 0 downstream) -- every
+        face and cell property from the medium, face velocities and mass flows
+        matching ``m_dot``.  The library defaults (an ambient-like state at
+        rest) are a poor Newton start for a flowing pipe, and on the dynamic
+        levels the face velocities / cell states are pinned at ``t = 0``."""
+        med = self.medium
+        N = self.N
+        p_out = p_in if p_out is None else p_out
+        h = float(med.eval_h_pT(0.5 * (p_in + p_out), T))
+        count = float(self['count'].value)
+
+        def setv(name, value):
+            if name in self.components:
+                self[name].value = float(value)
+
+        def props(p):
+            return (float(med.eval_rho_ph(p, h)), float(med.eval_T_ph(p, h)),
+                    float(med.eval_mu_ph(p, h)), float(med.eval_k_ph(p, h)))
+        for j in range(N + 1):
+            pj = p_in + (p_out - p_in) * j / N
+            rho, Tj, mu, k = props(pj)
+            A = float(self[f'A_face_{j}'].value) if f'A_face_{j}' in self.components \
+                else float(self['A'].value)
+            for n, v in (("p", pj), ("h", h), ("T", Tj), ("rho", rho), ("mu", mu),
+                         ("k", k), ("M", m_dot), ("w", m_dot / (count * rho * A))):
+                setv(f"{n}_{j}", v)
+        pcs = []
+        for i in range(N):
+            pc = p_in + (p_out - p_in) * (i + 0.5) / N
+            pcs.append(pc)
+            rho, Tc, _mu, k = props(pc)
+            for n, v in (("pc", pc), ("hc", h), ("Tc", Tc), ("rhoc", rho), ("kc", k)):
+                setv(f"{n}_{i}", v)
+        setv("p_pipe", sum(pcs) / len(pcs) if pcs else p_in)
+        for port, sgn in (("inlet", 1.0), ("outlet", -1.0)):
+            pt = self.ports.get(port)
+            if pt is not None and "m_dot" in pt.channels:
+                # ports use "flow into me": forward flow leaves through the outlet
+                pt.channels["m_dot"].value = (sgn if pt.flow_orientation == "in" else -sgn) * m_dot
+
     def get_churchill_f_factor(self, Re, epsilon, D):
         term1 = (8.0 / Re) ** 12
         A = (-2.457 * sp.log((7.0 / Re) ** 0.9 + 0.27 * epsilon / D)) ** 16
@@ -1854,22 +1915,30 @@ class SegmentedChannel(Model):
         # N+1 shared faces, each carrying its own (single) closure set.  On the
         # acoustic level EVERY face velocity is a momentum state (transient
         # d(rho*w)/dt inertia -- including the end faces, so pressure waves
-        # reflect correctly off the port boundary conditions); on the other
-        # levels `w_j` is algebraic (quasi-steady momentum).
+        # reflect correctly off the port boundary conditions; see
+        # `_inertial_end_faces`); on the other levels `w_j` is algebraic
+        # (quasi-steady momentum).
         for j in range(N + 1):
             self.add_component(f'p_{j}', Variable(self.p_init, "Pa"))
             self.add_component(f'h_{j}', Variable(self._h_std, "J/kg"))
             self.add_component(f'M_{j}', Variable(0.0, "kg/s"))
-            if self._momentum_inertia:
-                dv_w = DifferentialVariable(0.1, "m/s")
+            if self._face_inertia and (0 < j < N or self._inertial_end_faces):
+                # A face velocity with inertia is a state: its start value is
+                # an initial CONDITION (pinned at t = 0), so the default is
+                # rest -- consistent with a closed valve / zero-flow boundary.
+                # (0.1 m/s, the Newton start of the algebraic levels, forced an
+                # impossible flow through a closed valve: the joint pressure
+                # was driven to zero density.)  Seed a flowing start with
+                # `seed_state`.
+                dv_w = DifferentialVariable(0.0, "m/s")
                 dv_w.der_variable.scale = self._der_w_scale
                 self.add_component(f'w_{j}', dv_w)
             else:
                 self.add_component(f'w_{j}', Variable(0.1, "m/s"))
-            self.add_component(f'T_{j}', Variable(293.15, "K"))
-            self.add_component(f'rho_{j}', Variable(self._rho_std, "kg/m^3"))
-            self.add_component(f'mu_{j}', Variable(self._mu_std, "Pa*s"))
-            self.add_component(f'k_{j}', Variable(self._k_std, "W/m/K"))
+            self.add_component(f'T_{j}', Variable(293.15, "K", min=0.0))
+            self.add_component(f'rho_{j}', Variable(self._rho_std, "kg/m^3", min=0.0))
+            self.add_component(f'mu_{j}', Variable(self._mu_std, "Pa*s", min=0.0))
+            self.add_component(f'k_{j}', Variable(self._k_std, "W/m/K", min=0.0))
 
         # Per-cell wall-temperature / heat-diagnostic (+ leak) variables.
         for i in range(N):
@@ -1905,9 +1974,9 @@ class SegmentedChannel(Model):
                     self.add_component(f'pc_{i}', dv_pc)
                 else:
                     self.add_component(f'pc_{i}', Variable(self.p_init, "Pa"))
-                self.add_component(f'Tc_{i}', Variable(293.15, "K"))
-                self.add_component(f'rhoc_{i}', Variable(self._rho_std, "kg/m^3"))
-                self.add_component(f'kc_{i}', Variable(self._k_std, "W/m/K"))
+                self.add_component(f'Tc_{i}', Variable(293.15, "K", min=0.0))
+                self.add_component(f'rhoc_{i}', Variable(self._rho_std, "kg/m^3", min=0.0))
+                self.add_component(f'kc_{i}', Variable(self._k_std, "W/m/K", min=0.0))
                 if self.viscoelastic_wall and self._mass_storage:
                     self.add_component(f'eps_ve_{i}', DifferentialVariable(
                         0.0, "1"))
@@ -2208,7 +2277,7 @@ class SegmentedChannel(Model):
             'zL': (z[j - 1] + z[j]) / 2,
             'zR': (z[j] + z[j + 1]) / 2,
         }
-        if self._momentum_inertia:
+        if self._face_inertia:
             d['der_w'] = self[f'der_w_{j}'].symbol
             if self.unsteady_friction:
                 d['w_prev'] = self[f'w_{j - 1}'].symbol
@@ -2218,7 +2287,7 @@ class SegmentedChannel(Model):
     def _primitive_mom_interior_placeholder_syms(self):
         keys = ['w', 'rho', 'mu', 'pL', 'pR', 'zL', 'zR']
         d = {k: sp.Symbol(f'__prim_mom_{k}__', real=True) for k in keys}
-        if self._momentum_inertia:
+        if self._face_inertia:
             d['der_w'] = sp.Symbol('__prim_mom_der_w__', real=True)
             if self.unsteady_friction:
                 d['w_prev'] = sp.Symbol('__prim_mom_w_prev__', real=True)
@@ -2245,7 +2314,7 @@ class SegmentedChannel(Model):
         f = self._corr_template(self.f_factor_func, 'f', (Re, self.epsilon, Dh))
         dp_fric = f * (L_mom / Dh) * (rho * abs(w) * w / 2)
         dp_grav = G_const * (zR - zL) * rho
-        if self._momentum_inertia:
+        if self._face_inertia and der_w is not None:
             dp_uf = 0
             if self.unsteady_friction:
                 k_uf = self['k_uf'].symbol
@@ -2544,7 +2613,7 @@ class SegmentedChannel(Model):
             mom_kw = dict(w=w_j, rho=rho_f, mu=mu_f, pL=pL, pR=pR,
                           zL=zL, zR=zR, L_mom=L_mom, Dh=Dh_j, c_ref=c_ref,
                           j=j, N=N)
-            if self._momentum_inertia:
+            if self._face_inertia and self._inertial_end_faces:
                 mom_kw['der_w'] = self[f'der_w_{j}'].symbol
                 if self.unsteady_friction:
                     if j == 0:
@@ -2823,148 +2892,212 @@ class AdiabaticPump(TwoPortSegment):
         self.add_component('a_iz', Variable(0.0, "W"))
 
 
-class Valve(SegmentedChannel):
-    """Base class for control valves: an adiabatic throttle whose pressure/
-    flow relation is set by a sizing coefficient and a 0..1 opening signal.
+#: `ThrottleValve.flow_law` sizing formulations.
+VALVE_FLOW_LAWS = ("liquid", "gas")
+#: Earlier names of the flow laws, still accepted (old saved specs).
+VALVE_FLOW_LAW_ALIASES = {"incompressible": "liquid", "compressible": "gas"}
 
-    Built on `SegmentedChannel` (a single `N=1` cell) so it reuses continuity,
-    the *adiabatic* energy
-    balance -- which makes an equal-area valve isenthalpic, the correct
-    throttling physics -- and the face-property closures; only the momentum
-    relation is swapped, via the `_momentum_eq` hook.  Heat transfer is off
-    (`q = 0`) and wall friction is irrelevant, so the inherited `L` / `epsilon`
-    geometry is inert (a nominal `L = 1 m`, `epsilon = 0` are passed); the
-    flow area used by the `m_dot = rho*A*w` closures comes from the connecting
-    diameter `D`.
 
-    The `opening` (0 = shut, 1 = full open) is an algebraic `Variable` exposed
-    on a `RealSignal` INPUT port named ``opening``, so a control block drives
-    it: wire a `control.Constant` for a fixed position, or
-    `control.PID -> control.Limiter` for closed-loop control.  The port is
-    ``require_connection=True`` -- an unconnected opening leaves the Variable
-    unclosed (singular system), which `instantiate()` flags by name.
+class ThrottleValve(SegmentedChannel):
+    """Control valve: a throttle sized by the metric flow coefficient ``Kv``
+    and driven by a 0..1 ``opening`` signal.  One class for liquids and gases
+    (``flow_law``) at every dynamic level (``dynamic``).
 
-    Subclasses implement `_valve_flow(dp, rho_avg, theta) -> m_dot` (axial
-    mass flow [kg/s] for pressure drop ``dp = p_in - p_out``).  That single
-    law is the *shared* momentum closure: the quasi-steady `static` level uses
-    it directly through the `_momentum_eq` hook, and the dynamic levels reuse
-    it per staggered face through `_primitive_mom_residual` (see below), so a
-    valve/pump author writes the pressure/flow relation once and it applies at
-    every dynamic level.
+    Flow laws (old names ``"incompressible"`` / ``"compressible"`` are still
+    accepted as ``"liquid"`` / ``"gas"``)
+    ---------------------------------------------------------------------
+    ``flow_law="liquid"`` -- liquid / low-Mach Kv law::
 
-    Thermal transfer / permeation (assembly use)
-    --------------------------------------------
-    A bare valve is adiabatic and non-leaky.  Passing ``heat_port=True`` and/or
-    ``leaky=True`` exposes the single cell's ``wall_0`` / ``leak_0`` ports (via
-    the `SegmentedChannel` base) so a parent assembly can wrap the valve body
-    in a conjugate wall stack (thermal mass + gas permeation).  ``L_body`` then
-    sets the physical body length that scales the wetted area / holdup volume
-    those closures use (it is inert for a bare, adiabatic valve).
+        m_dot = (theta^n * Kv / 36000) * sign(dp) * sqrt(rho * |dp_eff|)
 
-    Single-volume dynamics (`dynamic != "static"`)
-    ----------------------------------------------
-    On the dynamic levels the ``N = 1`` cell becomes a staggered triplet
-    ``p_in --(face 0)-- pc_0 --(face 1)-- p_out`` with mass/energy storage in
-    the central cell: physically a valve *body volume* bounded by two throttling
-    faces.  Each face carries a copy of the valve law scaled so the two-face
-    series reproduces the lumped device drop (see `_primitive_mom_residual`).
-    Only the plain (non-choked) `sqrt` law composes this way; choked / gas
-    expansion-factor laws are `static`-only and raise if a dynamic level is
-    requested.
+    (Kv in m^3/h of water at 1 bar: Kv=1, rho=1000, dp=1 bar gives 0.2778
+    kg/s).  Optional LIQUID CHOKING (ISA 75.01 / IEC 60534-2-1), enabled by
+    ``p_vap``: ``dp_eff = min(dp, FL^2 * (p_up - FF*p_vap))`` -- the downstream
+    pressure no longer influences the flow once the vena contracta flashes;
+    the upstream density is used (combine with ``multiphase="HEM"`` so a
+    two-phase outlet stays dome-safe).
+
+    ``flow_law="gas"`` -- gas law with the IEC 60534-2-1 expansion
+    factor and choking::
+
+        x = |dp| / p_up,  x_eff = min(x, (gamma/1.4)*xT)
+        Y = 1 - x_eff / (3*(gamma/1.4)*xT)
+        m_dot = sign(dp) * (theta^n*Kv/36000) * Y * sqrt(rho_up * x_eff*p_up)
+
+    reducing to the liquid law as ``x -> 0``.  ``n = trim_exp`` is the
+    inherent trim characteristic for both laws (1 = linear; ~2-3 approximates
+    a ball / segment valve whose coefficient collapses near closing).  Every
+    clamp and upstream selection uses smooth min/max (``p_eps``) and
+    ``sign(dp)*sqrt(|dp|)`` is regularised by ``dp_eps``, so the Jacobian is
+    smooth through flow reversal and the onset of choking.
+
+    Dynamic levels
+    --------------
+    * ``static`` -- a pure throttle: one cell, the law between the two port
+      faces through the `_momentum_eq` hook (quasi-steady, no holdup).
+    * ``advective`` / ``compressible`` -- one body volume (``L_body`` long)
+      with mass / energy storage.  The plain liquid law is split over the two
+      faces of the cell (each a copy scaled by ``sqrt(2)``, so the series
+      reproduces the lumped drop).  Laws that saturate (gas expansion factor,
+      liquid choking) cannot be split, so the law sits on the inlet face and
+      the outlet face is an open connection: the body volume is downstream of
+      the throttle.
+    * ``acoustic`` -- an inlet and an outlet cavity (half the body volume each)
+      with the throttle between them; the port faces are open connections.
+      Every port then sits on a pressure-storing volume, so an acoustic pipe
+      (inertial end faces) meets a determined pressure at any opening, fully
+      closed included.
+
+    Built on `SegmentedChannel`, so continuity, the adiabatic energy balance
+    (an isenthalpic throttle) and the face-property closures are reused; only
+    the momentum relation is swapped.  Friction is inert, heat is off unless
+    ``heat_port=True`` (the `assemblies.Valve` wall stack), ``leaky=True``
+    exposes the permeation ports, ``L_body`` sets the wetted area / holdup.
+
+    The ``opening`` is an algebraic `Variable` on a `RealSignal` INPUT port
+    (``require_connection``): wire a `control.Constant` or a controller.
     """
 
-    #: Abstract base -- only the concrete subclasses (`IncompressibleValve`,
-    #: `CompressibleValve`) are real, buildable catalog components.
-    _catalog_abstract = True
-
-    #: P&ID-style SVG symbol for the UI canvas (a filename in
-    #: ``hydrogen/components/icons/``; surfaced via the catalog as ``"icon"``).
-    #: Inherited by the concrete valve subclasses below.
+    #: P&ID-style SVG symbol for the UI canvas.
     UI_ICON = "valve.svg"
     #: Draw the bare symbol (no labelled box / editable ports) on the canvas.
-    #: Inherited by the concrete valve subclasses below.
     UI_ICON_ONLY = True
+    #: The flow law, choking (p_vap given or not) and the baked trim exponent
+    #: change the emitted equation structure -> distinct template-cache variants.
+    _cache_key_flags = SegmentedChannel._cache_key_flags + (
+        "flow_law", "choked", "trim_exp")
+    #: `choked` is COMPUTED (True iff `p_vap` was given), not a constructor
+    #: arg, so its catalog-literal description lives here.
+    PARAMS = {"choked": ParamSpec(
+        "Computed flag: True when `p_vap` is given, i.e. the ISA "
+        "liquid-choking (valve cavitation / flashing) clamp is active.")}
 
     def __init__(
         self,
         medium: CoolPropMedium,
+        Kv: Annotated[float, ParamSpec("Metric flow coefficient (m^3/h of "
+                     "water at 1 bar pressure drop).", unit="m^3/h",
+                     default=1.0)],
         D: Annotated[float, ParamSpec("Connecting diameter setting the "
                     "m_dot = rho*A*w flow area.", unit="m", default=0.01)],
+        flow_law: Annotated[str, ParamSpec("Throttle sizing law: 'liquid' "
+                           "(Kv law, optional ISA cavitation choking) or 'gas' "
+                           "(IEC expansion factor + sonic choking).  Independent "
+                           "of `dynamic`, which sets the body storage.",
+                           choices=VALVE_FLOW_LAWS,
+                           structural=True)] = "liquid",
         opening: Annotated[float, ParamSpec("Initial opening fraction (0 = "
                           "shut, 1 = full open); driven at runtime by the "
                           "`opening` signal port.")] = 1.0,
-        z_in=0.0,
-        z_out=0.0,
+        z_in: Annotated[float, ParamSpec("Elevation of the inlet face.",
+                       unit="m")] = 0.0,
+        z_out: Annotated[float, ParamSpec("Elevation of the outlet face.",
+                        unit="m")] = 0.0,
+        trim_exp: Annotated[float, ParamSpec(
+            "Inherent trim characteristic exponent n in Kv_eff = Kv*theta^n: "
+            "1 = linear (default), ~2-3 approximates a ball valve.",
+            structural=True)] = 1.0,
+        p_vap: Annotated[float, ParamSpec(
+            "Liquid vapor pressure at the operating temperature [Pa]; enables "
+            "the ISA liquid-choking (valve cavitation / flashing) clamp.  "
+            "None (default) = no choking.", unit="Pa",
+            relevant_when={"flow_law": "liquid"})] = None,
+        FL: Annotated[float, ParamSpec(
+            "Liquid pressure-recovery factor (ISA 75.01): ~0.9 full-bore "
+            "ball, ~0.85-0.9 globe.", relevant_when={"choked": True})] = 0.9,
+        FF: Annotated[float, ParamSpec(
+            "Liquid critical-pressure-ratio factor "
+            "(0.96 - 0.28*sqrt(p_vap/p_crit)).",
+            relevant_when={"choked": True})] = 0.96,
+        xT: Annotated[float, ParamSpec("Gas pressure-differential-ratio factor "
+                     "(~0.7 for many globe valves); sets the choke point.",
+                     unit="1", relevant_when={"flow_law": "gas"})] = 0.7,
+        gamma: Annotated[float, ParamSpec("Gas specific-heat ratio cp/cv.",
+                        unit="1", relevant_when={"flow_law": "gas"})] = 1.4,
         dp_eps: Annotated[float, ParamSpec("Pressure-drop regulariser keeping "
                          "the sign*sqrt(|dp|) flow law smooth through dp = 0.",
                          unit="Pa")] = 1.0,
+        p_eps: Annotated[float, ParamSpec("Smoothing scale [Pa] of the choke "
+                        "clamp and the upstream-pressure selection.",
+                        unit="Pa")] = 1.0,
         multiphase: Annotated[str, _SPEC_MULTIPHASE] = "single",
         heat_port: Annotated[bool, _SPEC_HEAT_PORT] = False,
         leaky: Annotated[bool, _SPEC_LEAKY] = False,
-        dynamic: Annotated[str, ParamSpec("Dynamic modelling level of the valve "
-                          "body cell: 'static' (quasi-steady throttle, the "
-                          "default) or a mass/energy-storing level "
-                          "('advective'/'compressible') for a valve body volume "
-                          "bounded by the throttle.  Non-static levels require "
-                          "the plain (non-choked) sqrt law; 'acoustic' is "
-                          "unsupported (a throttle has no per-face inertia).",
-                          choices=("static", "advective", "compressible"),
+        dynamic: Annotated[str, ParamSpec("Dynamic modelling level: 'static' "
+                          "(pure throttle, default); 'advective'/'compressible' "
+                          "(one body volume with mass / energy storage); "
+                          "'acoustic' (an inlet and an outlet cavity, half the "
+                          "body volume each, with the throttle between them -- "
+                          "robust next to acoustic pipes at any opening, fully "
+                          "closed included).  Every level takes every flow law.",
+                          choices=("static", "advective", "compressible",
+                                   "acoustic"),
                           structural=True)] = "static",
         L_body: Annotated[float, ParamSpec("Physical valve-body length that "
                          "sets the wetted area / holdup volume for the "
                          "thermal / permeation / storage closures (inert for a "
-                         "bare adiabatic valve).", unit="m")] = 1.0,
-        p_init: Annotated[float, ParamSpec("Initial body-cell pressure [Pa]; "
-                         "seeds the storage states (dynamic levels).",
+                         "bare static valve).", unit="m")] = 1.0,
+        p_init: Annotated[float, ParamSpec("Initial body pressure [Pa]; seeds "
+                         "the storage states (dynamic levels).",
                          unit="Pa")] = 101325.0,
     ):
+        flow_law = VALVE_FLOW_LAW_ALIASES.get(flow_law, flow_law)
+        if flow_law not in VALVE_FLOW_LAWS:
+            raise ValueError(f"ThrottleValve: flow_law must be one of "
+                             f"{VALVE_FLOW_LAWS}, got {flow_law!r}")
+        if flow_law == "gas" and p_vap is not None:
+            raise ValueError("ThrottleValve: p_vap (liquid choking) applies to "
+                             "flow_law='liquid' only; the gas law "
+                             "chokes through xT.")
+        self.trim_exp = float(trim_exp)
+        if self.trim_exp <= 0:
+            raise ValueError(
+                f"ThrottleValve: trim_exp must be > 0, got {trim_exp!r}")
         # Store the constructor scalars under their own names so the reflective
         # serializer can recover them (it maps each __init__ arg to a like-named
-        # attribute); `D` / `opening` are not otherwise kept by the base.
+        # attribute).
+        self.Kv = Kv
         self.D = D
+        self.flow_law = flow_law
         self.opening = opening
         self.dp_eps = dp_eps
+        self.p_eps = float(p_eps)
+        self.choked = p_vap is not None
+        self.FL = float(FL)
+        self.FF = float(FF)
+        self.xT = xT
+        self.gamma = gamma
         self.L_body = float(L_body)
-        # Dynamic single-volume behaviour reuses the valve law per staggered
-        # face; only the plain sqrt law composes correctly in series (choked /
-        # expansion-factor laws saturate and cannot be split), so guard early.
-        if dynamic != "static" and not self._dynamic_momentum_ok:
-            raise NotImplementedError(
-                f"{type(self).__name__}(dynamic={dynamic!r}): dynamic (mass-"
-                f"storing) valve-body levels are only supported for the plain "
-                f"non-choked sqrt law; this valve uses a choked / "
-                f"expansion-factor law that is valid at dynamic='static' only.")
-        # The `acoustic` level makes every face velocity a differential state
-        # (rho*L*dw/dt inertia); a throttle carries negligible fluid inertia, so
-        # its algebraic flow law would leave those der_w states unclosed.  The
-        # storing but inertia-free 'advective'/'compressible' levels are the
-        # supported single-volume-dynamics options.
-        if dynamic == "acoustic":
-            raise NotImplementedError(
-                f"{type(self).__name__}(dynamic='acoustic'): a lumped throttle "
-                f"has no per-face momentum inertia, so the acoustic level is "
-                f"unsupported; use 'compressible' (or 'advective') for "
-                f"valve-body single-volume dynamics, or 'static'.")
-        # A single finite-volume cell; the channel computes A = pi*D^2/4 and
-        # P = pi*D from the connecting diameter.  Friction is inert (the
-        # momentum hook is replaced by the valve flow law); heat is off unless
-        # a wall is attached (`heat_port=True`), in which case the base's
-        # convective closure carries it.  A nominal `L_body` and zero roughness
-        # are passed.  `multiphase="HEM"` makes the face/cell property closures
-        # dome-safe -- needed when the valve discharges a flashing (cavitating)
-        # liquid whose outlet state is two-phase.
+        # The SegmentedChannel base has its own `p_vap` constructor argument
+        # (pipe cavitation, default None) and assigns the attribute inside
+        # super().__init__ -- BEFORE declare_components() runs.  Keep the
+        # valve's value in a private slot that declare_components reads, and
+        # restore the public attribute afterwards for the serializer.
+        self._p_vap_valve = None if p_vap is None else float(p_vap)
+        # Face layout of the dynamic levels (see the class docstring):
+        #   acoustic                      two cavities, law on the middle face
+        #   advective/compressible, plain the law split over both faces
+        #   advective/compressible, other the law on the inlet face only
+        self._cavities = dynamic == "acoustic"
+        self._inlet_throttle = (dynamic in ("advective", "compressible")
+                                and not self._composable)
+        # A throttle has no fluid inertia: the acoustic level keeps its
+        # per-cell pressure storage but its faces stay algebraic.
+        self._algebraic_faces = self._cavities
         super().__init__(medium, D=D, L=self.L_body, epsilon=0.0, z_in=z_in,
-                         z_out=z_out, N=1, f_factor_func=self._no_friction,
+                         z_out=z_out, N=2 if self._cavities else 1,
+                         f_factor_func=self._no_friction,
                          q_inflow_func=(None if heat_port else self._no_heat),
                          multiphase=multiphase, heat_port=heat_port,
                          leaky=leaky, dynamic=dynamic, p_init=p_init)
+        self.p_vap = self._p_vap_valve
 
     @property
-    def _dynamic_momentum_ok(self) -> bool:
-        """True if this valve's flow law can be used per-face on the dynamic
-        levels (only the plain, non-choked sqrt law composes in series).
-        Overridden by subclasses that support it."""
-        return False
+    def _composable(self) -> bool:
+        """True if the law can be split over faces in series: only the plain
+        liquid sqrt law (linear in the coefficient); the gas expansion factor
+        and the liquid choke clamp saturate."""
+        return self.flow_law == "liquid" and not self.choked
 
     @staticmethod
     def _no_friction(Re, epsilon, Dh):
@@ -2976,173 +3109,86 @@ class Valve(SegmentedChannel):
 
     def declare_components(self):
         super().declare_components()
+        spec = merged_param_specs(type(self))
+
+        def par(name, value):
+            self.add_component(name, Parameter(value, **spec[name].param_kwargs()))
+
         # Opening setpoint driven through the signal port; regulariser for the
-        # sign*sqrt(|dp|) flow law.  Both are leaf symbols, so the valve's
-        # equation template stays instance-invariant / cache-safe.
+        # sign*sqrt(|dp|) flow law.  Leaf symbols, so the valve's equation
+        # template stays instance-invariant / cache-safe.
         self.add_component('opening', Variable(self.opening, "-"))
-        self.add_component('dp_eps', Parameter(self.dp_eps,
-                                               **merged_param_specs(type(self))['dp_eps'].param_kwargs()))
+        par('dp_eps', self.dp_eps)
+        par('Kv', self.Kv)
+        if self.flow_law == "gas":
+            par('xT', self.xT)
+            par('gamma', self.gamma)
+            par('p_eps', self.p_eps)
+        elif self.choked:
+            par('p_vap', self._p_vap_valve)
+            par('FL', self.FL)
+            par('FF', self.FF)
+            par('p_eps', self.p_eps)
         self.add_port('opening', RealSignal.as_input(
             self, self['opening'], name='opening'))
 
+    # -- momentum ----------------------------------------------------------- #
     def _momentum_eq(self, cell=None, *, p_in, p_out, rho_avg, m_dot_avg, **_):
         dp = p_in - p_out
-        theta = self['opening'].symbol
-        return m_dot_avg - self._valve_flow(dp, rho_avg, theta)
+        return m_dot_avg - self._valve_flow(dp, rho_avg, self['opening'].symbol)
 
     def _primitive_mom_residual(self, *, w, rho, mu, pL, pR, zL, zR, L_mom, Dh,
                                 der_w=None, w_prev=None, w_next=None, c_ref=None,
                                 j=None, N=None):
         """Per-face valve momentum closure for the dynamic levels.
 
-        The lumped valve law is placed on every staggered face, with its flow
-        coefficient scaled by ``sqrt(n_faces)`` so that the ``n_faces = N + 1``
-        identical faces in series (each seeing ~``dp/n_faces``) reproduce the
-        single lumped drop ``m_dot = valve_flow(dp)`` -- exact for the plain
-        sqrt law, which is linear in the coefficient.  The face flow ``M_j``
-        (closed by ``M_j = count*rho*A*w_j`` elsewhere) is driven directly, so
-        each face is non-singular even with zero wall friction."""
-        if not self._dynamic_momentum_ok:  # pragma: no cover - guarded in __init__
-            raise NotImplementedError(
-                f"{type(self).__name__}: dynamic valve momentum is unsupported "
-                f"for this (choked / expansion-factor) law; use "
-                f"dynamic='static'.")
+        The face flow ``M_j`` (closed by ``M_j = count*rho*A*w_j`` elsewhere)
+        is driven directly, so each face is non-singular with zero friction.
+        Open-connection faces equate the pressures on either side."""
         theta = self['opening'].symbol
-        dp = pL - pR
+        if self._cavities:
+            if j is None:                       # the throttle (interior face 1)
+                return self['M_1'].symbol - self._valve_flow(pL - pR, rho, theta)
+            return pL - pR                      # port face: open connection
+        if self._inlet_throttle:
+            if j == 0:
+                return self['M_0'].symbol - self._valve_flow(pL - pR, rho, theta)
+            return pL - pR                      # outlet face: open connection
+        # Plain liquid law on both faces, scaled by sqrt(n_faces) so the
+        # n_faces identical faces in series (each seeing ~dp/n_faces)
+        # reproduce the lumped drop -- exact for a law linear in Kv.
         n_faces = (N + 1) if N is not None else 1
-        m_face = sp.sqrt(sp.Integer(n_faces)) * self._valve_flow(dp, rho, theta)
+        m_face = sp.sqrt(sp.Integer(n_faces)) * self._valve_flow(pL - pR, rho, theta)
         return self[f'M_{j}'].symbol - m_face
 
-    def _valve_flow(self, dp, rho_avg, theta):  # pragma: no cover - abstract
-        raise NotImplementedError
+    def _warn_cell_peclet(self, w_ref=1.0):
+        """The cell-Peclet advice is for discretised pipes; a valve's cells
+        are its body volumes, not a resolution choice."""
+        return None
 
+    def _throttle_state(self):
+        """``(p_in, p_out, rho_in, rho_out)`` on either side of the throttle:
+        the port faces (static), port face and body cell (inlet throttle) or
+        the two cavities (acoustic)."""
+        if self._cavities:
+            return (self['pc_0'].symbol, self['pc_1'].symbol,
+                    self['rhoc_0'].symbol, self['rhoc_1'].symbol)
+        if self._inlet_throttle:
+            return (self['p_0'].symbol, self['pc_0'].symbol,
+                    self['rho_0'].symbol, self['rhoc_0'].symbol)
+        return (self['p_0'].symbol, self['p_1'].symbol,
+                self['rho_0'].symbol, self['rho_1'].symbol)
 
-class IncompressibleValve(Valve):
-    """Liquid / low-Mach valve sized by metric Kv.
-
-        m_dot = (theta^n * Kv / 36000) * sign(dp) * sqrt(rho * |dp_eff|)
-
-    where ``Kv`` is the metric flow coefficient (m^3/h of water at 1 bar),
-    ``theta`` the 0..1 opening and ``n = trim_exp`` the inherent trim
-    characteristic (1 = linear, the default; ~2-3 approximates a ball /
-    quick-closing segment valve, whose flow coefficient collapses in the
-    last part of the stroke -- important when replaying a measured valve
-    position for a water-hammer event).  Calibration: Kv=1, water
-    (rho=1000), dp=1 bar gives 0.2778 kg/s = 1 m^3/h.  Valid while
-    compressibility is negligible (``Delta p << p_1``); use
-    `CompressibleValve` for gases at large pressure ratio.
-
-    Optional LIQUID CHOKING / valve cavitation (ISA 75.01 / IEC 60534-2-1),
-    enabled by passing ``p_vap``: when the vena-contracta pressure reaches
-    the vapor pressure the flow saturates at
-
-        dp_eff = min(dp, dp_choked),   dp_choked = FL^2 * (p_up - FF*p_vap)
-
-    with ``FL`` the liquid pressure-recovery factor (~0.9 full-bore ball) and
-    ``FF`` the liquid critical-pressure-ratio factor
-    (``0.96 - 0.28*sqrt(p_vap/p_crit)``): the downstream pressure then no
-    longer influences the flow, which is the correct physics for a valve
-    discharging near/below the vapor pressure (flashing).  The upstream
-    density is used in the choked law (the downstream face may be a
-    two-phase mixture -- combine with ``multiphase="HEM"`` so the outlet
-    property closures are dome-safe).  The choke clamp and the upstream
-    selection use smooth min/max (`p_eps`), and the discontinuous
-    ``sign(dp)*sqrt(|dp|)`` is regularised as
-    ``dp / (dp^2 + dp_eps^2)^(1/4)``, so the Jacobian stays smooth through
-    ``dp = 0`` and the onset of choking.
-    """
-
-    UI_ICON = "valve.svg"
-    #: `choked` (p_vap given or not) and the baked trim exponent change the
-    #: emitted equation structure -> keep template-cache variants distinct.
-    _cache_key_flags = SegmentedChannel._cache_key_flags + (
-        "choked", "trim_exp")
-    #: `choked` is COMPUTED (True iff `p_vap` was given), not a constructor
-    #: arg, so its catalog-literal description lives here.
-    PARAMS = {"choked": ParamSpec(
-        "Computed flag: True when `p_vap` is given, i.e. the ISA "
-        "liquid-choking (valve cavitation / flashing) clamp is active in "
-        "the momentum equation.")}
-
-    def __init__(
-        self,
-        medium: CoolPropMedium,
-        Kv: Annotated[float, ParamSpec("Metric flow coefficient (m^3/h of "
-                     "water at 1 bar pressure drop).", unit="m^3/h",
-                     default=1.0)],
-        D, opening=1.0, z_in=0.0, z_out=0.0, dp_eps=1.0,
-        trim_exp: Annotated[float, ParamSpec(
-            "Inherent trim characteristic exponent n in Kv_eff = Kv*theta^n: "
-            "1 = linear (default), ~2-3 approximates a ball valve.",
-            structural=True)] = 1.0,
-        p_vap: Annotated[float, ParamSpec(
-            "Fluid vapor pressure at the operating temperature [Pa]; enables "
-            "the ISA liquid-choking (valve cavitation / flashing) clamp.  "
-            "None (default) = no choking.", unit="Pa")] = None,
-        FL: Annotated[float, ParamSpec(
-            "Liquid pressure-recovery factor (ISA 75.01): ~0.9 full-bore "
-            "ball, ~0.85-0.9 globe.", relevant_when={"choked": True})] = 0.9,
-        FF: Annotated[float, ParamSpec(
-            "Liquid critical-pressure-ratio factor "
-            "(0.96 - 0.28*sqrt(p_vap/p_crit)).",
-            relevant_when={"choked": True})] = 0.96,
-        p_eps: Annotated[float, ParamSpec(
-            "Smoothing scale [Pa] of the choke clamp and upstream-pressure "
-            "selection.", unit="Pa",
-            relevant_when={"choked": True})] = 1.0,
-        multiphase: str = "single",
-        heat_port: Annotated[bool, _SPEC_HEAT_PORT] = False,
-        leaky: Annotated[bool, _SPEC_LEAKY] = False,
-        dynamic: str = "static",
-        L_body: float = 1.0,
-        p_init: float = 101325.0,
-    ):
-        self.Kv = Kv
-        self.trim_exp = float(trim_exp)
-        if self.trim_exp <= 0:
-            raise ValueError(
-                f"IncompressibleValve: trim_exp must be > 0, got {trim_exp!r}")
-        self.choked = p_vap is not None
-        self.FL = float(FL)
-        self.FF = float(FF)
-        self.p_eps = float(p_eps)
-        # The SegmentedChannel base has its own `p_vap` constructor argument
-        # (pipe cavitation, default None) and assigns the attribute inside
-        # super().__init__ -- BEFORE declare_components() runs.  Keep the
-        # valve's value in a private slot that declare_components reads, and
-        # restore the public attribute afterwards for the serializer.
-        self._p_vap_valve = None if p_vap is None else float(p_vap)
-        super().__init__(medium, D, opening=opening, z_in=z_in, z_out=z_out,
-                         dp_eps=dp_eps, multiphase=multiphase,
-                         heat_port=heat_port, leaky=leaky, dynamic=dynamic,
-                         L_body=L_body, p_init=p_init)
-        self.p_vap = self._p_vap_valve
-
-    @property
-    def _dynamic_momentum_ok(self) -> bool:
-        # The plain sqrt law composes in series across the staggered faces; the
-        # ISA liquid-choking clamp saturates and does not, so it is static-only.
-        return not self.choked
-
-    def declare_components(self):
-        super().declare_components()
-        spec = merged_param_specs(type(self))
-        self.add_component('Kv', Parameter(self.Kv,
-                                           **spec['Kv'].param_kwargs()))
-        if self.choked:
-            self.add_component('p_vap', Parameter(
-                self._p_vap_valve, **spec['p_vap'].param_kwargs()))
-            self.add_component('FL', Parameter(
-                self.FL, **spec['FL'].param_kwargs()))
-            self.add_component('FF', Parameter(
-                self.FF, **spec['FF'].param_kwargs()))
-            self.add_component('p_eps', Parameter(
-                self.p_eps, **spec['p_eps'].param_kwargs()))
-
+    # -- flow laws ---------------------------------------------------------- #
     def _valve_flow(self, dp, rho_avg, theta):
+        th = theta if self.trim_exp == 1.0 else theta ** self.trim_exp
+        if self.flow_law == "gas":
+            return self._gas_flow(dp, th)
+        return self._liquid_flow(dp, rho_avg, th)
+
+    def _liquid_flow(self, dp, rho_avg, th):
         C = self['Kv'].symbol / 36000.0
         dp_eps = self['dp_eps'].symbol
-        th = theta if self.trim_exp == 1.0 else theta ** self.trim_exp
         if not self.choked:
             return (C * th * sp.sqrt(rho_avg)
                     * dp / (dp ** 2 + dp_eps ** 2) ** 0.25)
@@ -3151,16 +3197,11 @@ class IncompressibleValve(Valve):
         FF = self['FF'].symbol
         pv = self['p_vap'].symbol
         p_eps = self['p_eps'].symbol
-        p_in = self['p_0'].symbol
-        p_out = self['p_1'].symbol
-        rho_in = self['rho_0'].symbol
-        rho_out = self['rho_1'].symbol
-
-        # All smooth-max/min arguments here are PRESSURES (Pa), so `p_eps` (Pa)
-        # is the single blending scale (shared helper in `hydrogen.numerics`).
-        # Upstream pressure / (liquid) density picked smoothly by flow
-        # direction -- the downstream face may be a flashing two-phase
-        # mixture whose density must NOT enter the sizing law.
+        p_in, p_out, rho_in, rho_out = self._throttle_state()
+        # All smooth-max/min arguments are PRESSURES (Pa), so `p_eps` is the
+        # single blending scale.  Upstream pressure / (liquid) density picked
+        # smoothly by flow direction -- the downstream side may be a flashing
+        # two-phase mixture whose density must NOT enter the sizing law.
         s = dp / sp.sqrt(dp ** 2 + dp_eps ** 2)             # smooth sign(dp)
         frac = 0.5 * (1 + s)                                # ~1 fwd, ~0 rev
         p_up = smooth_max(p_in, p_out, p_eps)
@@ -3172,110 +3213,26 @@ class IncompressibleValve(Valve):
         return (C * th * sp.sqrt(rho_up)
                 * dp_used / (dp_used ** 2 + dp_eps ** 2) ** 0.25)
 
-
-class CompressibleValve(Valve):
-    """Gas valve sized by Kv with IEC 60534-2-1 compressibility (expansion
-    factor ``Y`` and choked flow).
-
-        m_dot  = sign(dp) * (theta*Kv/36000) * Y * sqrt(rho_up * dp_eff)
-        x      = |dp| / p_up                  (pressure-drop ratio)
-        Fgamma = gamma / 1.4
-        x_eff  = min(x, Fgamma*xT)            (choke clamp -> flow saturates)
-        Y      = 1 - x_eff / (3*Fgamma*xT)    (1 .. 2/3)
-        dp_eff = x_eff * p_up
-
-    ``xT`` is the valve's pressure-differential-ratio factor (~0.7 for many
-    globe valves) and ``gamma = cp/cv`` the gas specific-heat ratio.  Reduces
-    to the incompressible Kv law as ``x -> 0`` (``Y -> 1``).  Upstream
-    pressure / density and the choke clamp are selected with smooth min/max so
-    the residual stays differentiable through flow reversal and the onset of
-    choking.  ``p_eps`` sets the smoothing scale on pressures.
-    """
-
-    UI_ICON = "valve.svg"
-
-    def __init__(
-        self,
-        medium: CoolPropMedium,
-        Kv: Annotated[float, ParamSpec("Metric flow coefficient (m^3/h of "
-                     "water at 1 bar pressure drop).", unit="m^3/h",
-                     default=1.0)],
-        D: Annotated[float, ParamSpec("Connecting diameter setting the "
-                    "m_dot = rho*A*w flow area.", unit="m", default=0.01)],
-        xT: Annotated[float, ParamSpec("Pressure-differential-ratio factor "
-                     "(~0.7 for many globe valves); sets the choke point.",
-                     unit="1")] = 0.7,
-        gamma: Annotated[float, ParamSpec("Gas specific-heat ratio cp/cv.",
-                        unit="1")] = 1.4,
-        opening: Annotated[float, ParamSpec("Initial opening fraction (0 = "
-                          "shut, 1 = full open); driven at runtime by the "
-                          "`opening` signal port.")] = 1.0,
-        z_in: Annotated[float, ParamSpec("Elevation of the inlet face.",
-                       unit="m")] = 0.0,
-        z_out: Annotated[float, ParamSpec("Elevation of the outlet face.",
-                        unit="m")] = 0.0,
-        dp_eps: Annotated[float, ParamSpec("Pressure-drop regulariser keeping "
-                         "the sign*sqrt(|dp|) flow law smooth through dp = 0.",
-                         unit="Pa")] = 1.0,
-        p_eps: Annotated[float, ParamSpec("Smoothing scale on pressures for "
-                        "the smooth min/max upstream selection and choke "
-                        "clamp.", unit="Pa")] = 1.0,
-        heat_port: Annotated[bool, _SPEC_HEAT_PORT] = False,
-        leaky: Annotated[bool, _SPEC_LEAKY] = False,
-        L_body: float = 1.0,
-        p_init: float = 101325.0,
-    ):
-        self.Kv = Kv
-        self.xT = xT
-        self.gamma = gamma
-        self.p_eps = p_eps
-        # The gas expansion-factor / choke law saturates, so it has no
-        # series-composable per-face form: the compressible valve is
-        # `dynamic='static'` only (the base guards any other level).
-        super().__init__(medium, D, opening=opening, z_in=z_in, z_out=z_out,
-                         dp_eps=dp_eps, heat_port=heat_port, leaky=leaky,
-                         L_body=L_body, p_init=p_init)
-
-    def declare_components(self):
-        super().declare_components()
-        spec = merged_param_specs(type(self))
-        self.add_component('Kv', Parameter(self.Kv, **spec['Kv'].param_kwargs()))
-        self.add_component('xT', Parameter(self.xT, **spec['xT'].param_kwargs()))
-        self.add_component('gamma', Parameter(self.gamma, **spec['gamma'].param_kwargs()))
-        self.add_component('p_eps', Parameter(self.p_eps, **spec['p_eps'].param_kwargs()))
-
-    def _valve_flow(self, dp, rho_avg, theta):
+    def _gas_flow(self, dp, th):
         Kv = self['Kv'].symbol
         xT = self['xT'].symbol
         gamma = self['gamma'].symbol
         dp_eps = self['dp_eps'].symbol      # Pa: sqrt(|dp|) regulariser
         p_eps = self['p_eps'].symbol        # Pa: smooth max/min scale
-        # Single-cell channel: face 0 is the inlet, face 1 the outlet.
-        p_in = self['p_0'].symbol
-        p_out = self['p_1'].symbol
-        rho_in = self['rho_0'].symbol
-        rho_out = self['rho_1'].symbol
-
-        # All smooth-max/min arguments below are PRESSURES (Pa), so `p_eps`
-        # (Pa) is the only blending scale -- no dimensionless/dimensional mix.
-        # (shared helper in `hydrogen.numerics`).
+        p_in, p_out, rho_in, rho_out = self._throttle_state()
         s = dp / sp.sqrt(dp ** 2 + dp_eps ** 2)            # smooth sign(dp)
         frac = 0.5 * (1 + s)                                # ~1 fwd, ~0 rev
         p_up = smooth_max(p_in, p_out, p_eps)               # upstream pressure
         rho_up = frac * rho_in + (1 - frac) * rho_out       # upstream density
-        Fg = gamma / 1.4
-        x_choke = Fg * xT                                   # critical x
+        x_choke = gamma / 1.4 * xT                          # critical x
         dp_choke = x_choke * p_up                           # Pa, > 0
-
-        # Cap the (signed) pressure drop at +/- the choke value in Pascals,
-        # then take the always-real regularised sign*sqrt(|.|).  Because the
-        # cap and the sqrt are both in Pa, the radicand is never negative.
+        # Cap the signed drop at +/- the choke value in Pa, then take the
+        # always-real regularised sign*sqrt(|.|).
         dp_used = smooth_min(smooth_max(dp, -dp_choke, p_eps), dp_choke, p_eps)
         x_eff = sp.sqrt(dp_used ** 2 + dp_eps ** 2) / p_up  # |dp_used| / p_up
         Y = 1 - x_eff / (3 * x_choke)                       # 2/3 .. 1
         g = dp_used / (dp_used ** 2 + dp_eps ** 2) ** 0.25  # sign*sqrt(|dp_used|)
-        C = Kv / 36000.0
-        return C * theta * Y * sp.sqrt(rho_up) * g
+        return Kv / 36000.0 * th * Y * sp.sqrt(rho_up) * g
 
 
 class LocalResistance(SegmentedChannel):
@@ -3286,7 +3243,7 @@ class LocalResistance(SegmentedChannel):
         Δp   = K * rho * v**2 / 2,          v = m_dot / (rho * A),  A = pi*D**2/4
         m_dot = A * sign(Δp) * sqrt(2 * rho * |Δp| / K)     (regularised)
 
-    Built on `SegmentedChannel` (a single ``N = 1`` cell), like `Valve`, so it
+    Built on `SegmentedChannel` (a single ``N = 1`` cell), like `ThrottleValve`, so it
     reuses continuity, the adiabatic energy balance (an equal-area local loss is
     isenthalpic -- the correct throttling physics) and the face-property
     closures; only the momentum relation is swapped for the loss law, via the
@@ -3297,7 +3254,7 @@ class LocalResistance(SegmentedChannel):
     The coefficient is supplied by a `local_loss.LocalLossModel` value object
     (``FixedK`` / ``SuddenExpansion`` / ``SuddenContraction`` / ``LaminarTransitionK``
     / ...), so a UI offers a dropdown that auto-prompts for the chosen
-    correlation's parameters.  Unlike a `Valve`, there is no ``opening`` signal
+    correlation's parameters.  Unlike a `ThrottleValve`, there is no ``opening`` signal
     -- a local loss is passive.
 
     Velocity- / Reynolds-dependent ``K``
@@ -3615,20 +3572,45 @@ class Splitter(Model):
         medium: CoolPropMedium,
         K: Annotated[int, ParamSpec("Number of outlet branches.", unit="1",
                     default=2)],
+        V: Annotated[float | None, ParamSpec(
+            "Junction volume.  None (default): ideal splitter without storage. "
+            "A volume gives the junction mass and energy storage (states m, U; "
+            "a common pressure p and mixed enthalpy h) -- required when the "
+            "connected pipes carry inertia on their end faces (SegmentedChannel "
+            "dynamic='acoustic'): inertial branches cannot meet at a node "
+            "without volume.  Forward flow (inlet -> outlets) assumed for the "
+            "enthalpy carried by each stream.", unit="m^3",
+            structural=True)] = None,
+        p_init: Annotated[float, ParamSpec("Initial junction pressure (with V).",
+                         unit="Pa")] = 101325.0,
+        T_init: Annotated[float, ParamSpec("Initial junction temperature (with V).",
+                         unit="K")] = 293.15,
     ):
         self.medium = medium
         self.K = K
-        self._h_init = float(medium.eval_h_pT(101325.0, 293.15))
+        self.V = V
+        self.p_init = float(p_init)
+        self.T_init = float(T_init)
+        self._h_init = float(medium.eval_h_pT(self.p_init, self.T_init))
         super().__init__()
 
     def declare_components(self):
-        self.add_component('p_in', Variable(101325.0, "Pa"))
+        self.add_component('p_in', Variable(self.p_init, "Pa"))
         self.add_component('h_in', Variable(self._h_init, "J/kg"))
         self.add_component('m_dot_in', Variable(0.0, "kg/s"))
         for k in range(self.K):
-            self.add_component(f'p_out_{k}', Variable(101325.0, "Pa"))
+            self.add_component(f'p_out_{k}', Variable(self.p_init, "Pa"))
             self.add_component(f'h_out_{k}', Variable(self._h_init, "J/kg"))
             self.add_component(f'm_dot_out_{k}', Variable(0.0, "kg/s"))
+        if self.V is not None:
+            rho0 = float(self.medium.eval_rho_ph(self.p_init, self._h_init))
+            m0 = rho0 * float(self.V)
+            self.add_component('V_junction', Parameter(float(self.V), "m^3"))
+            self.add_component('m', DifferentialVariable(m0, "kg"))
+            self.add_component('U', DifferentialVariable(
+                m0 * self._h_init - self.p_init * float(self.V), "J"))
+            self.add_component('p', Variable(self.p_init, "Pa"))
+            self.add_component('h', Variable(self._h_init, "J/kg"))
         self.add_port('inlet', FluidPort_phm(
             self,
             channels={'p': self['p_in'], 'h': self['h_in'], 'm_dot': self['m_dot_in']},
@@ -3645,6 +3627,8 @@ class Splitter(Model):
             ))
 
     def declare_equations(self):
+        if self.V is not None:
+            return self._volume_equations()
         # The K pressure and K enthalpy equalities are pure variable-equality
         # constraints -- short-circuit them via union-find instead of building
         # 2K sympy Add nodes for the trivial reducer to chew through later.
@@ -3659,6 +3643,27 @@ class Splitter(Model):
         for k in range(self.K):
             m_sum = m_sum + self[f'm_dot_out_{k}'].symbol
         return [m_sum]
+
+    def _volume_equations(self):
+        """Junction with volume: one pressure p and mixed enthalpy h at every
+        port; mass and internal energy stored (``U = m*h - p*V``)."""
+        self.add_connection(self['p_in'], self['p'])
+        for k in range(self.K):
+            self.add_connection(self[f'p_out_{k}'], self['p'])
+            self.add_connection(self[f'h_out_{k}'], self['h'])
+        p, h = self['p'].symbol, self['h'].symbol
+        V = self['V_junction'].symbol
+        m_in = self['m_dot_in'].symbol
+        m_net = m_in
+        H_net = m_in * self['h_in'].symbol
+        for k in range(self.K):
+            mk = self[f'm_dot_out_{k}'].symbol          # < 0 in forward flow
+            m_net = m_net + mk
+            H_net = H_net + mk * h
+        return [self['der_m'].symbol - m_net,
+                self['der_U'].symbol - H_net,
+                self['m'].symbol - self.medium.rho_ph(p, h) * V,
+                self['U'].symbol - (self['m'].symbol * h - p * V)]
 
 
 class PressureSource(Model):

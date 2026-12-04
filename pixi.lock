@@ -213,6 +213,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyside6-6.12.0-py313hd9d88b3_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.13.18-hf47f18c_101_cp313.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/qhull-2020.2-haf43d43_6.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/qt6-charts-6.12.0-pl5321h57e6904_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/qt6-main-6.12.0-pl5321hdaf3798_3.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/rapidjson-1.1.0.post20250205-hee9eb32_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/rdma-core-66.0-h7b4f2e6_0.conda
@@ -3799,6 +3800,26 @@ packages:
     - qhull >=2020.2,<2020.3.0a0
   size: 559232
   timestamp: 1793908291696
+- conda: https://conda.anaconda.org/conda-forge/linux-64/qt6-charts-6.12.0-pl5321h57e6904_0.conda
+  sha256: f63bfff99943b89c8dc4c00072f23b803abc31e108e78c5fe9f0bd5089f8b949
+  md5: 0b9a36eeda796a61cf682eb64e1190bc
+  depends:
+  - qt6-main 6.12.0.*
+  - libstdcxx >=15
+  - libgcc >=15
+  - __glibc >=2.17,<3.0.a0
+  - libgl >=1.7.0,<2.0a0
+  - qt6-main >=6.12.0,<7.0a0
+  - libopengl >=1.7.0,<2.0a0
+  - libegl >=1.7.0,<2.0a0
+  license: GPL-3.0-only
+  license_family: GPL
+  purls: []
+  run_exports:
+    weak:
+    - qt6-charts >=6.12.0,<6.13.0a0
+  size: 1108667
+  timestamp: 1790836597213
 - conda: https://conda.anaconda.org/conda-forge/linux-64/qt6-main-6.12.0-pl5321hdaf3798_3.conda
   sha256: b1d1bb8e3ec39a53b393bf8c577f494ed27d90294425e9c38ed22b5173dea7d0
   md5: c22fc683766ee73a5e85427b349cbf6d

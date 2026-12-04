@@ -1,4 +1,4 @@
-"""Tests for the fluid control valves (`IncompressibleValve`, `CompressibleValve`).
+"""Tests for the fluid control valves (`flow.ThrottleValve`, liquid and gas laws, and the `assemblies.Valve`).
 
 Covers the Kv constitutive law (liquid), linear opening trim, signal-driven
 opening through the control domain, IEC choked gas flow, the unconnected
@@ -17,8 +17,7 @@ from hydrogen.components.control.control_components import Constant
 from hydrogen.components.materials import WallMaterial
 from hydrogen.components.thermofluid.assemblies import Valve, WallLayer
 from hydrogen.components.thermofluid.flow import (
-    CompressibleValve,
-    IncompressibleValve,
+    ThrottleValve,
     PressureOutlet,
     PressureSource,
 )
@@ -60,7 +59,7 @@ class _LiquidRig(Model):
     def declare_components(self):
         # Large boundary area -> negligible KE correction, near-fixed dp.
         self.add_component('src', PressureSource(_WATER, p_source=self._p_in, T_source=300.0, A=1e-2))
-        self.add_component('v', IncompressibleValve(_WATER, Kv=self._Kv, D=0.02))
+        self.add_component('v', ThrottleValve(_WATER, Kv=self._Kv, D=0.02))
         self.add_component('out', PressureOutlet(_WATER, p_ambient=self._p_out, T_ambient=300.0))
         self.add_component('cmd', Constant(k=self._opening))
 
@@ -119,7 +118,7 @@ class _ChokedLiquidRig(Model):
     def declare_components(self):
         self.add_component('src', PressureSource(
             _WATER, p_source=3e5, T_source=300.0, A=1e-2))
-        self.add_component('v', IncompressibleValve(
+        self.add_component('v', ThrottleValve(
             _WATER, Kv=10.0, D=0.02, p_vap=self._p_vap,
             trim_exp=self._trim_exp, FL=0.9, FF=0.96, p_eps=100.0,
             multiphase="HEM"))
@@ -181,7 +180,7 @@ class _GasRig(Model):
 
     def declare_components(self):
         self.add_component('src', PressureSource(_AIR, p_source=8e5, T_source=300.0, A=1e-2))
-        self.add_component('v', CompressibleValve(_AIR, Kv=5.0, D=0.02, xT=self._xT, gamma=1.4, p_eps=200.0))
+        self.add_component('v', ThrottleValve(_AIR, flow_law="gas", Kv=5.0, D=0.02, xT=self._xT, gamma=1.4, p_eps=200.0))
         self.add_component('out', PressureOutlet(_AIR, p_ambient=self._p_out, T_ambient=300.0))
         self.add_component('cmd', Constant(k=1.0))
 
@@ -222,7 +221,7 @@ def test_unconnected_opening_warns():
     class Rig(Model):
         def declare_components(self):
             self.add_component('src', PressureSource(_WATER, p_source=3e5, T_source=300.0, A=1e-2))
-            self.add_component('v', IncompressibleValve(_WATER, Kv=5.0, D=0.02))
+            self.add_component('v', ThrottleValve(_WATER, Kv=5.0, D=0.02))
             self.add_component('out', PressureOutlet(_WATER, p_ambient=2e5, T_ambient=300.0))
 
         def declare_equations(self):
@@ -244,7 +243,7 @@ def test_valve_serialization_round_trip():
     rig.declare_equations()  # wire so reflective dump captures connections
     d = to_dict(rig)
     vspec = d['components']['v']
-    assert vspec['type'] == 'hydrogen.thermofluid.IncompressibleValve'
+    assert vspec['type'] == 'hydrogen.thermofluid.ThrottleValve'
     assert vspec['params']['Kv'] == 12.5
     assert vspec['params']['D'] == 0.02
     rebuilt = from_dict(d)
@@ -268,20 +267,22 @@ def _solve_n(model, medium, dt, n):
 
 
 class _DynValveRig(Model):
-    """Bare (wall-less) incompressible valve at a chosen dynamic level, seeded
+    """Bare (wall-less) valve at a chosen dynamic level and flow law, seeded
     at the mid pressure so the body cell starts near its steady state."""
 
-    def __init__(self, dynamic, p_in=3e5, p_out=2e5):
+    def __init__(self, dynamic, p_in=3e5, p_out=2e5, **valve_kw):
         self._dynamic = dynamic
+        self._valve_kw = valve_kw
         self._p_in = p_in
         self._p_out = p_out
         super().__init__()
 
     def declare_components(self):
         self.add_component('src', PressureSource(_AIR, p_source=self._p_in, T_source=300.0, A=1e-2))
-        self.add_component('v', IncompressibleValve(
+        self.add_component('v', ThrottleValve(
             _AIR, Kv=10.0, D=0.02, opening=1.0, dynamic=self._dynamic,
-            L_body=0.05, p_init=0.5 * (self._p_in + self._p_out)))
+            L_body=0.05, p_init=0.5 * (self._p_in + self._p_out),
+            **self._valve_kw))
         self.add_component('out', PressureOutlet(_AIR, p_ambient=self._p_out, T_ambient=300.0))
         self.add_component('cmd', Constant(k=1.0))
 
@@ -311,21 +312,69 @@ def test_dynamic_valve_body_pressure_equilibrates():
     assert val('.v.p_1') < pc < val('.v.p_0')
 
 
-def test_acoustic_valve_rejected():
-    with pytest.raises(NotImplementedError, match="acoustic"):
-        IncompressibleValve(_WATER, Kv=5.0, D=0.02, dynamic="acoustic")
+def test_acoustic_valve_has_two_cavities():
+    # acoustic = inlet and outlet cavity around the throttle (test_valve_acoustic.py)
+    v = ThrottleValve(_WATER, Kv=5.0, D=0.02, dynamic="acoustic")
+    assert v.N == 2
 
 
-def test_choked_valve_rejects_dynamic():
-    with pytest.raises(NotImplementedError):
-        IncompressibleValve(_WATER, Kv=5.0, D=0.02, p_vap=3000.0,
-                            dynamic="compressible")
+_SATURATING_LAWS = {"gas": dict(flow_law="gas", xT=0.7, gamma=1.4,
+                                  p_eps=200.0),
+                    "choked_liquid": dict(p_vap=3000.0)}
+
+
+@pytest.mark.parametrize("dynamic,dt,n", [("advective", 1e-2, 60),
+                                          ("compressible", 1e-3, 300)])
+@pytest.mark.parametrize("law", sorted(_SATURATING_LAWS))
+def test_saturating_law_single_volume_matches_static(law, dynamic, dt, n):
+    """Laws that cannot be split over two faces (gas expansion factor, liquid
+    choking) take the single-volume levels with the throttle on the inlet face
+    and an open outlet face: same steady flow as the static valve, and the body
+    volume sits at the outlet pressure (downstream of the throttle)."""
+    kw = _SATURATING_LAWS[law]
+    stat = _solve_n(_DynValveRig("static", **kw), _AIR, 1.0, 1)('.v.m_dot_in')
+    val = _solve_n(_DynValveRig(dynamic, **kw), _AIR, dt, n)
+    assert val('.v.m_dot_in') == pytest.approx(stat, rel=1e-3)
+    assert val('.v.pc_0') == pytest.approx(val('.v.p_1'), rel=1e-6)
+
+
+@pytest.mark.parametrize("law", ["liquid", "gas"])
+@pytest.mark.parametrize("dynamic", ["static", "advective", "compressible", "acoustic"])
+def test_every_law_takes_every_level(law, dynamic):
+    """One valve class: both flow laws build at every dynamic level."""
+    v = ThrottleValve(_AIR, Kv=5.0, D=0.02, flow_law=law, dynamic=dynamic)
+    assert v.N == (2 if dynamic == "acoustic" else 1)
+    v.assign_symbols(top_level=True)
+    assert len(v.collect_equations()) > 0
+
+
+def test_gas_law_rejects_liquid_choking():
+    with pytest.raises(ValueError, match="p_vap"):
+        ThrottleValve(_AIR, Kv=5.0, D=0.02, flow_law="gas", p_vap=3000.0)
+
+
+@pytest.mark.parametrize("old,law", [("IncompressibleValve", "liquid"),
+                                     ("CompressibleValve", "gas")])
+def test_retired_valve_types_load_as_throttle_valve(old, law):
+    """Specs saved with the retired valve classes still load."""
+    rig = _LiquidRig(Kv=12.5, opening=0.7)
+    rig.declare_equations()
+    spec = to_dict(rig)
+    vspec = spec['components']['v']
+    vspec['type'] = f'hydrogen.thermofluid.{old}'
+    vspec['params'].pop('flow_law', None)
+    if law == "gas":
+        vspec['params'].pop('p_vap', None)
+    m = from_dict(spec)
+    assert type(m['v']).__name__ == "ThrottleValve"
+    assert m['v'].flow_law == law
+    assert m['v'].Kv == 12.5
 
 
 # --- Valve assembly: equivalent cylindrical wall (thermal + permeation) ------
 
 class _AssemblyRig(Model):
-    def __init__(self, layers, medium=_WATER, flow_law="incompressible",
+    def __init__(self, layers, medium=_WATER, flow_law="liquid",
                  outer_thermal="convective", p_in=3e5, p_out=2e5, dynamic="static"):
         self._layers = layers
         self._medium = medium
@@ -398,6 +447,21 @@ def test_valve_assembly_serialization_round_trip():
 
 def test_valve_assembly_compressible_flow_law():
     layers = [WallLayer(material=_STEEL, thickness=0.003)]
-    val = _solve_n(_AssemblyRig(layers, medium=_AIR, flow_law="compressible",
+    val = _solve_n(_AssemblyRig(layers, medium=_AIR, flow_law="gas",
                                 p_in=8e5, p_out=5e5), _AIR, 1.0, 1)
     assert val('.v.valve.m_dot_in') > 0.0
+
+
+@pytest.mark.parametrize("old,new", [("incompressible", "liquid"),
+                                     ("compressible", "gas")])
+def test_old_flow_law_names_still_load(old, new):
+    """Specs saved before the rename ("incompressible" / "compressible") load
+    with the new names, for the flow valve and the assembly."""
+    from hydrogen.serialization.registry import upgrade_legacy_types
+    assert ThrottleValve(_AIR, Kv=5.0, D=0.02, flow_law=old).flow_law == new
+    assert Valve(_AIR, D=0.02, Kv=5.0, flow_law=old).flow_law == new
+    spec = {"components": {"v": {"type": "hydrogen.thermofluid.Valve",
+                                 "params": {"flow_law": old, "Kv": 5.0}}}}
+    up = upgrade_legacy_types(spec)
+    assert up["components"]["v"]["params"]["flow_law"] == new
+    assert spec["components"]["v"]["params"]["flow_law"] == old   # input untouched

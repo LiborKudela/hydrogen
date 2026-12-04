@@ -82,7 +82,7 @@ Remaining follow-ups:
 1. `p_vap` is one constant per channel (fine for isothermal hammer events);
    a heated channel would want `p_sat(hc_i)` per cell -- needs a symbolic
    saturation-pressure function with derivatives from the medium.
-2. `IncompressibleValve` at `theta -> 0` exactly (zero-flow enthalpy row
+2. `ThrottleValve` at `theta -> 0` exactly (zero-flow enthalpy row
    degenerates; the DLR benchmark data keeps a 1e-3 leak floor as a
    workaround).
 3. CoolProp tabular backends broken for subcooled LN2 (BICUBIC: invalid ph

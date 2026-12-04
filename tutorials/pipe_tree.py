@@ -52,12 +52,76 @@ if str(_PROJECT_ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from hydrogen import CoolPropMedium, Model, plot_results  # noqa: E402
+from hydrogen.components.thermofluid.assemblies import Pipe  # noqa: E402
 from hydrogen.components.thermofluid.flow import (  # noqa: E402
     PressureOutlet,
     PressureSource,
     Splitter,
     StraightPipe,
 )
+
+
+#: pipe models the tree can be built from: the legacy straight engine and
+#: every dynamic level of the segmented engine
+DYNAMIC_MODES = ("straight", "static", "advective", "compressible", "acoustic")
+
+
+def iter_branches(system):
+    """``(BranchNode, depth)`` for every pipe of the tree, root first."""
+    stack = [(system['tree'], 0)]
+    while stack:
+        node, d = stack.pop()
+        yield node, d
+        for k in range(node.K if node.depth_remaining > 0 else 0):
+            stack.append((node[f'child_{k}'], d + 1))
+
+
+def seed_flows(system, m_dot_total):
+    """Warm-start every pipe with its share of ``m_dot_total`` (a depth-d pipe
+    carries ``m_dot / K**d``).  Segmented pipes get a full consistent flowing
+    state (`SegmentedChannel.seed_state`): pressure falling linearly along
+    each source-to-leaf path, source temperature, matching face velocities."""
+    n_levels = system.N + 1
+    dp = (system.P_source - system.P_outlet) / n_levels
+    for node, d in iter_branches(system):
+        share = m_dot_total / (system.K ** d)
+        pipe = node['pipe']
+        if system.dynamic != "straight":
+            pipe['pipe'].seed_state(system.P_source - d * dp, system.P_source - (d + 1) * dp,
+                                    system.T_source, share)
+            sp = node.components.get('splitter')
+            if sp is not None and getattr(sp, 'V', None) is not None:
+                pj = system.P_source - (d + 1) * dp
+                hj = float(system.medium.eval_h_pT(pj, system.T_source))
+                mj = float(system.medium.eval_rho_ph(pj, hj)) * sp.V
+                for name, val in (('p', pj), ('h', hj), ('m', mj), ('U', mj * hj - pj * sp.V)):
+                    sp[name].value = val
+            continue
+        for port, sgn in (('inlet', 1.0), ('outlet', -1.0)):
+            pt = pipe.ports[port]
+            if 'm_dot' in pt.channels:
+                pt.channels['m_dot'].value = (sgn if pt.flow_orientation == 'in' else -sgn) * share
+    if system.dynamic == "straight":
+        # legacy name-based seeding (also the splitter outlets), kept so the
+        # straight-engine answers stay bit-for-bit unchanged
+        for var in system.active_vars_references:
+            full = getattr(var, "full_name", "")
+            if (full.endswith(".m_dot_in") or full.endswith(".m_dot_out")
+                    or ".m_dot_out_" in full):
+                var.value = m_dot_total / (system.K ** full.count(".child_"))
+
+
+def leaf_outlet_flows(system):
+    """Leaf-pipe outlet mass flows at the latest recorded state."""
+    names = list(system.record["vars_names"])
+    index = {n: i for i, n in enumerate(names)}
+    state = np.asarray(system.record["state"][-1])
+    out = []
+    for node, d in iter_branches(system):
+        if node.depth_remaining == 0:
+            var = node['pipe'].ports['outlet'].channels['m_dot']
+            out.append(float(state[index[var.full_name]]))
+    return out
 
 
 class BranchNode(Model):
@@ -70,8 +134,12 @@ class BranchNode(Model):
     the upstream component (a `Splitter` outlet, or the root `PressureSource`).
     """
 
-    def __init__(self, medium, depth_remaining, K, M, L, D, epsilon, p_outlet, T_outlet):
+    def __init__(self, medium, depth_remaining, K, M, L, D, epsilon, p_outlet, T_outlet,
+                 dynamic="straight", p_init=101325.0, T_init=293.15):
         self.medium = medium
+        self.dynamic = dynamic
+        self.p_init = p_init
+        self.T_init = T_init
         self.depth_remaining = depth_remaining
         self.K = K
         self.M = M
@@ -83,21 +151,33 @@ class BranchNode(Model):
         super().__init__()
 
     def declare_components(self):
-        A_pipe = np.pi * self.D ** 2 / 4
-        self.add_component('pipe', StraightPipe(
-            self.medium, self.D, self.L, self.epsilon,
-            z_in=0.0, z_out=0.0, n_segments=self.M, adiabatic=True,
-        ))
+        if self.dynamic == "straight":
+            self.add_component('pipe', StraightPipe(
+                self.medium, self.D, self.L, self.epsilon,
+                z_in=0.0, z_out=0.0, n_segments=self.M, adiabatic=True,
+            ))
+        else:
+            # segmented engine: one SegmentedChannel per pipe at the chosen
+            # dynamic level (bare adiabatic pipe, no wall layers)
+            self.add_component('pipe', Pipe(
+                self.medium, self.D, self.L, self.epsilon, 0.0, 0.0, self.M, [],
+                outer_thermal="adiabatic", channel_engine="segmented",
+                dynamic=self.dynamic, p_init=self.p_init, T_wall_init=self.T_init,
+            ))
         if self.depth_remaining > 0:
-            # With `m_dot` on ports the splitter is geometry-free -- it just
-            # asserts `m_dot_in == sum_k m_dot_out_k`.  Areas, if any, live on
-            # the adjacent pipes / outlets.
-            self.add_component('splitter', Splitter(self.medium, self.K))
+            # dynamic="acoustic": the pipes' end faces carry inertia, and K+1
+            # inertial branches cannot meet at a node WITHOUT volume (their
+            # face flows would all be states tied by one algebraic mass balance
+            # -- a higher-index DAE).  The branch point gets the volume of one
+            # pipe cell (a fitting).  Other levels: the ideal splitter.
+            V = np.pi * self.D ** 2 / 4 * self.L / self.M if self.dynamic == "acoustic" else None
+            self.add_component('splitter', Splitter(
+                self.medium, self.K, V=V, p_init=self.p_init, T_init=self.T_init))
             for k in range(self.K):
                 self.add_component(f'child_{k}', BranchNode(
                     self.medium, self.depth_remaining - 1,
                     self.K, self.M, self.L, self.D, self.epsilon,
-                    self.p_outlet, self.T_outlet,
+                    self.p_outlet, self.T_outlet, self.dynamic, self.p_init, self.T_init,
                 ))
         else:
             self.add_component('outlet', PressureOutlet(self.medium, self.p_outlet, self.T_outlet))
@@ -145,7 +225,14 @@ class TreeSystem(Model):
         T_source: float = 293.15,
         P_outlet: float = 1.013e5,
         T_outlet: float = 293.15,
+        dynamic: str = "straight",
     ):
+        """``dynamic``: ``"straight"`` (legacy `StraightPipe` chain, static) or
+        a segmented-engine level of `Pipe` -- ``"static"``, ``"advective"``,
+        ``"compressible"``, ``"acoustic"``."""
+        if dynamic not in DYNAMIC_MODES:
+            raise ValueError(f"dynamic must be one of {DYNAMIC_MODES}, got {dynamic!r}")
+        self.dynamic = dynamic
         self.medium = medium
         self.N = N
         self.K = K
@@ -182,7 +269,8 @@ class TreeSystem(Model):
         ))
         self.add_component('tree', BranchNode(
             self.medium, self.N, self.K, self.M, self.L, self.D, self.epsilon,
-            self.P_outlet, self.T_outlet,
+            self.P_outlet, self.T_outlet, self.dynamic,
+            0.5 * (self.P_source + self.P_outlet), self.T_source,
         ))
 
     def declare_equations(self):

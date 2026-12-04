@@ -508,6 +508,83 @@ def _template_rows(f, use_vec, idx_mat, vals_arr, n_outputs):
             rows[:, col] = f(*vals_arr[idx_mat[:, col]])
     return rows
 
+def _table_fetcher(groups):
+    """``fetch() -> (x0, y0, A0, lim0, x1, ...)``: the CURRENT arrays of each
+    table a compiled template reads (re-read on every call, so a grown table
+    is picked up without recompiling)."""
+    pairs = [(med, prop) for med, prop, _syms in groups]
+
+    def fetch():
+        out = ()
+        for med, prop in pairs:
+            out += med.numba_table(prop)
+        return out
+    return fetch
+
+
+def _with_tables(jit, fetch):
+    """A compiled template called like its numpy twin (placeholder arrays
+    only): appends the tables' current arrays."""
+    def template(*args):
+        return jit(*args, *fetch())
+    template._hydrogen_numba_jit = jit
+    return template
+
+
+def _numba_compile_cached(fn, kernel, nb):
+    """``njit`` a lambdified template with numba's on-disk cache.  numba
+    caches only functions defined in a real source file, so the generated
+    source goes to ``<lambda cache>/numba/`` (named by its hash, together
+    with the table kernel's source so a kernel change invalidates it) and is
+    imported from there.  Falls back to an uncached ``njit`` when the source
+    cannot be written as a module."""
+    import builtins
+    import hashlib
+    import importlib.util
+    import sys
+    from . import tabulated as _tab
+    src = inspect.getsource(fn)
+    head = ["import numpy", "from hydrogen.tabulated import numba_table_kernel as _k",
+            "_K = _k()"]
+    ok = True
+    for name in sorted(set(fn.__code__.co_names)):
+        val = fn.__globals__.get(name, None)
+        if val is kernel:
+            head.append(f"{name} = _K")
+        elif name == "numpy" or hasattr(builtins, name) and name not in fn.__globals__:
+            continue
+        elif getattr(np, name, None) is val and val is not None:
+            head.append(f"from numpy import {name}")
+        else:
+            ok = False
+            break
+    base = lambda_cache_default_dir()
+    if not ok or base is None:
+        return nb.njit(cache=False, nogil=True)(fn)
+    text = "\n".join(head) + "\n\n\n" + src
+    digest = hashlib.sha1((text + inspect.getsource(_tab._tab_kernel_py)
+                           + nb.__version__).encode()).hexdigest()[:20]
+    folder = os.path.join(str(base), "numba")
+    path = os.path.join(folder, f"tmpl_{digest}.py")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        if not os.path.exists(path):              # never rewrite: numba keys on mtime
+            tmp = f"{path}.tmp{os.getpid()}"
+            with open(tmp, "w") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        modname = f"_hydrogen_numba_tmpl_{digest}"
+        mod = sys.modules.get(modname)
+        if mod is None:
+            spec = importlib.util.spec_from_file_location(modname, path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            sys.modules[modname] = mod
+        return nb.njit(cache=True, nogil=True)(getattr(mod, fn.__name__))
+    except Exception:                              # noqa: BLE001 - best effort
+        return nb.njit(cache=False, nogil=True)(fn)
+
+
 class Model:
     # Shared symbols used by every Model/Variable instance.  Previously each
     # `Variable.__init__` re-allocated a fresh triple, which for a system with
@@ -2253,7 +2330,10 @@ class Model:
         Pivot heuristic: among the linear eq's Variables, pick the one that
         appears in the FEWEST other equations (linear or nonlinear).  This
         keeps the substitution from blowing up the AST size of equations it
-        gets pushed into.
+        gets pushed into.  A pivot whose solved form references more than
+        ``HYDROGEN_LB_MAX_TERMS`` (default 8) symbols is not eliminated at
+        all: substituting a long sum into every equation that uses the pivot
+        makes huge templates (minutes of lambdify).
 
         Multiple candidates in the same pass: pivots are applied
         SEQUENTIALLY, with each new substitution xreplace'd into the
@@ -2369,6 +2449,14 @@ class Model:
                     continue
                 rest = rest - c * s
             sol = rest / cp
+            # Growth guard: a pivot whose solved form references many symbols
+            # would copy that whole sum into every equation using the pivot
+            # (e.g. a pipe's face-pressure chain anchored to the mean of all
+            # cell pressures turned into 200-term expressions, and lambdify of
+            # those templates took minutes).  Keep such equations in the
+            # system instead -- a few more unknowns, small equations.
+            if len(sol.free_symbols) > int(os.environ.get("HYDROGEN_LB_MAX_TERMS", "8")):
+                continue
 
             # Guard (prev-step mirror): skip substitutions whose RHS references
             # a time-varying parameter -- it can't be carried to the previous
@@ -2746,6 +2834,7 @@ class Model:
         connections = self.collect_connections()
         _timings.append(("collect_connections", time.time() - _t0_collect_conn, []))
         merged_atols = {}
+        merged_bounds = {}
         if connections:
             uf_start = time.time()
             uf_parent = {}
@@ -2865,6 +2954,17 @@ class Model:
                     prev_atol = merged_atols.get(rep)
                     merged_atols[rep] = (v_s.atol if prev_atol is None
                                          else min(prev_atol, v_s.atol))
+                # Bounds likewise: the representative keeps the intersection
+                # (`s = -rep` turns a lower bound of `s` into an upper one).
+                if v_s is not None and (getattr(v_s, "min", None) is not None
+                                        or getattr(v_s, "max", None) is not None):
+                    lo, hi = v_s.min, v_s.max
+                    if sign_to_rep != +1:
+                        lo, hi = (None if hi is None else -hi), (None if lo is None else -lo)
+                    plo, phi = merged_bounds.get(rep, (None, None))
+                    merged_bounds[rep] = (
+                        lo if plo is None else (plo if lo is None else max(plo, lo)),
+                        hi if phi is None else (phi if hi is None else min(phi, hi)))
                 # `s -> sign_to_rep * rep`.  sympy's xreplace handles the
                 # `-rep` case via a `Mul(-1, rep)` rewrite, so downstream
                 # consumers (trivial reducer, dedup pass, lambdify) need no
@@ -3425,6 +3525,7 @@ class Model:
         self._jac_out = np.asarray(plan_jac_out, dtype=np.int64)
         self._jac_nnz = len(plan_jac_rows)
         self._template_lambdas = template_lambdas
+        self._template_lambdas_numpy = None     # set by the numba JIT
 
         # Structural pattern caching for the per-Newton-iter sparse solve.
         # `precompute_csc_pattern` returns the COO->CSC permutation +
@@ -3632,6 +3733,7 @@ class Model:
         self.active_vars_references = [var for var in self.raw_vars_references
                                        if var.symbol in _improved_var_set]
         self._merged_atols = merged_atols
+        self._setup_var_bounds(merged_bounds)
         _timings.append(("active vars references", time.time() - _t0_active, []))
 
         # Per-variable scale vector for the Newton convergence metric.
@@ -3822,15 +3924,18 @@ class Model:
     def _numba_jit_templates(self, prep_per_template, aditional_modules, cse):
         """Compile the vectorised equation templates in numba nopython mode.
 
-        For each vectorised template, re-lambdify with `NumbaFriendlyPrinter`
+        Each vectorised template is re-lambdified with `NumbaFriendlyPrinter`
         (nested ``minimum``/``maximum``/``where`` instead of ``reduce`` /
-        ``select``) against the medium callbacks' ``@njit`` twins, wrap in
-        ``numba.njit`` and compile eagerly on dummy arrays.  Successful
-        templates replace their numpy lambda in `self._template_lambdas`;
-        anything else (no njit twin available, numba typing failure) keeps
-        the numpy path.  Purely a runtime optimisation -- values are
-        identical (the printer rewrites are exact and the twins mirror the
-        numpy table evaluation).
+        ``select``).  Property calls of a table medium (callbacks carrying
+        ``_hydrogen_numba_table = (medium, prop, comp)``) become calls of the
+        compiled `tabulated._tab_kernel` with the table's arrays as extra
+        ARGUMENTS of the template, fetched from the medium at every call: an
+        extendable table can grow without recompiling.  The generated source
+        is written to the lambda cache directory and compiled with numba's
+        disk cache, so a template is compiled once per machine, not per
+        instantiate.  Anything else (a property callback without a table, a
+        numba typing failure) keeps the numpy path.  The numpy lambdas stay
+        available (`_template_lambdas_numpy`) for the growth probe.
         """
         try:
             import numba as _nb
@@ -3838,11 +3943,10 @@ class Model:
             print("  [numba requested but not installed; keeping numpy path]")
             return
         from .numerics import NumbaFriendlyPrinter, lambdify_compat
+        from .tabulated import numba_table_kernel
+        kernel = numba_table_kernel()
 
         t0 = time.time()
-        # Mirror the printer settings sympy's lambdify uses internally;
-        # `allow_unknown_functions` makes the medium callbacks (`Water_rho_ph`
-        # etc.) print as plain calls resolved from the injected modules.
         printer = NumbaFriendlyPrinter({
             "fully_qualified_modules": False, "inline": True,
             "allow_unknown_functions": True,
@@ -3852,60 +3956,72 @@ class Model:
             if isinstance(m, dict):
                 medium_fns.update({k: v for k, v in m.items() if callable(v)})
 
-        n_ok = 0
+        self._template_lambdas_numpy = list(self._template_lambdas)
+        n_ok = n_cached = 0
         skipped = []
         for tid, use_vec in enumerate(self._vec_template_use):
             if not use_vec:
                 continue
             prep = prep_per_template[tid]
-            # Scan the WHOLE lambdified block (residual + Jacobian rows):
-            # differentiating a property call introduces new function names
-            # (`Water_T_ph` -> `Water_dT_ph_dp`) that only appear in the
-            # derivative rows.
-            needed = {type(f).__name__
-                      for expr in prep["block"]
-                      for f in expr.atoms(sp.Function)}
-            needed_medium = needed & set(medium_fns)
-            twins = {}
+            # the WHOLE block (residual + Jacobian rows): differentiating a
+            # property call introduces new names (`Water_T_ph` ->
+            # `Water_dT_ph_dp`) that only appear in the derivative rows
+            calls = {f for expr in prep["block"] for f in expr.atoms(sp.Function)
+                     if type(f).__name__ in medium_fns}
+            tables = {}                 # (id(medium), prop) -> (medium, prop, symbols)
+            sub = {}
             missing = None
-            for name in needed_medium:
-                fn_m = medium_fns[name]
-                twin = getattr(fn_m, "_hydrogen_numba", None)
-                build = getattr(fn_m, "_hydrogen_numba_build", None)
-                if twin is None and build is not None:   # lazy (TabulatedMedium)
-                    build()
-                    twin = getattr(fn_m, "_hydrogen_numba", None)
-                if twin is None:
-                    missing = name
+            for call in sorted(calls, key=str):
+                name = type(call).__name__
+                spec = getattr(medium_fns[name], "_hydrogen_numba_table", None)
+                if spec is None or kernel is None:
+                    missing = f"{name} has no numba table"
                     break
-                twins[name] = twin
+                med, prop, comp = spec
+                if med.numba_table(prop) is None:
+                    missing = f"{name}: {type(med).__name__} has no numba form (dome window?)"
+                    break
+                key = (id(med), prop)
+                if key not in tables:
+                    g = len(tables)
+                    tables[key] = (med, prop, sp.symbols(
+                        f"_tab{g}_x _tab{g}_y _tab{g}_A _tab{g}_lim"))
+                sub[call] = sp.Function(name)(*call.args, *tables[key][2],
+                                              sp.Integer(comp))
             if missing is not None:
-                skipped.append((prep["label"], f"no njit twin: {missing}"))
+                skipped.append((prep["label"], missing))
                 continue
+            block = tuple(expr.xreplace(sub) for expr in prep["block"]) if sub \
+                else tuple(prep["block"])
+            groups = list(tables.values())
+            extra_syms = [sym for _m, _p, syms in groups for sym in syms]
             try:
                 fn = lambdify_compat(
-                    prep["args_mat"], tuple(prep["block"]),
-                    modules=[twins, "numpy"], cse=cse, docstring_limit=-1,
-                    printer=printer,
-                )
-                jit = _nb.njit(cache=False, nogil=True)(fn)
+                    list(prep["args_mat"]) + extra_syms, block,
+                    modules=[{type(c).__name__: kernel for c in calls}, "numpy"],
+                    cse=cse, docstring_limit=-1, printer=printer)
+                jit = _numba_compile_cached(fn, kernel, _nb)
+                fetch = _table_fetcher(groups)
                 dummy = [np.full(2, 1.05) for _ in range(prep["n_ph"])]
                 with np.errstate(all="ignore"):
-                    jit(*dummy)                       # eager compile
+                    jit(*dummy, *fetch())             # eager compile / cache load
+                from_disk = sum(getattr(getattr(jit, "stats", None),
+                                        "cache_hits", {}).values()) > 0
             except Exception as exc:                  # typing/lowering error
-                skipped.append(
-                    (prep["label"], f"{type(exc).__name__}: {exc}"))
+                skipped.append((prep["label"], f"{type(exc).__name__}: {exc}"))
                 continue
-            self._template_lambdas[tid] = jit
+            self._template_lambdas[tid] = _with_tables(jit, fetch) if groups else jit
             n_ok += 1
+            n_cached += bool(from_disk)
         n_vec = sum(self._vec_template_use)
         print(f"  [numba: {n_ok}/{n_vec} vectorised templates jitted in "
-              f"{time.time() - t0:.1f} s"
+              f"{time.time() - t0:.1f} s ({n_cached} from the disk cache)"
               + (f"; {len(skipped)} kept numpy path" if skipped else "")
               + "]")
         for label, why in skipped:
             print(f"    - {label}: {str(why)[:160]}")
-        self._numba_template_stats = {"jitted": n_ok, "skipped": skipped}
+        self._numba_template_stats = {"jitted": n_ok, "cached": n_cached,
+                                      "skipped": skipped}
 
     #: plain (picklable) attributes of an instantiated system, sent from rank
     #: 0 to the other ranks by the instantiate broadcast
@@ -4364,6 +4480,63 @@ class Model:
 
     # --- evaluation / Newton solve / time stepping -----------------------------------
 
+    def _extendable_media(self):
+        """The distinct media of this model that can grow their tables
+        (``extend=True`` `TabulatedMedium`); cached per instantiate."""
+        key = id(getattr(self, "lambdified_eqs", None))
+        cached = getattr(self, "_grow_media_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        found, seen = [], set()
+
+        def walk(model):
+            for c in model.components.values():
+                if not isinstance(c, Model):
+                    continue
+                med = getattr(c, "medium", None)
+                if (med is not None and id(med) not in seen
+                        and getattr(med, "extend", False)
+                        and hasattr(med, "grow_to")):
+                    seen.add(id(med))
+                    found.append(med)
+                walk(c)
+
+        walk(self)
+        self._grow_media_cache = (key, found)
+        return found
+
+    def _grow_media(self) -> bool:
+        """Let extendable property tables cover the current (accepted) state:
+        one residual evaluation with the media in probe mode records the
+        (p, h) box each medium is asked for, then each grows to it.  Returns
+        True if any table changed."""
+        media = self._extendable_media()
+        if not media or getattr(self, "lambdified_eqs", None) is None:
+            return False
+        # The probe records the states inside the media's Python evaluators:
+        # evaluate through the numpy templates (numba-compiled ones read the
+        # tables directly) and bypass the residual cache.
+        compiled = self._template_lambdas
+        numpy_lambdas = getattr(self, "_template_lambdas_numpy", None)
+        for med in media:
+            med.begin_probe()
+        try:
+            if numpy_lambdas is not None:
+                self._template_lambdas = numpy_lambdas
+            cache = getattr(self, "_eval_cache", None)
+            if cache is not None:
+                cache["key"] = None
+            self.lambdified_eqs(*self.values)
+        except Exception:                      # noqa: BLE001 - probing only
+            pass
+        finally:
+            self._template_lambdas = compiled
+            if getattr(self, "_eval_cache", None) is not None:
+                self._eval_cache["key"] = None
+            boxes = [med.end_probe() for med in media]
+        grew = [med.grow_to(box) for med, box in zip(media, boxes)]
+        return any(grew)
+
     def eval_residuals(self, vars):
         self.set_vars_values(vars)
         return self.lambdified_eqs(*self.values)
@@ -4811,7 +4984,7 @@ class Model:
 
     @line_profiler.profile
     def initialise(self, n=1, relaxation=1.0, tol=1e-6, max_iter=100,
-                   line_search=False, steady=False, steady_dt=1e6):
+                   line_search=False, steady=False, steady_dt=1e6, init_dt=1e-6):
         """Set the system to a Newton-consistent state at t = 0.
 
         For weakly-coupled or smoothly-conditioned problems the default
@@ -4837,6 +5010,11 @@ class Model:
         the clock held at t = 0 (Inputs keep their t=0 values), after which
         every surviving derivative is ~0 and the states sit on the steady
         solution.
+
+        If the ``dt = 0`` solve fails, it is retried once from the start
+        values as one implicit-Euler step of ``init_dt`` (default 1e-6 s) with
+        the clock held at 0 (see the comment in the code); the fallback is
+        recorded in ``self._init_note``.  ``init_dt=0`` disables it.
         """
         self.set_t_values([0.0, 0.0, 0.0])
         self._ext_call("_ext_reset")
@@ -4845,8 +5023,49 @@ class Model:
         self.set_vars_values(init_values)
         self.set_prev_vars_values(init_values)
         self.set_param_values(init_params)
-        self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
-                          line_search=line_search)
+        self._init_note = None
+        try:
+            self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
+                              line_search=line_search)
+            ok = np.isfinite(self._last_solve_error_norm) and \
+                self._last_solve_error_norm <= tol
+        except Exception:  # noqa: BLE001 -- retried below
+            ok = False
+        # FEM blocks keep their own t = 0 handling (a nested block reports no
+        # 1-D convergence there by design, and a step would advance its fields)
+        if not ok and init_dt and not getattr(self, "_ext_blocks_list", ()):
+            # The dt = 0 solve pins every state and frees its rate.  When a
+            # state is also fixed algebraically -- an acoustic pipe's inertial
+            # end face against a closed valve or a volumeless splitter -- the
+            # rate and the joint pressure are then both free: singular.  One
+            # tiny implicit-Euler step (clock held at t = 0) ties the rates
+            # back to the states; the states move by ~init_dt * rate.
+            dt0_err = self._last_solve_error_norm
+            self.set_vars_values(init_values)
+            self.set_prev_vars_values(init_values)
+            self.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)   # implicit Euler
+            self.set_dt(init_dt)
+            self.set_t(0.0)
+            self.set_t_prev(0.0)
+            self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
+                              line_search=line_search)
+            self.set_scheme_coeffs(*_CN_COEFFS)
+            self.set_t_values([0.0, 0.0, 0.0])
+            self._init_note = (
+                f"initialise: the t = 0 consistency solve did not converge "
+                f"(error {dt0_err:.3g}); used one implicit step of {init_dt:g} s "
+                f"instead (error {self._last_solve_error_norm:.3g}).  Typical cause: "
+                f"a state that is also fixed algebraically, e.g. an acoustic pipe's "
+                f"inertial end face against a closed valve.")
+            print(self._init_note)
+        # Extendable property tables: grow them to the initial state and
+        # re-solve, so t = 0 is consistent with the grown table (the first
+        # solve may have used the tables' linear extension).
+        for _ in range(3):
+            if not self._grow_media():
+                break
+            self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
+                              line_search=line_search)
         self.next_step()
         if steady:
             self.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)   # implicit Euler
@@ -5089,6 +5308,7 @@ class Model:
         if is_scaled:
             inv_scales = self._var_inv_scales
             buf = self._scaled_delta_buf
+        bounded = getattr(self, "_var_bounds", None) is not None
         while error_norm > tol and i < max_iter:
             try:
                 self.update_delta()
@@ -5141,6 +5361,11 @@ class Model:
             ext = getattr(self, "_ext_newton", None)
             if ext is not None:
                 full_step_norm = max(full_step_norm, ext.step_norm())
+            # Physical bounds (`Variable(min=, max=)`): shorten the step so no
+            # bounded variable crosses its bound.  Inactive near a solution
+            # (the bounds hold there with room to spare), so the converged
+            # result and the local Newton convergence are unchanged.
+            alpha = self._bounded_step_fraction(guess, delta) if bounded else 1.0
             if line_search:
                 x0 = guess.copy()
                 f0 = self._safe_residual_norm()
@@ -5156,7 +5381,7 @@ class Model:
                     f_cap = np.inf
                 else:
                     f_cap = ls_grow * f0
-                lam = relaxation
+                lam = relaxation * alpha
                 for _ls in range(ls_max_backtracks):
                     guess[:] = x0
                     guess -= lam * delta
@@ -5168,13 +5393,16 @@ class Model:
                     lam *= ls_beta
                 # On exhaustion the most-damped (smallest-lam) step is already
                 # applied to `guess`; convergence is judged on what we took.
-                error_norm = lam * full_step_norm
+                # A bound-shortened step never counts as converged.
+                error_norm = lam * full_step_norm if alpha >= 1.0 else full_step_norm
             else:
-                delta *= relaxation
-                error_norm = relaxation * full_step_norm
+                lam = relaxation * alpha
+                delta *= lam
+                error_norm = (relaxation * full_step_norm if alpha >= 1.0
+                              else full_step_norm)
                 guess -= delta
                 if ext is not None:
-                    ext.apply_step(relaxation)
+                    ext.apply_step(lam)
             i += 1
         # Expose the last solve's outcome so `solve_adaptive_step` (and any
         # diagnostic tooling) can inspect convergence without re-evaluating
@@ -5286,6 +5514,59 @@ class Model:
         _walk(self)
         self._diff_state_index_cache = np.array(idxs, dtype=int)
         return self._diff_state_index_cache
+
+    #: Fraction of the distance to a bound a Newton step may cover (the
+    #: interior-point "fraction to the boundary" rule).
+    _BOUND_FRACTION = 0.99
+
+    def _setup_var_bounds(self, merged_bounds=None):
+        """Lower / upper bound vectors aligned with `active_vars_references`
+        (``None`` when no active variable is bounded: the Newton loop then
+        skips the check entirely)."""
+        merged_bounds = merged_bounds or {}
+        n = len(self.active_vars_references)
+        lo = np.full(n, -np.inf)
+        hi = np.full(n, np.inf)
+        for i, v in enumerate(self.active_vars_references):
+            mlo, mhi = merged_bounds.get(v.symbol, (None, None))
+            vlo, vhi = getattr(v, "min", None), getattr(v, "max", None)
+            for b in (mlo, vlo):
+                if b is not None:
+                    lo[i] = max(lo[i], b)
+            for b in (mhi, vhi):
+                if b is not None:
+                    hi[i] = min(hi[i], b)
+        has_lo, has_hi = np.isfinite(lo), np.isfinite(hi)
+        if not (has_lo.any() or has_hi.any()):
+            self._var_bounds = None
+            return
+        self._var_bounds = (np.flatnonzero(has_lo), lo[has_lo],
+                            np.flatnonzero(has_hi), hi[has_hi])
+
+    def _bounded_step_fraction(self, x, delta):
+        """Largest ``alpha <= 1`` such that ``x - alpha*delta`` covers at most
+        `_BOUND_FRACTION` of the distance from ``x`` to every bound it moves
+        towards.  Variables already on or past a bound do not restrict the
+        step."""
+        b = getattr(self, "_var_bounds", None)
+        if b is None:
+            return 1.0
+        ilo, lo, ihi, hi = b
+        alpha = 1.0
+        tau = self._BOUND_FRACTION
+        if ilo.size:
+            d = delta[ilo]                    # x_new = x - alpha*d decreases if d > 0
+            gap = x[ilo] - lo
+            m = (d > 0.0) & (gap > 0.0)
+            if m.any():
+                alpha = min(alpha, float(np.min(tau * gap[m] / d[m])))
+        if ihi.size:
+            d = delta[ihi]
+            gap = hi - x[ihi]
+            m = (d < 0.0) & (gap > 0.0)
+            if m.any():
+                alpha = min(alpha, float(np.min(tau * gap[m] / -d[m])))
+        return alpha
 
     def _get_var_atols(self, fallback_atol):
         """Per-variable absolute tolerance vector aligned with `active_vars_references`.
@@ -6158,6 +6439,9 @@ class Model:
             step_wall_time = time.perf_counter() - t_step0
             self.next_step(step_wall_time=step_wall_time,
                            step_error=info.get("metric", np.nan))
+            # Extendable property tables grow to the accepted state (no-op
+            # without them); the next step then evaluates inside the table.
+            self._grow_media()
             info = dict(info)
             info["dt"] = dt_used
             info["step_wall_time"] = step_wall_time
@@ -6982,9 +7266,20 @@ class Variable(Model):
     preventing fast-converging large-magnitude variables (pressure ~1e5)
     from masking unconverged small-magnitude variables (mass flow ~1e-3).
     Leave as `None` to inherit `max(|initial_value|, 1.0)` automatically.
+
+    `min` / `max` are optional physical bounds (Modelica's attributes of the
+    same name).  They never change a converged solution: the Newton solver
+    only SHORTENS a step that would carry a variable past one of its bounds,
+    so the iterate moves at most 99 % of the remaining distance towards it
+    (the "fraction to the boundary" rule).  Library components set
+    ``min=0.0`` on fluid properties (T, rho, mu, k): a large jump of p or h
+    otherwise lets the linearised Newton update drive e.g. a viscosity
+    negative, and the friction law then returns NaN.  A variable whose
+    current value already violates a bound is not held back by it (it may
+    come from an inconsistent initial guess).
     """
 
-    def __init__(self, value, unit=None, atol=None, scale=None):
+    def __init__(self, value, unit=None, atol=None, scale=None, min=None, max=None):
         self.components = {}
         self.value = value
         self._symbold_index = None
@@ -6994,6 +7289,8 @@ class Variable(Model):
         self.unit = unit
         self.atol = atol
         self.scale = scale
+        self.min = None if min is None else float(min)
+        self.max = None if max is None else float(max)
         self.can_evaluate = False
         self.is_connected = False
         self.connected_to = []
@@ -7060,8 +7357,8 @@ class DifferentialVariable(Variable):
     of the ODE).
     """
 
-    def __init__(self, value, unit=None, atol=None, scale=None):
-        super().__init__(value, unit, atol=atol, scale=scale)
+    def __init__(self, value, unit=None, atol=None, scale=None, min=None, max=None):
+        super().__init__(value, unit, atol=atol, scale=scale, min=min, max=max)
         self.der_variable = Variable(0.0, None)
 
     def declare_equations(self):

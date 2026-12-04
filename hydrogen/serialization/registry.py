@@ -33,7 +33,9 @@ from ..paramspec import cache_key_flag_names, merged_param_specs
 
 # Bump when the on-disk spec *format* changes incompatibly (independent of the
 # hydrogen library version, which is recorded separately in every dump).
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+#: schema versions this build reads (2 adds sheets, nets and FEM blocks)
+READABLE_SCHEMA_VERSIONS = (1, 2)
 
 # Classes registered programmatically via `register_component`.
 _EXTRA_REGISTRY: dict[str, type] = {}
@@ -51,6 +53,80 @@ def register_component(cls: type, name: str | None = None) -> type:
         )
     _EXTRA_REGISTRY[name or cls.__name__] = cls
     return cls
+
+
+#: Retired component types -> (current type, params it implies).  Old saved
+#: specs keep loading: `upgrade_legacy_type` rewrites them on load.
+LEGACY_TYPES: dict[str, tuple[str, dict]] = {
+    "hydrogen.thermofluid.IncompressibleValve": (
+        "hydrogen.thermofluid.ThrottleValve", {"flow_law": "liquid"}),
+    "hydrogen.thermofluid.CompressibleValve": (
+        "hydrogen.thermofluid.ThrottleValve", {"flow_law": "gas"}),
+}
+
+#: Renamed parameter values: type -> {param: {old value: new value}}.  The
+#: constructors accept the old values too; rewriting them on load keeps the UI
+#: (whose dropdowns list only the current choices) showing the right one.
+_VALVE_LAWS = {"flow_law": {"incompressible": "liquid", "compressible": "gas"}}
+LEGACY_PARAM_VALUES: dict[str, dict[str, dict]] = {
+    "hydrogen.thermofluid.ThrottleValve": _VALVE_LAWS,
+    "hydrogen.thermofluid.Valve": _VALVE_LAWS,
+}
+
+
+def _upgrade_param_values(type_name: str, params):
+    renames = LEGACY_PARAM_VALUES.get(type_name)
+    if not renames or not isinstance(params, dict):
+        return params
+    out = None
+    for pname, values in renames.items():
+        v = params.get(pname)
+        if isinstance(v, str) and v in values:
+            if out is None:
+                out = dict(params)
+            out[pname] = values[v]
+    return params if out is None else out
+
+
+def upgrade_legacy_type(type_name: str, params: dict | None):
+    """``(type, params)`` with a retired component type replaced by its
+    successor; anything else is returned unchanged (``params`` not copied).
+    ``params=None`` (a canvas node left at its defaults) becomes the
+    successor's default parameters plus the ones the old type implied."""
+    new = LEGACY_TYPES.get(type_name)
+    if new is None:
+        return type_name, _upgrade_param_values(type_name, params)
+    new_type, implied = new
+    if params is None:
+        params = dict(spec_template(new_type).get("params") or {})
+    return new_type, _upgrade_param_values(new_type, {**params, **implied})
+
+
+def upgrade_legacy_types(spec: dict) -> dict:
+    """A copy of a system spec with every retired component type (nested
+    composites included) rewritten by `upgrade_legacy_type`; the spec itself
+    is returned when it has none."""
+    def walk(node):
+        comps = node.get("components") if isinstance(node, dict) else None
+        if not isinstance(comps, dict):
+            return node
+        out = None
+        for name, c in comps.items():
+            new = c
+            if isinstance(c, dict):
+                if (c.get("type") in LEGACY_TYPES
+                        or c.get("type") in LEGACY_PARAM_VALUES):
+                    t, prm = upgrade_legacy_type(c["type"], c.get("params"))
+                    if t != c["type"] or prm is not c.get("params"):
+                        new = {**c, "type": t, "params": prm}
+                elif c.get("type") == "Model":
+                    new = walk(c)
+            if new is not c:
+                if out is None:
+                    out = dict(comps)
+                out[name] = new
+        return node if out is None else {**node, "components": out}
+    return walk(spec)
 
 
 def domain_of(cls: type) -> str | None:
@@ -219,13 +295,31 @@ def build_registry(spec: dict | None, errors: list) -> dict[str, type]:
 # --- media -----------------------------------------------------------------
 
 
+class MediumFallbackWarning(UserWarning):
+    """A media-table entry could not be built as requested and a substitute
+    was used (e.g. CoolProp's tabular backend outside its range)."""
+
+
 def serialize_medium(medium) -> dict:
     """Capture the constructor-relevant state of a medium.
 
     The ``provider`` field selects the backend on rebuild (``"coolprop"`` or
     ``"feos"``); it is omitted for the default CoolProp backend so existing
-    project files round-trip byte-for-byte.
+    project files round-trip byte-for-byte.  A `TabulatedMedium` is its
+    source's entry plus a ``tabulated`` block (the INITIAL window -- an
+    extendable table regrows on the next run).
     """
+    from ..tabulated import TabulatedMedium
+    if isinstance(medium, TabulatedMedium):
+        out = serialize_medium(medium.source)
+        out.pop("batch", None)           # a table has no CoolProp batch path
+        out["tabulated"] = {
+            "p_range": list(medium._base_p_range),
+            "h_range": list(medium._base_h_range),
+            "n": max(medium.n_p, medium.n_h),
+            "extend": bool(medium.extend),
+        }
+        return out
     if isinstance(medium, FeosMedium):
         return {
             "provider": "feos",
@@ -234,49 +328,153 @@ def serialize_medium(medium) -> dict:
             "scalar_cache_maxsize": getattr(medium, "scalar_cache_maxsize", None),
             "transport": getattr(medium, "transport", "coolprop"),
         }
-    return {
+    out = {
         "fluid": medium.medium,
         "backend": medium.backend,
         "disable_warnings": bool(getattr(medium, "disable_warnings", False)),
         "scalar_cache_maxsize": getattr(medium, "scalar_cache_maxsize", None),
     }
+    if not getattr(medium, "batch", False):
+        out["batch"] = False             # on is the spec default (`make_medium`)
+    return out
+
+
+#: Initial window of an automatic (``tabulated: true``) table around the
+#: source's default state; an extendable table grows from there.
+_AUTO_P_FACTOR = 2.0
+_AUTO_DT = 40.0
+
+
+def _auto_window(source):
+    """``(p_range, T_range)`` around the source's default state."""
+    dv = getattr(source, "default_vars", None) or {}
+    p0 = float(dv.get("p", 101325.0))
+    T0 = float(dv.get("T", 293.15))
+    T_lo, T_hi = T0 - _AUTO_DT, T0 + _AUTO_DT
+    st = getattr(source, "abstarct_state_ph", None)
+    try:
+        T_lo = max(T_lo, float(st.Tmin()) + 1.0)
+        T_hi = min(T_hi, float(st.Tmax()) - 1.0)
+    except Exception:
+        pass
+    return (p0 / _AUTO_P_FACTOR, p0 * _AUTO_P_FACTOR), (T_lo, T_hi)
+
+
+def _h_range_from_T(source, p_range, T_range):
+    """Enthalpy range covering ``T_range`` over ``p_range``."""
+    import numpy as np
+    ps = np.linspace(float(p_range[0]), float(p_range[1]), 7)
+    h_lo = min(float(source.eval_h_pT(float(p), float(T_range[0]))) for p in ps)
+    h_hi = max(float(source.eval_h_pT(float(p), float(T_range[1]))) for p in ps)
+    return h_lo, h_hi
+
+
+def _coolprop_kwargs(spec):
+    kwargs = {}
+    if "disable_warnings" in spec:
+        kwargs["disable_warnings"] = bool(spec["disable_warnings"])
+    if spec.get("scalar_cache_maxsize") is not None:
+        kwargs["scalar_cache_maxsize"] = spec["scalar_cache_maxsize"]
+    return kwargs
+
+
+def _make_source(spec):
+    """The medium a table samples: feos, or CoolProp's reference ``HEOS``
+    (tabulating CoolProp's own tables would only add their range limits)."""
+    provider = (spec.get("provider") or "coolprop").lower()
+    if provider == "feos":
+        kwargs = _coolprop_kwargs(spec)
+        if spec.get("transport"):
+            kwargs["transport"] = spec["transport"]
+        return FeosMedium(spec["fluid"], **kwargs)
+    return CoolPropMedium(spec["fluid"], backend="HEOS", **_coolprop_kwargs(spec))
+
+
+def make_tabulated(spec: dict, tab=True):
+    """A `TabulatedMedium` for a media-table entry.  ``tab`` is ``True``
+    (automatic window around the default state, extendable) or a dict with
+    any of ``p_range`` [Pa], ``T_range`` [K] / ``h_range`` [J/kg], ``n``
+    (nodes per axis, default 81) and ``extend`` (default True)."""
+    from ..tabulated import TabulatedMedium
+    tab = {} if tab is True else dict(tab)
+    source = _make_source(spec)
+    p_auto, T_auto = _auto_window(source)
+    p_range = tab.get("p_range") or p_auto
+    if tab.get("h_range"):
+        h_range = tab["h_range"]
+    else:
+        h_range = _h_range_from_T(source, p_range, tab.get("T_range") or T_auto)
+    n = int(tab.get("n", 81))
+    return TabulatedMedium(source, p_range, h_range, n_p=n, n_h=n,
+                           extend=bool(tab.get("extend", True)),
+                           disable_warnings=spec.get("disable_warnings"))
 
 
 def make_medium(spec: dict):
     """Rebuild a medium from a media-table entry.
 
-    Dispatches on the optional ``provider`` field (defaults to ``"coolprop"``).
-    For the CoolProp backend, if the requested backend can't be built for the
-    fluid (e.g. a tabular ``BICUBIC&HEOS`` backend for a fluid CoolProp can't
-    tabulate), fall back to the reference ``HEOS`` solver rather than failing the
-    whole instantiate -- correctness over speed.
+    Dispatches on the optional ``provider`` field (defaults to ``"coolprop"``)
+    and on ``tabulated`` (a `TabulatedMedium` over the provider; see
+    `make_tabulated`).  For the CoolProp backend, if the requested backend
+    can't be built for the fluid (e.g. a tabular ``BICUBIC&HEOS`` backend whose
+    table starts above the operating pressure, as CO2's does at its 5.2 bar
+    triple point), an extendable `TabulatedMedium` over ``HEOS`` is used
+    instead, and plain ``HEOS`` if even that fails -- each substitution with a
+    `MediumFallbackWarning`.
     """
+    import warnings
+
     if "fluid" not in spec:
         raise KeyError("medium spec is missing the 'fluid' field")
 
+    if spec.get("tabulated"):
+        if spec["tabulated"] is not True:
+            return make_tabulated(spec, spec["tabulated"])     # explicit window
+        try:
+            return make_tabulated(spec, True)
+        except Exception as exc:          # noqa: BLE001 - fall back below
+            # The automatic window (around 1 atm / 20 C) can cut the two-phase
+            # dome of a fluid that boils near ambient (R134a, ...).
+            reason = str(exc).strip().splitlines()[0][:160]
+            warnings.warn(
+                f"medium {spec['fluid']!r}: no automatic table ({reason}); "
+                f"using CoolProp {spec.get('backend') or 'HEOS'!r} instead.  Give "
+                f"'tabulated' an explicit p_range / T_range to tabulate it.",
+                MediumFallbackWarning, stacklevel=2)
+
     provider = (spec.get("provider") or "coolprop").lower()
     if provider == "feos":
-        kwargs = {}
-        if "disable_warnings" in spec:
-            kwargs["disable_warnings"] = bool(spec["disable_warnings"])
-        if spec.get("scalar_cache_maxsize") is not None:
-            kwargs["scalar_cache_maxsize"] = spec["scalar_cache_maxsize"]
-        if spec.get("transport"):
-            kwargs["transport"] = spec["transport"]
-        return FeosMedium(spec["fluid"], **kwargs)
+        return _make_source(spec)
 
-    kwargs = {}
-    if "backend" in spec and spec["backend"] is not None:
-        kwargs["backend"] = spec["backend"]
-    if "disable_warnings" in spec:
-        kwargs["disable_warnings"] = bool(spec["disable_warnings"])
-    if spec.get("scalar_cache_maxsize") is not None:
-        kwargs["scalar_cache_maxsize"] = spec["scalar_cache_maxsize"]
+    kwargs = _coolprop_kwargs(spec)
+    # Array-aware property evaluation for vectorised templates: never slower,
+    # 15-25 % faster on pipes of 100+ cells (see `CoolPropMedium(batch=)`).
+    kwargs["batch"] = bool(spec.get("batch", True))
+    backend = spec.get("backend")
+    if backend is not None:
+        kwargs["backend"] = backend
     try:
         return CoolPropMedium(spec["fluid"], **kwargs)
-    except Exception:
+    except Exception as exc:
         if kwargs.get("backend", "HEOS") == "HEOS":
             raise
+        reason = str(exc).strip().splitlines()[0][:160]
+    try:
+        med = make_tabulated(spec, True)
+        warnings.warn(
+            f"medium {spec['fluid']!r}: CoolProp backend {backend!r} could not "
+            f"be built ({reason}); using an extendable tabulated medium over "
+            f"HEOS instead (fast, grows with the run).  Set 'tabulated' on the "
+            f"medium to choose this explicitly.", MediumFallbackWarning,
+            stacklevel=2)
+        return med
+    except Exception as exc2:             # noqa: BLE001 - last resort below
+        warnings.warn(
+            f"medium {spec['fluid']!r}: CoolProp backend {backend!r} could not "
+            f"be built ({reason}) and no tabulated medium either ({exc2}); "
+            f"using plain HEOS -- correct, but every property call solves the "
+            f"full equation of state (much slower).", MediumFallbackWarning,
+            stacklevel=2)
         kwargs["backend"] = "HEOS"
         return CoolPropMedium(spec["fluid"], **kwargs)
 

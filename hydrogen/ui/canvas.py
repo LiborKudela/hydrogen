@@ -411,7 +411,11 @@ class Canvas(QtWidgets.QGraphicsView):
         self._system_derived = copy.deepcopy(data.get("system_derived", []))
         by_id: dict[str, NodeItem] = {}
         max_suffix = 0
+        from ..serialization.registry import upgrade_legacy_type
         for nd in data.get("nodes", []):
+            # retired types (e.g. IncompressibleValve) load as their successor
+            ntype, nparams = upgrade_legacy_type(nd["type"], nd.get("params"))
+            nd = {**nd, "type": ntype, "params": nparams}
             entry = self._by_type.get(nd["type"])
             if entry is None:
                 self._on_status(f"Skipped unknown component type {nd['type']!r}")

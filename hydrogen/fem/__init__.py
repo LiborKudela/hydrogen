@@ -46,6 +46,9 @@ from .mesh import FEMMesh
 from .model import FEMModel, FEMSolveError, Field, PointProbe
 from .partition import AlongPath, ByFunction, ByTags, Whole, helix_path
 from .store import FieldStore, load_checkpoint, read_snapshot, save_checkpoint
+from .spec import FEMSpecError, SpecFEM, validate_fem_spec
+from .builder import FEMBuilder
+from .options import OPTIONS as FEM_OPTIONS
 
 __all__ = [
     "FEMModel", "Field", "PointProbe", "FEMSolveError",
@@ -55,4 +58,5 @@ __all__ = [
     "InterfacePort",
     "AlongPath", "ByTags", "ByFunction", "Whole", "helix_path",
     "FieldStore", "read_snapshot", "save_checkpoint", "load_checkpoint",
+    "SpecFEM", "FEMBuilder", "validate_fem_spec", "FEMSpecError", "FEM_OPTIONS",
 ]

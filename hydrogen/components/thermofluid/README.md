@@ -37,7 +37,7 @@ component ("flow into me"); `connect()` sums same-orientation flows to zero.
 ## Flow (`flow.py`)
 
 `AmbientInlet`, `AmbientOutlet`, `ClosedEnd`, `TwoPortSegment`, `AdiabaticPump`,
-`StraightPipe`, `Valve` / `IncompressibleValve` / `CompressibleValve`,
+`StraightPipe`, `ThrottleValve` (liquid or gas Kv law, every dynamic level),
 `PressureSource`, `PressureOutlet`, `PressureVessel`, `Splitter`,
 `MixingJunction`, `LoopBuffer`.
 

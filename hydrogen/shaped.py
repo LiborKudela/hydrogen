@@ -553,6 +553,11 @@ def remove_duplicates(model, store, eqs, var_symbols):
     return new, [s for s in var_symbols if s not in subs], subs
 
 
+def _lb_max_terms():
+    import os
+    return int(os.environ.get("HYDROGEN_LB_MAX_TERMS", "8"))
+
+
 def remove_linear_block(model, store, eqs, var_symbols, allow_param_coeffs=False):
     from .model import Model
     raw_var_set = set(model.raw_var_symbols)
@@ -605,6 +610,8 @@ def remove_linear_block(model, store, eqs, var_symbols, allow_param_coeffs=False
             continue
         # every other term of the equation (not only surviving variables)
         rsid, slots = store.solved(("lb", sid, mask, kp), c0, coeffs, kp, list(coeffs))
+        if len(slots) > _lb_max_terms():
+            continue            # growth guard (see `Model.remove_linear_block_equations`)
         sol = (rsid, tuple(tup[j] for j in slots))
         if allow_param_coeffs and not dynamic.isdisjoint(sol[1]):
             continue

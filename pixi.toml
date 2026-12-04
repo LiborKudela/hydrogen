@@ -24,6 +24,9 @@ numba = ">=0.58"
 plotly = "*"
 line_profiler = "*"
 pyside6 = ">=6.5"
+# conda-forge splits Qt add-on modules out of qt6-main: PySide6.QtCharts needs
+# libQt6Charts.so from this package (the UI's timeseries/bar/pie plots).
+qt6-charts = "*"
 pytest = ">=7"
 matplotlib = ">=3.7"
 # FEM stack

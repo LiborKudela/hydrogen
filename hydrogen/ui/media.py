@@ -7,7 +7,7 @@ properties form: two components referencing the same key must not be able to
 disagree on its backend.
 
 Each entry is ``{key: {"fluid", "backend", "scalar_cache_maxsize",
-"disable_warnings"}}`` -- exactly what
+"disable_warnings", "batch"[, "tabulated"]}}`` -- exactly what
 :func:`hydrogen.serialization.registry.make_medium` consumes.  The ``key`` is
 the name a node stores in ``NodeItem.medium``; ``fluid`` is the CoolProp fluid
 name, so two media can share a fluid but differ in backend (e.g. a fast tabular
@@ -37,20 +37,24 @@ PROVIDERS = ["coolprop", "feos"]
 
 
 def default_media_spec(fluid: str) -> dict:
-    """Media-table entry for a fluid, with the fast tabular defaults.
+    """Media-table entry for a fluid, with the fastest defaults.
 
-    Defaults to CoolProp's tabular ``BICUBIC&HEOS`` backend (~50-60x faster per
-    property evaluation than full ``HEOS``, engineering-grade ~1e-4 accuracy)
-    with a cache big enough for many-segment pipes -- otherwise the default
-    100-entry cache thrashes on a >=100-segment pipe and HEOS scales
-    super-linearly, making long runs crawl.  ``make_medium`` falls back to plain
-    HEOS when the tabular backend can't be built for the fluid.
+    Tabulated: hydrogen's own spline table sampled from ``HEOS`` (~1e-8
+    error, cached on disk, grows when a run leaves it).  It is the fastest
+    choice from ~30 pipe cells up (2-3x faster than ``BICUBIC&HEOS`` at
+    100-300 cells) and works at any pressure.  The CoolProp fields below
+    apply when the box is unticked: the tabular ``BICUBIC&HEOS`` backend
+    (~1e-4 error), batch evaluation and a cache big enough for
+    many-segment pipes (the default 100 entries thrash on a >=100-segment
+    pipe).
     """
     return {
         "fluid": fluid,
         "backend": "BICUBIC&HEOS",
         "scalar_cache_maxsize": 1000,
         "disable_warnings": True,
+        "batch": True,
+        "tabulated": True,
     }
 
 
@@ -95,13 +99,15 @@ class MediaManagerDialog(QtWidgets.QDialog):
     after an accepted exec to get the edited table.
     """
 
-    _COLS = ("Key", "Fluid", "Provider", "Backend", "Cache size",
-             "Disable warnings", "")
+    _COLS = ("Key", "Fluid", "Provider", "Backend", "Tabulated", "Batch",
+             "Cache size", "Disable warnings", "")
     _PROVIDER_COL = 2
     _BACKEND_COL = 3
-    _CACHE_COL = 4
-    _WARN_COL = 5
-    _STATUS_COL = 6
+    _TAB_COL = 4
+    _BATCH_COL = 5
+    _CACHE_COL = 6
+    _WARN_COL = 7
+    _STATUS_COL = 8
 
     def __init__(self, media: dict | None, used_keys=None, parent=None):
         super().__init__(parent)
@@ -117,7 +123,14 @@ class MediaManagerDialog(QtWidgets.QDialog):
             "(equation of state; transport via CoolProp). <b>Backend</b> "
             "(CoolProp only) trades speed for accuracy: tabular "
             "<code>BICUBIC&amp;HEOS</code> is ~50-60x faster per property "
-            "(≈1e-4 error); <code>HEOS</code> is the full reference solver. "
+            "(≈1e-4 error) but only covers pressures above the fluid's triple "
+            "point (CO2: 5.2 bar); <code>HEOS</code> is the full reference "
+            "solver. <b>Tabulated</b> samples HEOS once into hydrogen's own "
+            "table (≈1e-8 error, cached on disk) that grows automatically "
+            "when the run leaves it -- fast at any pressure (and the fastest "
+            "choice for pipes of more than ~30 cells). <b>Batch</b> (CoolProp "
+            "only) evaluates a template's cells in one array call: never "
+            "slower, ~20 % faster on pipes of 100+ cells. "
             "<b>Cache size</b> should exceed a pipe's segment count to avoid "
             "re-computing states every Newton iteration. Editing a medium "
             "re-instantiates the model on the next run.")
@@ -167,7 +180,7 @@ class MediaManagerDialog(QtWidgets.QDialog):
         self._table.itemSelectionChanged.connect(self._sync_remove_enabled)
         self._table.itemChanged.connect(self._on_item_changed)
         self._sync_remove_enabled()
-        self.resize(680, 380)
+        self.resize(740, 380)
 
     # --- rows -------------------------------------------------------------- #
     def _append_row(self, key: str, spec: dict):
@@ -201,7 +214,43 @@ class MediaManagerDialog(QtWidgets.QDialog):
         # Backend is CoolProp-only; feos ignores it.
         provider.currentTextChanged.connect(
             lambda _t, bx=backend: bx.setEnabled(_t == "coolprop"))
-        backend.setEnabled(prov == "coolprop")
+        backend.setEnabled(prov == "coolprop" and not spec.get("tabulated"))
+
+        tab = QtWidgets.QCheckBox()
+        tab.setChecked(bool(spec.get("tabulated")))
+        tab.setToolTip("Serve properties from hydrogen's own spline table "
+                       "sampled from the reference equation of state; the "
+                       "table grows automatically when a run leaves it.")
+        # keep a dict-valued `tabulated` (explicit window) when re-saving
+        tab.setProperty("tab_spec", spec.get("tabulated")
+                        if isinstance(spec.get("tabulated"), dict) else None)
+        twrap = QtWidgets.QWidget()
+        tl = QtWidgets.QHBoxLayout(twrap)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setAlignment(QtCore.Qt.AlignCenter)
+        tl.addWidget(tab)
+        self._table.setCellWidget(r, self._TAB_COL, twrap)
+
+        batch = QtWidgets.QCheckBox()
+        batch.setChecked(bool(spec.get("batch", True)))
+        batch.setToolTip("Evaluate CoolProp properties for all cells of a "
+                         "template in one array call (same results; never "
+                         "slower, ~20 % faster on pipes of 100+ cells).  "
+                         "Tabulated and feos media ignore it.")
+        bwrap = QtWidgets.QWidget()
+        bl = QtWidgets.QHBoxLayout(bwrap)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setAlignment(QtCore.Qt.AlignCenter)
+        bl.addWidget(batch)
+        self._table.setCellWidget(r, self._BATCH_COL, bwrap)
+
+        def _sync_backend(*_a, bx=backend, pv=provider, tb=tab, ba=batch):
+            cp = pv.currentText() == "coolprop" and not tb.isChecked()
+            bx.setEnabled(cp)
+            ba.setEnabled(cp)
+        tab.toggled.connect(_sync_backend)
+        provider.currentTextChanged.connect(_sync_backend)
+        _sync_backend()
 
         cache = QtWidgets.QSpinBox()
         cache.setRange(1, 10_000_000)
@@ -272,9 +321,9 @@ class MediaManagerDialog(QtWidgets.QDialog):
         self._remove_btn.setEnabled(item is not None and key not in self._used)
 
     # --- result ------------------------------------------------------------ #
-    def _checkbox(self, r: int) -> QtWidgets.QCheckBox:
-        return self._table.cellWidget(r, self._WARN_COL).findChild(
-            QtWidgets.QCheckBox)
+    def _checkbox(self, r: int, col=None) -> QtWidgets.QCheckBox:
+        return self._table.cellWidget(
+            r, self._WARN_COL if col is None else col).findChild(QtWidgets.QCheckBox)
 
     def _accept(self):
         media: dict = {}
@@ -302,6 +351,10 @@ class MediaManagerDialog(QtWidgets.QDialog):
             else:
                 spec["backend"] = self._table.cellWidget(
                     r, self._BACKEND_COL).currentText().strip() or "HEOS"
+                spec["batch"] = bool(self._checkbox(r, self._BATCH_COL).isChecked())
+            tab = self._checkbox(r, self._TAB_COL)
+            if tab.isChecked():
+                spec["tabulated"] = tab.property("tab_spec") or True
             media[key] = spec
         missing = self._used - set(media)
         if missing:

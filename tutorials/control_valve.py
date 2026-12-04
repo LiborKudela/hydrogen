@@ -3,7 +3,7 @@
 Two parts, both self-validating (they ``assert`` their invariants, so this
 script doubles as an end-to-end test under ``pytest -m tutorials``):
 
-  Part 1 - A liquid `IncompressibleValve` whose opening is commanded by a
+  Part 1 - A liquid `ThrottleValve` whose opening is commanded by a
       signal chain ``Ramp -> Limiter -> valve.opening``.  The ramp drives the
       command past 1.0; the `Limiter` clamps it to [0, 1]; the valve flow
       follows the metric-Kv law and rises, then plateaus once the valve is
@@ -11,9 +11,9 @@ script doubles as an end-to-end test under ``pytest -m tutorials``):
 
           Constant/Ramp -> Limiter ----(signal)----> opening
                                                         |
-          PressureSource =====> [ IncompressibleValve ] =====> PressureOutlet
+          PressureSource =====> [ ThrottleValve ] =====> PressureOutlet
 
-  Part 2 - A gas `CompressibleValve` at fixed full opening, swept over
+  Part 2 - A gas `ThrottleValve(flow_law="gas")` at fixed full opening, swept over
       decreasing downstream pressure, showing IEC 60534 choking: the mass
       flow saturates once the pressure-drop ratio exceeds ``xT`` and stops
       depending on the downstream pressure.
@@ -39,8 +39,7 @@ from hydrogen.components.control.control_components import (  # noqa: E402
     Ramp,
 )
 from hydrogen.components.thermofluid.flow import (  # noqa: E402
-    CompressibleValve,
-    IncompressibleValve,
+    ThrottleValve,
     PressureOutlet,
     PressureSource,
 )
@@ -62,7 +61,7 @@ class ControlledLine(Model):
 
     def declare_components(self):
         self.add_component('src', PressureSource(WATER, p_source=self.P_IN, T_source=self.T, A=1e-2))
-        self.add_component('v', IncompressibleValve(WATER, Kv=self.Kv, D=self.D))
+        self.add_component('v', ThrottleValve(WATER, Kv=self.Kv, D=self.D))
         self.add_component('out', PressureOutlet(WATER, p_ambient=self.P_OUT, T_ambient=self.T))
         # Command chain: ramp the opening from 0 up past 1, clamp to [0, 1].
         self.add_component('cmd', Ramp(height=1.3, duration=8.0, start_time=1.0))
@@ -136,7 +135,7 @@ class GasValve(Model):
 
     def declare_components(self):
         self.add_component('src', PressureSource(AIR, p_source=8e5, T_source=300.0, A=1e-2))
-        self.add_component('v', CompressibleValve(AIR, Kv=5.0, D=0.02, xT=0.7, gamma=1.4, p_eps=200.0))
+        self.add_component('v', ThrottleValve(AIR, flow_law="gas", Kv=5.0, D=0.02, xT=0.7, gamma=1.4, p_eps=200.0))
         self.add_component('out', PressureOutlet(AIR, p_ambient=self._p_out, T_ambient=300.0))
         self.add_component('cmd', Constant(k=1.0))
 

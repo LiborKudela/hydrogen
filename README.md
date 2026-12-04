@@ -90,7 +90,11 @@ print(f"max |y − cos(ωt)| = {np.max(np.abs(y - np.cos(2*np.pi*t))):.3e}")
 - **`Model`** — the composition primitive. Override `declare_components()` to
   register sub-models / `Variable`s / `Parameter`s via `self.add_component(...)`,
   and `declare_equations()` to return a list of SymPy expressions (each `= 0`).
-- **`Variable`** — an algebraic unknown Newton solves for.
+- **`Variable`** — an algebraic unknown Newton solves for. Optional physical
+  bounds `Variable(value, unit, min=..., max=...)`: Newton shortens any step
+  that would carry the variable past a bound (it moves at most 99 % of the way
+  there), so a converged solution is unchanged. The thermofluid components put
+  `min=0` on their fluid properties (T, ρ, μ, k).
 - **`Parameter`** — a constant lambdified as a runtime argument; mutate
   `param.value` between solves to sweep without recompiling.
 - **`DifferentialVariable`** — a state advanced by Crank–Nicolson
@@ -110,7 +114,7 @@ print(f"max |y − cos(ωt)| = {np.max(np.abs(y - np.cos(2*np.pi*t))):.3e}")
 
 | Domain | Connector | Components |
 |---|---|---|
-| **fluid** | `FluidPort_phm` `(p, h, m_dot)` | `AmbientInlet`, `AmbientOutlet`, `PressureSource`, `PressureOutlet`, `PressureVessel`, `LoopBuffer`, `Splitter`, `MixingJunction`, `TwoPortSegment`, `StraightPipe`, `AdiabaticPump`, `Valve`, `IncompressibleValve`, `CompressibleValve` |
+| **fluid** | `FluidPort_phm` `(p, h, m_dot)` | `AmbientInlet`, `AmbientOutlet`, `PressureSource`, `PressureOutlet`, `PressureVessel`, `LoopBuffer`, `Splitter`, `MixingJunction`, `TwoPortSegment`, `StraightPipe`, `AdiabaticPump`, `Valve`, `ThrottleValve` |
 | **thermal** | `ThermalPort_TQ` `(T, Q_dot)` | `FixedTemperature`, `FixedHeatFlow`, `ConvectiveBoundary`, `ThermalConductor`, `FlatWall`, `CylindricalWall` (`TwoNodeWall` base) |
 | **power** | (fluid + thermal) | `ConjugatePipe` — a fluid pipe wrapped segment-by-segment in a metal wall |
 | **control** | `RealSignal` | `Constant`, `Step`, `Ramp`, `Sine`, `Gain`, `Add`, `Sum`, `Product`, `Feedback`, `Limiter`, `Integrator`, `FirstOrder`, `PID` |
@@ -514,6 +518,13 @@ needle, roughly in impact order:
   evaluations per iteration and is opt-in (default `line_search=False` = plain damped
   Newton). A pure Armijo decrease test is deliberately avoided because the mixed-unit
   residual (Pa `~1e5` dwarfs continuity `~1e-3`) makes the raw norm a poor merit.
+- **Physical bounds keep large jumps solvable.** A property such as μ is an
+  unknown in the Newton system (`mu_j = mu_ph(p_j, h_j)`), so one Newton step
+  moves it along its tangent; after a large jump in `h` (e.g. a 50 K step of an
+  inlet temperature) that linear update can go negative and the friction law
+  returns NaN. The `min=0` bounds on fluid properties shorten such a step
+  instead (no line search needed); the step is never shortened near a
+  solution, where the bounds hold with room to spare.
 - **Initial guesses matter.** Strong startup transients can need warm starts and
   `initialise(relaxation=0.5)` or `initialise(line_search=True)`.
 - **Ill-conditioned Jacobians** (mixing Pa, J/kg, m/s, kg in one vector) can show

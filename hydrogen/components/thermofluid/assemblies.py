@@ -50,8 +50,9 @@ from ...paramspec import ParamSpec
 from ..control.control_components import RealSignal
 from ..materials import WallMaterial
 from .flow import (
-    CompressibleValve,
-    IncompressibleValve,
+    ThrottleValve,
+    VALVE_FLOW_LAW_ALIASES,
+    VALVE_FLOW_LAWS,
     LocalResistance,
     PressureVessel,
     SegmentedChannel,
@@ -442,11 +443,11 @@ class Pipe(Model):
                 and float(L) > 5.0):
             warnings.warn(
                 f"Pipe(dynamic='static', L={L} m): flow is quasi-steady in "
-                f"every segment, so a fast boundary transient (valve opening, "
-                f"ramped source, …) cannot pressurise/fill a long line — the "
-                f"solver typically fails when flow starts.  Use "
-                f"dynamic='compressible' (gas fill-up) or 'advective', or slow "
-                f"the boundary ramp.",
+                f"every segment, so the line holds no mass or energy: a fast "
+                f"boundary transient (valve opening, ramped source, …) "
+                f"reaches the far end instantly and pressure waves / filling "
+                f"are not resolved.  Use dynamic='compressible' (gas fill-up) "
+                f"or 'advective' when that matters.",
                 stacklevel=2)
         if dispersion not in ("general", "conduction", "taylor_aris",
                               "turbulent", "constant"):
@@ -713,16 +714,15 @@ class Pipe(Model):
         return eqs
 
 
-#: Allowed `Valve.flow_law` sizing formulations.
-_VALVE_FLOW_LAWS = ("incompressible", "compressible")
+#: Allowed `Valve.flow_law` sizing formulations (shared with the flow valve).
+_VALVE_FLOW_LAWS = VALVE_FLOW_LAWS
 
 
 class Valve(Model):
     """A control valve wrapped in an equivalent cylindrical wall stack.
 
-    The fluid side is a single-cell throttle (`flow.IncompressibleValve` for
-    the liquid / low-Mach Kv law, or `flow.CompressibleValve` for the IEC
-    gas expansion-factor law -- picked by `flow_law`).  Its body is modelled as
+    The fluid side is a `flow.ThrottleValve` (the liquid / low-Mach Kv law or
+    the IEC gas expansion-factor law, picked by `flow_law`).  Its body is modelled as
     an equivalent short cylinder of bore `D` and length `L_body`, wrapped -- as
     in `Pipe`, but with a single segment -- in a radial stack of
     `CylindricalWall` `WallLayer`s so the throttle can exchange heat (conjugate
@@ -751,14 +751,15 @@ class Valve(Model):
     permeates from the body through the leaky stack and vents at the outer
     surface into an internal `FixedPartialPressure(p_ext)`.
 
-    Compressible vs incompressible, and body dynamics
-    -------------------------------------------------
-    ``flow_law`` selects the sizing formulation (liquid Kv vs gas expansion
-    factor).  Orthogonally, ``dynamic`` sets the body cell's storage level:
+    Flow law and body dynamics
+    --------------------------
+    ``flow_law`` selects the throttle sizing law (``"liquid"`` Kv law or
+    ``"gas"`` expansion factor + choking).  Orthogonally, ``dynamic`` sets the body cell's storage level:
     ``"static"`` (default -- a pure throttle) or a mass/energy-storing level
     (``"advective"``/``"compressible"``/``"acoustic"``) that turns the body into
-    a small volume bounded by the throttle (single-volume fill-up dynamics).
-    Non-static levels require the plain (non-choked) liquid law.
+    a small volume bounded by the throttle (single-volume fill-up dynamics;
+    two cavities around the throttle on ``"acoustic"``).  Every level takes
+    every flow law (see `flow.ThrottleValve`).
 
     Parameters
     ----------
@@ -769,8 +770,7 @@ class Valve(Model):
     Kv : float
         Metric flow coefficient (m^3/h of water at 1 bar).
     flow_law : str
-        ``"incompressible"`` (liquid Kv law) or ``"compressible"`` (IEC gas
-        expansion factor + choking).
+        ``"liquid"`` (Kv law) or ``"gas"`` (IEC expansion factor + choking).
     L_body : float
         Equivalent valve-body length [m] setting the wall / permeation area and
         (dynamic levels) the holdup volume.
@@ -782,10 +782,10 @@ class Valve(Model):
     dynamic : str
         Body-cell dynamic level (see above).
     trim_exp, p_vap, FL, FF : float
-        Liquid-law trim / ISA cavitation parameters (``flow_law="incompressible"``).
+        Liquid-law trim / ISA cavitation parameters (``flow_law="liquid"``).
     xT, gamma : float
         Gas pressure-differential-ratio factor / specific-heat ratio
-        (``flow_law="compressible"``).
+        (``flow_law="gas"``).
     dp_eps, p_eps : float
         Flow-law regularisers (as for the underlying valve).
     multiphase, outer_thermal, h_ext, T_ext, T_outer, p_ext, T_wall_init,
@@ -812,11 +812,12 @@ class Valve(Model):
         Kv: Annotated[float, ParamSpec("Metric flow coefficient (m^3/h of "
                      "water at 1 bar pressure drop).", unit="m^3/h",
                      default=1.0, ui_label=True)],
-        flow_law: Annotated[str, ParamSpec("Sizing formulation: "
-                           "'incompressible' (liquid Kv law) or 'compressible' "
-                           "(IEC gas expansion factor + choking).",
+        flow_law: Annotated[str, ParamSpec("Throttle sizing law: 'liquid' "
+                           "(Kv law, optional ISA cavitation choking) or 'gas' "
+                           "(IEC expansion factor + sonic choking).  Independent "
+                           "of `dynamic`, which sets the body storage.",
                            choices=_VALVE_FLOW_LAWS, structural=True)]
-                           = "incompressible",
+                           = "liquid",
         L_body: Annotated[float, ParamSpec("Equivalent valve-body length "
                          "setting the wall / permeation area and (dynamic "
                          "levels) the holdup volume.", unit="m",
@@ -829,33 +830,33 @@ class Valve(Model):
                          "Empty (no layers) = a bare valve body: the chosen "
                          "`outer_thermal` boundary acts directly on the fluid "
                          "surface and permeation is disabled.")] = None,
-        dynamic: Annotated[str, ParamSpec("Body-cell dynamic level: 'static' "
-                          "(pure throttle, default) or a mass/energy-storing "
-                          "level ('advective'/'compressible') for a valve-body "
-                          "volume bounded by the throttle.  Non-static levels "
-                          "require flow_law='incompressible' without choking "
-                          "(p_vap=None); 'acoustic' is unsupported (a throttle "
-                          "has no per-face momentum inertia).",
-                          choices=("static", "advective", "compressible"),
+        dynamic: Annotated[str, ParamSpec("Body dynamic level: 'static' "
+                          "(pure throttle, default); 'advective'/'compressible' "
+                          "(one body volume bounded by the throttle); "
+                          "'acoustic' (an inlet and an outlet cavity of half "
+                          "the body volume each, the throttle between them: "
+                          "robust next to acoustic pipes at any opening, fully "
+                          "closed included).  Every level takes every flow law.",
+                          choices=("static", "advective", "compressible", "acoustic"),
                           structural=True)] = "static",
         trim_exp: Annotated[float, ParamSpec("Liquid-law inherent trim "
                            "exponent n in Kv_eff = Kv*theta^n (1 = linear).",
                            structural=True,
-                           relevant_when={"flow_law": "incompressible"})] = 1.0,
+                           relevant_when={"flow_law": "liquid"})] = 1.0,
         p_vap: Annotated[float, ParamSpec("Liquid vapor pressure [Pa]; enables "
                         "the ISA liquid-choking clamp.  None = no choking.",
                         unit="Pa",
-                        relevant_when={"flow_law": "incompressible"})] = None,
+                        relevant_when={"flow_law": "liquid"})] = None,
         FL: Annotated[float, ParamSpec("Liquid pressure-recovery factor "
                      "(ISA 75.01).",
-                     relevant_when={"flow_law": "incompressible"})] = 0.9,
+                     relevant_when={"flow_law": "liquid"})] = 0.9,
         FF: Annotated[float, ParamSpec("Liquid critical-pressure-ratio factor.",
-                     relevant_when={"flow_law": "incompressible"})] = 0.96,
+                     relevant_when={"flow_law": "liquid"})] = 0.96,
         xT: Annotated[float, ParamSpec("Gas pressure-differential-ratio factor "
                      "(~0.7 for many globe valves); sets the choke point.",
-                     relevant_when={"flow_law": "compressible"})] = 0.7,
+                     relevant_when={"flow_law": "gas"})] = 0.7,
         gamma: Annotated[float, ParamSpec("Gas specific-heat ratio cp/cv.",
-                        relevant_when={"flow_law": "compressible"})] = 1.4,
+                        relevant_when={"flow_law": "gas"})] = 1.4,
         dp_eps: Annotated[float, ParamSpec("Pressure-drop regulariser keeping "
                          "the sign*sqrt(|dp|) flow law smooth through dp = 0.",
                          unit="Pa")] = 1.0,
@@ -887,6 +888,7 @@ class Valve(Model):
                          "leaky-wall inner partial pressure).", unit="Pa")]
                          = 101325.0,
     ):
+        flow_law = VALVE_FLOW_LAW_ALIASES.get(flow_law, flow_law)
         if flow_law not in self._FLOW_LAWS:
             raise ValueError(
                 f"Valve: flow_law must be one of {self._FLOW_LAWS}, "
@@ -897,16 +899,6 @@ class Valve(Model):
                 f"got {outer_thermal!r}")
         if float(L_body) <= 0:
             raise ValueError(f"Valve: L_body must be > 0; got {L_body!r}")
-        if flow_law == "compressible" and dynamic != "static":
-            raise ValueError(
-                "Valve: flow_law='compressible' supports dynamic='static' only "
-                "(the gas expansion-factor / choke law has no series-composable "
-                "per-face form).")
-        if (flow_law == "incompressible" and p_vap is not None
-                and dynamic != "static"):
-            raise ValueError(
-                "Valve: a choked liquid law (p_vap given) supports "
-                "dynamic='static' only; drop p_vap for a dynamic body cell.")
         layers = list(layers) if layers else []
         for k, layer in enumerate(layers):
             if layer.thickness <= 0:
@@ -962,28 +954,37 @@ class Valve(Model):
         super().__init__()
 
     def _build_valve(self):
-        """Construct the single-cell throttle for the chosen `flow_law`, built
-        heatable / leaky so the body wall can wrap it."""
-        if self.flow_law == "incompressible":
-            return IncompressibleValve(
-                self.medium, Kv=self.Kv, D=self.D, opening=self.opening,
-                dp_eps=self.dp_eps, trim_exp=self.trim_exp, p_vap=self.p_vap,
-                FL=self.FL, FF=self.FF, p_eps=self.p_eps,
-                multiphase=self.multiphase, heat_port=True,
-                leaky=self.any_leaky, dynamic=self.dynamic, L_body=self.L_body,
-                p_init=self.p_init)
-        return CompressibleValve(
-            self.medium, Kv=self.Kv, D=self.D, xT=self.xT, gamma=self.gamma,
-            opening=self.opening, dp_eps=self.dp_eps, p_eps=self.p_eps,
-            heat_port=True, leaky=self.any_leaky, L_body=self.L_body,
+        """Construct the throttle for the chosen `flow_law`, built heatable /
+        leaky so the body wall can wrap it."""
+        return ThrottleValve(
+            self.medium, Kv=self.Kv, D=self.D, flow_law=self.flow_law,
+            opening=self.opening, dp_eps=self.dp_eps, trim_exp=self.trim_exp,
+            p_vap=self.p_vap if self.flow_law == "liquid" else None,
+            FL=self.FL, FF=self.FF, xT=self.xT, gamma=self.gamma,
+            p_eps=self.p_eps, multiphase=self.multiphase, heat_port=True,
+            leaky=self.any_leaky, dynamic=self.dynamic, L_body=self.L_body,
             p_init=self.p_init)
 
     def declare_components(self):
         self.add_component('valve', self._build_valve())
+        n = self['valve'].N                  # 1 (single cell) or 2 (acoustic cavities)
+        self._n_cells = n
+        if n > 1 and self.outer_thermal == 'expose':
+            raise NotImplementedError(
+                "Valve(dynamic='acoustic', outer_thermal='expose'): the two "
+                "cavities have separate body walls, so a single exposed outer "
+                "thermal port is not defined; use 'adiabatic', 'convective' "
+                "or 'fixed'.")
 
         K = len(self.layers)
         r = self.radii
-        A_outer = 2.0 * np.pi * r[K] * self.L_body
+        L_cell = self.L_body / n
+        A_outer = 2.0 * np.pi * r[K] * L_cell
+
+        def sfx(c):
+            """Name suffix of cell c's wall stack (none for the single cell,
+            so single-cell models keep their component names)."""
+            return "" if n == 1 else f"_c{c}"
 
         def _surface():
             """(T, Q_dot) of the outermost solid surface: the last layer's
@@ -994,28 +995,30 @@ class Valve(Model):
                 return w['T_b'], w['Q_dot_b']
             return self['valve']['T_wall_0'], self['valve']['q_inflow_0']
 
-        for k, layer in enumerate(self.layers):
-            seg_flux = (layer.permeation.split_over(1)
-                        if layer.permeation is not None else None)
-            self.add_component(f'wall_{k}', CylindricalWall(
-                layer.material.rho, layer.material.cp, layer.material.k,
-                r[k], r[k + 1], self.L_body,
-                T_init=self.T_wall_init, dynamic=layer.dynamic,
-                capacity_split=layer.capacity_split,
-                leaky=layer.permeation is not None,
-                permeation_flux=seg_flux,
-                p_in_init=self.p_init, p_out_init=self.p_ext))
+        for c in range(n):
+            for k, layer in enumerate(self.layers):
+                seg_flux = (layer.permeation.split_over(n)
+                            if layer.permeation is not None else None)
+                self.add_component(f'wall_{k}{sfx(c)}', CylindricalWall(
+                    layer.material.rho, layer.material.cp, layer.material.k,
+                    r[k], r[k + 1], L_cell,
+                    T_init=self.T_wall_init, dynamic=layer.dynamic,
+                    capacity_split=layer.capacity_split,
+                    leaky=layer.permeation is not None,
+                    permeation_flux=seg_flux,
+                    p_in_init=self.p_init, p_out_init=self.p_ext))
 
-        # Outer-surface thermal termination (on the outermost layer, or directly
-        # on the fluid body when there are no layers).
-        if self.outer_thermal == 'adiabatic':
-            self.add_component('outer', FixedHeatFlow(0.0, T_init=self.T_wall_init))
-        elif self.outer_thermal == 'convective':
-            self.add_component('outer', ConvectiveBoundary(
-                self.h_ext, A_outer, T_inf=self.T_ext))
-        elif self.outer_thermal == 'fixed':
-            self.add_component('outer', FixedTemperature(T_set=self.T_outer))
-        else:  # 'expose'
+            # Outer-surface thermal termination (on the outermost layer, or
+            # directly on the fluid body when there are no layers).
+            if self.outer_thermal == 'adiabatic':
+                self.add_component(f'outer{sfx(c)}',
+                                   FixedHeatFlow(0.0, T_init=self.T_wall_init))
+            elif self.outer_thermal == 'convective':
+                self.add_component(f'outer{sfx(c)}', ConvectiveBoundary(
+                    self.h_ext, A_outer, T_inf=self.T_ext))
+            elif self.outer_thermal == 'fixed':
+                self.add_component(f'outer{sfx(c)}', FixedTemperature(T_set=self.T_outer))
+        if self.outer_thermal == 'expose':          # single cell only (checked above)
             if K == 0:
                 self['valve'].ports['wall_0'].require_connection = False
             T_s, Q_s = _surface()
@@ -1026,12 +1029,13 @@ class Valve(Model):
             ))
 
         if self.any_leaky:
-            self.add_component('env', FixedPartialPressure(p_partial=self.p_ext))
+            for c in range(n):
+                self.add_component(f'env{sfx(c)}', FixedPartialPressure(p_partial=self.p_ext))
             self.add_component('m_dot_leak_env', Variable(0.0, "kg/s"))
 
-        # Re-expose the fluid inlet/outlet (single-cell faces p_0 / p_{1}).
+        # Re-expose the fluid inlet/outlet (the valve's end faces p_0 / p_N).
         in_p, in_h = self['valve']['p_0'], self['valve']['h_0']
-        out_p, out_h = self['valve']['p_1'], self['valve']['h_1']
+        out_p, out_h = self['valve'][f'p_{n}'], self['valve'][f'h_{n}']
         self.add_port('inlet', FluidPort_phm(
             self,
             channels={'p': in_p, 'h': in_h, 'm_dot': self['valve']['m_dot_in']},
@@ -1054,34 +1058,40 @@ class Valve(Model):
 
     def declare_equations(self):
         K = len(self.layers)
-        seg_wall = self['valve'].segment_wall_ports[0]
+        n = self._n_cells
 
-        if K == 0:
-            if self.outer_thermal != 'expose':
-                self.connect(seg_wall, self['outer'].ports['heat'])
-            return []
+        def sfx(c):
+            return "" if n == 1 else f"_c{c}"
 
-        # --- thermal chain: fluid -> layer 0 -> ... -> layer K-1 -> outer ---
-        self.connect(seg_wall, self['wall_0'].ports['port_a'])
-        for k in range(K - 1):
-            self.connect(self[f'wall_{k}'].ports['port_b'],
-                         self[f'wall_{k + 1}'].ports['port_a'])
-        if self.outer_thermal != 'expose':
-            self.connect(self[f'wall_{K - 1}'].ports['port_b'],
-                         self['outer'].ports['heat'])
-
-        # --- permeation chain: fluid -> leaky layers in series -> env ---
         eqs = []
-        if self.any_leaky:
-            self.connect(self['valve'].segment_leak_ports[0],
-                         self['wall_0'].ports['leak_a'])
-            for k in range(self.n_leaky - 1):
-                self.connect(self[f'wall_{k}'].ports['leak_b'],
-                             self[f'wall_{k + 1}'].ports['leak_a'])
-            self.connect(self[f'wall_{self.n_leaky - 1}'].ports['leak_b'],
-                         self['env'].ports['leak'])
-            eqs.append(self['m_dot_leak_env'].symbol
-                       + self['env']['m_dot_leak'].symbol)
+        env_flow = 0
+        for c in range(n):
+            seg_wall = self['valve'].segment_wall_ports[c]
+            if K == 0:
+                if self.outer_thermal != 'expose':
+                    self.connect(seg_wall, self[f'outer{sfx(c)}'].ports['heat'])
+                continue
+            # --- thermal chain: fluid -> layer 0 -> ... -> layer K-1 -> outer ---
+            self.connect(seg_wall, self[f'wall_0{sfx(c)}'].ports['port_a'])
+            for k in range(K - 1):
+                self.connect(self[f'wall_{k}{sfx(c)}'].ports['port_b'],
+                             self[f'wall_{k + 1}{sfx(c)}'].ports['port_a'])
+            if self.outer_thermal != 'expose':
+                self.connect(self[f'wall_{K - 1}{sfx(c)}'].ports['port_b'],
+                             self[f'outer{sfx(c)}'].ports['heat'])
+
+            # --- permeation chain: fluid -> leaky layers in series -> env ---
+            if self.any_leaky:
+                self.connect(self['valve'].segment_leak_ports[c],
+                             self[f'wall_0{sfx(c)}'].ports['leak_a'])
+                for k in range(self.n_leaky - 1):
+                    self.connect(self[f'wall_{k}{sfx(c)}'].ports['leak_b'],
+                                 self[f'wall_{k + 1}{sfx(c)}'].ports['leak_a'])
+                self.connect(self[f'wall_{self.n_leaky - 1}{sfx(c)}'].ports['leak_b'],
+                             self[f'env{sfx(c)}'].ports['leak'])
+                env_flow = env_flow + self[f'env{sfx(c)}']['m_dot_leak'].symbol
+        if self.any_leaky and K > 0:
+            eqs.append(self['m_dot_leak_env'].symbol + env_flow)
         return eqs
 
 

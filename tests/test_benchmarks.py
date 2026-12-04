@@ -34,7 +34,8 @@ _BENCHMARKS_DIR = _PROJECT_ROOT / "benchmarks"
 
 # Discover every runnable benchmark (skip package/dunder and the `_harness`).
 BENCHMARK_SCRIPTS = sorted(
-    p.name for p in _BENCHMARKS_DIR.glob("*.py") if not p.name.startswith("_")
+    p.name for p in _BENCHMARKS_DIR.glob("*.py")
+    if not p.name.startswith("_") and p.name != "compare.py"   # a tool, not a benchmark
 )
 
 # Optional per-script CLI args to keep the CI sweep cheap (benchmarks default
@@ -43,7 +44,7 @@ _SCRIPT_ARGS = {
     "bench_segmented.py": ["smoke"],          # cheap N=2 both-engine build
     "bench_feos_vs_coolprop.py": ["5"],       # short stop_time
     "scaling_segmented_pipe.py": ["--smoke"],  # tiny size sweep
-    "bench_pipe_tree.py": ["--sizes", "0", "1", "2", "3", "4", "--repeats", "1"],  # 7..127 pipes
+    "bench_pipe_tree.py": ["--sizes", "0", "1", "2", "--repeats", "1"],  # 7..31 pipes, all pipe models
     "bench_hammer_validation.py": ["--stop", "0.02"],   # first 20 ms (HEOS)
     "fem_scaling.py": ["run", "--bores", "2", "--segments", "4", "--h", "0.08",
                        "--steps", "2", "--medium", "tabulated"],   # tiny FEM block

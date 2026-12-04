@@ -12,7 +12,7 @@ downstream end stops a steady flow of subcooled liquid nitrogen
 6.46 / 47.3 / 88.2 % of the pipe length; the published traces are 10 kHz.
 
 Model: `Pipe(dynamic="acoustic", wall_elasticity=True)` fed by a
-`PressureSource` (the HP tank) and closed by an `IncompressibleValve`
+`PressureSource` (the HP tank) and closed by a `ThrottleValve`
 whose opening REPLAYS the measured valve position (`CsvTable`).
 The boundary calibration is taken from the measured steady state:
 
@@ -92,7 +92,7 @@ from hydrogen import CoolPropMedium, Model, TabulatedMedium  # noqa: E402
 from hydrogen.components.control.control_components import CsvTable  # noqa: E402
 from hydrogen.components.thermofluid.assemblies import Pipe  # noqa: E402
 from hydrogen.components.thermofluid.flow import (  # noqa: E402
-    IncompressibleValve,
+    ThrottleValve,
     PressureOutlet,
     PressureSource,
 )
@@ -200,7 +200,7 @@ def build_rig(med, case: str, cal, N: int, trim_exp: float):
             # Choked (cavitating) ball valve: ISA liquid-choking clamp with
             # the real vapor pressure, HEM so the flashing outlet state is
             # dome-safe, progressive trim replaying the measured position.
-            self.add_component("valve", IncompressibleValve(
+            self.add_component("valve", ThrottleValve(
                 med, Kv=cal["Kv"], D=D_BORE, opening=1.0,
                 trim_exp=trim_exp, p_vap=cal["p_vap"], FL=FL_VALVE,
                 FF=cal["FF"], p_eps=100.0, multiphase="HEM"))

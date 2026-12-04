@@ -36,6 +36,20 @@ spline evaluations:
   in `CoolPropMedium`.  The ``*_ph_hem`` functions are therefore the SAME
   functions as the single-phase ones (the tabulated surface *is* the
   smooth HEM surface).
+* **Windows crossing the critical pressure** (source with
+  ``critical_point()``): two pressure blocks meet at the seam
+  ``p_s = p_crit (1 + 1e-9)`` (CoolProp cannot flash liquid-like states at
+  exactly p_crit).  Below it, the dome-conforming block, fitted in
+  ``xi = ((p_s - p) / (p_s - p_min))^(1/3)``: the saturation lines have a
+  vertical tangent at the critical point (``h_v - h_l ~ (p_crit - p)^0.33``),
+  and fitted in p their mapping pollutes ``d/dp`` even far from the dome,
+  while in xi they and the mapped surfaces are smooth.  Both lines end at
+  ``h_crit``, with the properties of the seam row there.  Above it, a
+  single-phase block whose liquid-like / gas-like surfaces split at the
+  constant ``h_crit``, so its nodes on the seam row coincide with the dome
+  block's: values are continuous across p_crit by construction (slopes are
+  blended across ``h_crit`` like at a saturation edge, and jump slightly
+  across p_crit).
 
 Backend protocol (what a source medium must provide):
 
@@ -51,6 +65,9 @@ Backend protocol (what a source medium must provide):
   `CoolPropMedium.sample_saturation`).  Temperatures come as ``T_l``
   (bubble) and ``T_v`` (dew); a source that only gives ``T_sat`` is treated
   as a pure fluid (``T_l = T_v = T_sat``).
+* ``critical_point()`` -- optional; a dict with at least ``p``, ``h``
+  (see `CoolPropMedium.critical_point`).  Needed only for a dome window that
+  crosses the critical pressure.
 
 Outside the window, evaluation clamps to the window edge and extends
 linearly (C^1), so a stray Newton iterate gets a finite, monotone pull
@@ -58,8 +75,28 @@ back instead of polynomial-extrapolation garbage.
 
 The sampled tables are cached on disk (`~/.cache/hydrogen`, same location
 and env overrides as the lambdify cache) keyed by fluid/backend/window/
-resolution, so the one-time sampling cost (~n_p*n_h source flashes) is
-paid once per configuration.
+resolution, the source library version and its enthalpy reference state, so
+the one-time sampling cost (~n_p*n_h source flashes) is paid once per
+configuration.  Files are written atomically; with ``comm`` (an MPI
+communicator) rank 0 builds or loads the tables and broadcasts them.
+
+Extendable tables (``extend=True``, single-phase windows)
+----------------------------------------------------------
+The window is laid on a fixed lattice of TILES, uniform in ``(ln p, h)`` and
+anchored to the initial window: every tile has ``tile_n`` intervals per axis
+and its nodes sit on global lattice indices, so a tile's samples never depend
+on when, where or on which MPI rank it was built.  When a run leaves the built
+tiles, `Model` notices it at the next ACCEPTED step (or after `initialise`):
+it re-evaluates the residuals once at the committed state with the media in
+probe mode, and each medium grows its rectangle of tiles to cover the probed
+``(p, h)`` box plus a quarter-tile margin -- so the table normally grows
+before a state leaves it.  Newton trial iterates never trigger sampling; they
+use the clamped C^1 extension.  New tiles are sampled (or loaded from their
+own cache file), the global surface is re-fitted over the grown rectangle and
+the evaluation caches are cleared.  Growth stops at the source's validity
+limits (``T_min``/``T_max``/``p_max`` when it exposes them), at
+``max_tiles`` tiles per axis, and at the two-phase dome (an extendable table
+is single-phase; a dome window keeps the fixed dome-conforming tables).
 """
 
 from __future__ import annotations
@@ -67,6 +104,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import warnings
 from bisect import bisect_left
 from collections import OrderedDict
 from pathlib import Path
@@ -96,7 +135,79 @@ _SAT_KEYS = ("h_l", "h_v", "T_l", "T_v", "rho_l", "rho_v", "mu_l", "mu_v",
 _SAT_FALLBACK = {"T_l": "T_sat", "T_v": "T_l"}
 
 #: 2: bubble + dew temperatures (``sat_T_l`` / ``sat_T_v``) replace ``sat_T_sat``.
-_TABLE_CACHE_VERSION = 2
+#: 3: source library version + enthalpy reference state in the key.
+_TABLE_CACHE_VERSION = 3
+
+
+def _source_signature(source):
+    """What must invalidate a cached table besides the window: the source's
+    property library version and its enthalpy reference state (h at a fixed
+    reference point -- CoolProp's IIR / NBP / ASHRAE / user reference states
+    all shift it)."""
+    lib = type(source).__module__.split(".")[0]
+    try:
+        if "CoolProp" in str(getattr(source, "backend", "")) or \
+                type(source).__name__ == "CoolPropMedium":
+            import CoolProp
+            lib = f"CoolProp {CoolProp.__version__}"
+    except Exception:
+        pass
+    ref = "na"
+    for p, T in ((101325.0, 298.15), (1e6, 500.0)):
+        try:
+            ref = f"{float(source.eval_h_pT(p, T)):.9g}@{p:g},{T:g}"
+            break
+        except Exception:
+            continue
+    return {"lib": lib, "href": ref}
+
+
+def _atomic_savez(path, data):
+    """Write an ``.npz`` atomically (temp file + rename): concurrent writers
+    (MPI ranks, parallel test runs) never leave a half-written cache file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    with open(tmp, "wb") as f:
+        np.savez_compressed(f, **data)
+    os.replace(tmp, path)
+
+
+def _load_npz(path):
+    try:
+        with np.load(path) as z:
+            return {k: z[k] for k in z.files}
+    except Exception:
+        return None
+
+
+def _is_parallel(comm):
+    return comm is not None and getattr(comm, "size", 1) > 1
+
+
+class _LogPSurface:
+    """Single-phase surface fitted on ``(x = ln p, h)`` -- the lattice of an
+    extendable table.  Same evaluation interface as `_MappedSurface`; the
+    chain rule through ``x = ln p`` gives ``f_p = F_x / p`` and
+    ``f_pp = (F_xx - F_x) / p^2``."""
+
+    def __init__(self, x_grid, h_grid, values):
+        self._spl = _Bicubic2D(x_grid, h_grid, values)
+
+    def eval(self, p, h, order=2, sat_t=None):
+        F, Fx, Fh, Fxx, Fxh, Fhh = self._spl.ev_all(np.log(p), h, order=order)
+        ip = 1.0 / p
+        if order < 2:
+            zero = np.zeros_like(F)
+            return F, Fx * ip, Fh, zero, zero, zero
+        return F, Fx * ip, Fh, (Fxx - Fx) * ip * ip, Fxh * ip, Fhh
+
+    def scalar_eval(self, p, h, order=2, sat_t=None):
+        F, Fx, Fh, Fxx, Fxh, Fhh = self._spl.scalar_all(math.log(p), h, order=order)
+        ip = 1.0 / p
+        if order < 2:
+            return F, Fx * ip, Fh, 0.0, 0.0, 0.0
+        return F, Fx * ip, Fh, (Fxx - Fx) * ip * ip, Fxh * ip, Fhh
 
 
 def _quintic_smoothstep(t):
@@ -197,6 +308,54 @@ class _Sat1D:
         f1 = (3.0 * c3 * t + 2.0 * c2) * t + c1
         f2 = 6.0 * c3 * t + 2.0 * c2
         return f, f1, f2
+
+
+class _XiMap:
+    """``xi(p) = ((p_s - p) / D)^(1/3)`` with its first two p-derivatives:
+    the abscissa of the dome block of a window that crosses p_crit, in which
+    the saturation lines (vertical tangent at the critical point) are
+    smooth.  Pressures at or above the seam use a tiny floor on xi (the
+    caller only sends pressures below the seam)."""
+
+    _R_FLOOR = 1e-15
+
+    def __init__(self, p_s, D):
+        self.p_s = float(p_s)
+        self.D = float(D)
+
+    def __call__(self, p):
+        r = np.maximum((self.p_s - np.asarray(p, dtype=float)) / self.D,
+                       self._R_FLOOR)
+        x = np.cbrt(r)
+        x1 = -1.0 / (3.0 * self.D * x * x)
+        x2 = -2.0 / (9.0 * self.D * self.D * x ** 5)
+        return x, x1, x2
+
+    def scalar(self, p):
+        r = (self.p_s - p) / self.D
+        r = self._R_FLOOR if r < self._R_FLOOR else r
+        x = r ** (1.0 / 3.0)
+        return (x, -1.0 / (3.0 * self.D * x * x),
+                -2.0 / (9.0 * self.D * self.D * x ** 5))
+
+
+class _SatOnXi:
+    """A `_Sat1D` fitted over xi, evaluated as a function of p (chain rule
+    through `_XiMap`); same interface as `_Sat1D`."""
+
+    def __init__(self, spl, xmap):
+        self._spl = spl
+        self._xmap = xmap
+
+    def __call__(self, p):
+        x, x1, x2 = self._xmap(p)
+        f, fx, fxx = self._spl(x)
+        return f, fx * x1, fxx * x1 * x1 + fx * x2
+
+    def scalar(self, p):
+        x, x1, x2 = self._xmap.scalar(p)
+        f, fx, fxx = self._spl.scalar(x)
+        return f, fx * x1, fxx * x1 * x1 + fx * x2
 
 
 class _Bicubic2D:
@@ -344,14 +503,31 @@ class _MappedSurface:
     """
 
     def __init__(self, p_grid, sigma_grid, values, kind, h_lo, h_hi,
-                 sat_a=None, sat_b=None):
+                 sat_a=None, sat_b=None, xmap=None):
+        # With `xmap` (an `_XiMap`) the abscissa is xi(p), not p: `p_grid`
+        # then holds the xi nodes and `_spl_all` converts to p-derivatives.
         self._spl = _Bicubic2D(p_grid, sigma_grid, values)
+        self._xmap = xmap
         self._kind = kind
         self._h_lo = float(h_lo)
         self._h_hi = float(h_hi)
         # `sat_a`: the h-offset spline (h_l for liquid upper edge, h_v for
         # vapor lower edge); only the relevant one is used per kind.
         self._sat = sat_a if kind == "liquid" else sat_b
+
+    def _spl_all(self, p, sc, order):
+        if self._xmap is None:
+            return self._spl.ev_all(p, sc, order=order)
+        x, x1, x2 = self._xmap(p)
+        F, Fx, Fs, Fxx, Fxs, Fss = self._spl.ev_all(x, sc, order=2)
+        return F, Fx * x1, Fs, Fxx * x1 * x1 + Fx * x2, Fxs * x1, Fss
+
+    def _spl_all_s(self, p, sc, order):
+        if self._xmap is None:
+            return self._spl.scalar_all(p, sc, order=order)
+        x, x1, x2 = self._xmap.scalar(p)
+        F, Fx, Fs, Fxx, Fxs, Fss = self._spl.scalar_all(x, sc, order=2)
+        return F, Fx * x1, Fs, Fxx * x1 * x1 + Fx * x2, Fxs * x1, Fss
 
     def _sigma(self, p, h, sat_t=None):
         """sigma and its mapping derivatives; returns
@@ -392,7 +568,7 @@ class _MappedSurface:
             extended = bool(np.any(e != 0.0))
         else:
             sc, e, extended = sig, 0.0, False
-        F, Fp, Fs, Fpp, Fps, Fss = self._spl.ev_all(
+        F, Fp, Fs, Fpp, Fps, Fss = self._spl_all(
             p, sc, order=2 if (order >= 2 or extended) else 1)
         if extended:
             F = F + Fs * e
@@ -435,7 +611,7 @@ class _MappedSurface:
         else:
             sc, e = sig, 0.0
         extended = e != 0.0
-        F, Fp, Fs, Fpp, Fps, Fss = self._spl.scalar_all(
+        F, Fp, Fs, Fpp, Fps, Fss = self._spl_all_s(
             p, sc, order=2 if (order >= 2 or extended) else 1)
         if extended:
             F = F + Fs * e
@@ -449,6 +625,139 @@ class _MappedSurface:
                 Fpp + 2.0 * Fps * s_p + Fss * s_p ** 2 + Fs * s_pp,
                 Fps * s_h + Fss * s_p * s_h + Fs * s_ph,
                 Fss * s_h ** 2)
+
+
+# ---------------------------------------------------------------------------
+# numba kernel (compiled templates; see `TabulatedMedium.numba_table`)
+# ---------------------------------------------------------------------------
+
+#: evaluator key -> (property, derivative component); components are
+#: 0 f, 1 f_p, 2 f_h, 3 f_pp, 4 f_ph, 5 f_hh
+_EV_TABLE_SPEC = {}
+for _prop, _order in _PROPS.items():
+    _EV_TABLE_SPEC[f"{_prop}_ph"] = (_prop, 0)
+    _EV_TABLE_SPEC[f"d{_prop}_ph_dp"] = (_prop, 1)
+    _EV_TABLE_SPEC[f"d{_prop}_ph_dh"] = (_prop, 2)
+    if _order >= 2:
+        _EV_TABLE_SPEC[f"dd{_prop}_ph_dp_dp"] = (_prop, 3)
+        _EV_TABLE_SPEC[f"dd{_prop}_ph_dp_dh"] = (_prop, 4)
+        _EV_TABLE_SPEC[f"dd{_prop}_ph_dh_dh"] = (_prop, 5)
+del _prop, _order
+
+
+def _tab_kernel_py(p, h, x, y, A, lim, comp):
+    """One derivative component of a single-phase table surface over arrays
+    ``p``, ``h`` -- the numba counterpart of `TabulatedMedium._eval_prop`:
+    window clamping, the bicubic patch ``A`` on axes ``x`` (p, or ln p when
+    ``lim[5]``) and ``y`` (h), and the same C^1 extension outside the window
+    (log-linear for positive properties, ``lim[4]``)."""
+    p_min, p_max, h_min, h_max = lim[0], lim[1], lim[2], lim[3]
+    positive = lim[4] != 0.0
+    log_p = lim[5] != 0.0
+    nx2 = x.shape[0] - 2
+    ny2 = y.shape[0] - 2
+    n = p.shape[0]
+    out = np.empty(n)
+    for k in range(n):
+        pk = p[k]
+        hk = h[k]
+        pc = min(max(pk, p_min), p_max)
+        hc = min(max(hk, h_min), h_max)
+        xc = math.log(pc) if log_p else pc
+        i = np.searchsorted(x, xc) - 1
+        if i < 0:
+            i = 0
+        elif i > nx2:
+            i = nx2
+        j = np.searchsorted(y, hc) - 1
+        if j < 0:
+            j = 0
+        elif j > ny2:
+            j = ny2
+        hx = x[i + 1] - x[i]
+        hy = y[j + 1] - y[j]
+        u = (xc - x[i]) / hx
+        v = (hc - y[j]) / hy
+        # patch f = U(u) . A[i, j] . V(v)^T: Horner in v per row, then in u
+        s0 = s1 = s2 = s3 = 0.0
+        d0 = d1 = d2 = d3 = 0.0
+        e0 = e1 = e2 = e3 = 0.0
+        for m in range(4):
+            a0 = A[i, j, m, 0]
+            a1 = A[i, j, m, 1]
+            a2 = A[i, j, m, 2]
+            a3 = A[i, j, m, 3]
+            sv = ((a3 * v + a2) * v + a1) * v + a0
+            sdv = (3.0 * a3 * v + 2.0 * a2) * v + a1
+            sddv = 6.0 * a3 * v + 2.0 * a2
+            if m == 0:
+                s0, d0, e0 = sv, sdv, sddv
+            elif m == 1:
+                s1, d1, e1 = sv, sdv, sddv
+            elif m == 2:
+                s2, d2, e2 = sv, sdv, sddv
+            else:
+                s3, d3, e3 = sv, sdv, sddv
+        f = ((s3 * u + s2) * u + s1) * u + s0
+        fx = ((3.0 * s3 * u + 2.0 * s2) * u + s1) / hx
+        fxx = (6.0 * s3 * u + 2.0 * s2) / (hx * hx)
+        fy = (((d3 * u + d2) * u + d1) * u + d0) / hy
+        fxy = ((3.0 * d3 * u + 2.0 * d2) * u + d1) / (hx * hy)
+        fyy = (((e3 * u + e2) * u + e1) * u + e0) / (hy * hy)
+        if log_p:                       # x = ln p: chain rule to p
+            ip = 1.0 / pc
+            fpp = (fxx - fx) * ip * ip
+            fp = fx * ip
+            fph = fxy * ip
+        else:
+            fp, fpp, fph = fx, fxx, fxy
+        dp = pk - pc
+        dh = hk - hc
+        if dp != 0.0 or dh != 0.0:
+            if positive:
+                uarg = (fp * dp + fy * dh) / f
+                if uarg > 40.0:
+                    uarg = 40.0
+                elif uarg < -40.0:
+                    uarg = -40.0
+                g = math.exp(uarg)
+                f *= g
+                fp *= g
+                fy *= g
+                fpp *= g
+                fph *= g
+                fyy *= g
+            else:
+                f = f + fp * dp + fy * dh
+        if comp == 0:
+            out[k] = f
+        elif comp == 1:
+            out[k] = fp
+        elif comp == 2:
+            out[k] = fy
+        elif comp == 3:
+            out[k] = fpp
+        elif comp == 4:
+            out[k] = fph
+        else:
+            out[k] = fyy
+    return out
+
+
+_TAB_KERNEL = None
+
+
+def numba_table_kernel():
+    """The compiled `_tab_kernel_py` (numba, cached on disk), built on first
+    use; None when numba is not installed."""
+    global _TAB_KERNEL
+    if _TAB_KERNEL is None:
+        try:
+            from numba import njit
+        except ImportError:
+            return None
+        _TAB_KERNEL = njit(cache=True, nogil=True)(_tab_kernel_py)
+    return _TAB_KERNEL
 
 
 class TabulatedMedium:
@@ -486,11 +795,25 @@ class TabulatedMedium:
     validate :
         After building, compare the surrogate against the source on an
         offset probe grid and warn if the relative error exceeds ~1e-3.
+    extend :
+        Grow the table on demand when a run leaves it (see the module
+        docstring; single-phase windows only -- a window that meets the
+        two-phase dome keeps the fixed dome-conforming tables and ignores it).
+    tile_n :
+        Intervals per tile axis of an extendable table; the initial window
+        holds ``~(n_p - 1) / tile_n`` x ``~(n_h - 1) / tile_n`` tiles.
+    max_tiles :
+        Cap on the tiles per axis an extendable table may grow to.
+    comm :
+        Optional MPI communicator: rank 0 builds / loads the tables and
+        broadcasts them, and growth decisions are reduced over all ranks so
+        every rank keeps an identical table.
     """
 
     def __init__(self, source, p_range, h_range, n_p=160, n_h=160,
                  two_phase="auto", blend_width=2000.0, cache=True,
-                 validate=True, disable_warnings=None):
+                 validate=True, disable_warnings=None, extend=False,
+                 tile_n=40, max_tiles=64, comm=None):
         self.source = source
         self.medium = source.medium
         self.backend = f"TAB({getattr(source, 'backend', type(source).__name__)})"
@@ -504,6 +827,24 @@ class TabulatedMedium:
         self.n_p = int(n_p)
         self.n_h = int(n_h)
         self.blend_width = float(blend_width)
+        self.comm = comm
+        self._cache_enabled = bool(cache)
+        # Small LRU so the value + up-to-5 partial lookups a single template
+        # makes at the SAME (p, h) pay the surface evaluation once.
+        self._eval_cache = OrderedDict()
+        self._eval_cache_size = 64
+        self._scalar_cache = {}
+        self._base_p_range = (self.p_min, self.p_max)
+        self._base_h_range = (self.h_min, self.h_max)
+        self._probing = False
+        self._probe_box = None
+        self._growth_notes = set()
+        # (p_crit, h_crit) and the single-phase surfaces above p_crit, for a
+        # dome window that crosses the critical pressure
+        self._crit = None
+        self._sup_surf = {}
+        #: number of times the table grew (extendable tables)
+        self.n_extensions = 0
 
         # --- decide two-phase handling -------------------------------------
         can_sat = hasattr(source, "sample_saturation")
@@ -518,19 +859,20 @@ class TabulatedMedium:
                 "restrict the window to a single-phase region "
                 "(two_phase=False).")
 
-        # --- build or load the tables ---------------------------------------
-        data = self._load_cached_tables() if cache else None
-        if data is None:
-            data = self._sample_tables()
-            if cache:
-                self._store_cached_tables(data)
-        self._build_splines(data)
+        self.extend = bool(extend) and not self._two_phase
+        if extend and self._two_phase:
+            self._note("the window meets the two-phase dome; extendable tables "
+                       "are single-phase, so this one keeps its fixed window")
+        if self.p_min <= 0.0 and self.extend:
+            raise ValueError("TabulatedMedium(extend=True): p_range must be > 0 "
+                             "(the lattice is uniform in ln p)")
 
-        # Small LRU so the value + up-to-5 partial lookups a single template
-        # makes at the SAME (p, h) pay the surface evaluation once.
-        self._eval_cache = OrderedDict()
-        self._eval_cache_size = 64
-        self._scalar_cache = {}
+        # --- build or load the tables ---------------------------------------
+        if self.extend:
+            self._init_lattice(int(tile_n), int(max_tiles))
+        else:
+            data = self._root_only(self._build_or_load)
+            self._build_splines(data)
 
         if validate:
             self._validate()
@@ -662,14 +1004,75 @@ class TabulatedMedium:
             if isinstance(free, list):
                 free.clear()
 
+    #: The two blocks of a window crossing p_crit meet at the SEAM pressure
+    #: p_crit * (1 + this): CoolProp cannot flash liquid-like states at
+    #: exactly p_crit, a hair above it can.
+    _SEAM_OFFSET = 1e-9
+
+    def _crossing_critical_point(self):
+        """The source's critical point (dict, see
+        `CoolPropMedium.critical_point`) when this dome window crosses the
+        critical pressure, else None."""
+        fn = getattr(self.source, "critical_point", None)
+        if not self._two_phase or fn is None:
+            return None
+        try:
+            crit = fn()
+        except Exception:
+            return None
+        return crit if self.p_min < crit["p"] < self.p_max else None
+
+    def _split_counts(self, p_c):
+        """Pressure nodes below / above ``p_c`` (both blocks share the node
+        at ``p_c``): ``n_p`` split by pressure span, at least 16 each."""
+        f = (p_c - self.p_min) / (self.p_max - self.p_min)
+        n_sub = max(16, int(round((self.n_p - 1) * f)) + 1)
+        n_sup = max(16, int(round((self.n_p - 1) * (1.0 - f))) + 1)
+        return n_sub, n_sup
+
     def _sample_tables_impl(self):
-        pg = self._p_grid()
         sg = self._sigma_grid()
+        crit = self._crossing_critical_point()
+        if crit is not None:
+            # Two pressure blocks meeting at the seam p_s (= p_crit): the
+            # dome-conforming block below and a single-phase block above.
+            # Below, the saturation lines have a vertical tangent at p_crit
+            # (h_v - h_l ~ (p_crit - p)^0.33), so that block is fitted in
+            # xi = ((p_s - p) / (p_s - p_min))^(1/3), in which the lines and
+            # the mapped surfaces are smooth; xi = 0 is the seam.
+            p_s = float(crit["p"]) * (1.0 + self._SEAM_OFFSET)
+            h_c = float(crit["h"])
+            n_sub, n_sup = self._split_counts(p_s)
+            xi = np.sin(0.5 * np.pi * np.arange(n_sub) / (n_sub - 1))
+            pg = p_s - (p_s - self.p_min) * xi ** 3      # descending, pg[0] = p_s
+            pg[-1] = self.p_min
+            data_xi = {"xi_grid": xi, "xi_map": np.array([p_s, p_s - self.p_min])}
+        else:
+            pg = self._p_grid()
         data = {"p_grid": pg, "sigma_grid": sg,
                 "two_phase": np.array(self._two_phase)}
+        if crit is not None:
+            data.update(data_xi)
 
         if self._two_phase:
-            sat = self.source.sample_saturation(pg)
+            if crit is not None:
+                # No saturation flash exists at p_crit: the dome closes there,
+                # both lines end at the critical state.
+                # The line ends take the properties of the shared p_crit row at
+                # h_crit (sampled like that row), so the dome block and the
+                # single-phase block meet exactly there too.
+                sat = dict(self.source.sample_saturation(pg[1:]))
+                p_row = np.array([[p_s]])
+                at_c = {"h": h_c}
+                for prop in _PROPS:
+                    v = float(self._source_batch(prop, p_row, np.array([[h_c]]))[0, 0])
+                    at_c[prop] = v if np.isfinite(v) else float(crit.get(prop, np.nan))
+                for key in list(sat):
+                    base = key.split("_")[0]
+                    sat[key] = np.insert(np.asarray(sat[key], dtype=float), 0,
+                                         at_c.get(base, np.nan))
+            else:
+                sat = self.source.sample_saturation(pg)
             h_l_raw = np.asarray(sat["h_l"], dtype=float)
             n_bad = int((~np.isfinite(h_l_raw)).sum())
             if n_bad > max(2, 0.02 * h_l_raw.size):
@@ -677,7 +1080,8 @@ class TabulatedMedium:
                     f"TabulatedMedium({self.medium}): the saturation line "
                     f"could not be sampled at {n_bad}/{h_l_raw.size} grid "
                     f"pressures -- the window likely crosses the critical "
-                    f"pressure.  Cap p_range below p_crit (or pass "
+                    f"pressure, and the source has no `critical_point()` to "
+                    f"split it there.  Cap p_range below p_crit (or pass "
                     f"two_phase=False for a supercritical window).")
             sat = dict(sat)
             for key, alt in _SAT_FALLBACK.items():
@@ -742,6 +1146,27 @@ class TabulatedMedium:
                 vals = self._source_batch(prop, P, H)
                 n_filled += self._fill_nans_along_h(vals)
                 data[f"{tag}_{prop}"] = vals
+        if crit is not None:
+            # Above p_crit the single-phase surfaces keep the liquid-like /
+            # gas-like split at the constant enthalpy h_crit, so their
+            # nodes on the p_crit row coincide with the dome block's (whose
+            # saturation lines both end at h_crit): values are continuous
+            # across p_crit by construction.
+            pg_s = p_s + (self.p_max - p_s) * self._chebyshev(n_sup)
+            pg_s[0], pg_s[-1] = p_s, self.p_max
+            data["crit"] = np.array([p_s, h_c])
+            data["sup_p_grid"] = pg_s
+            for tag, _edge in regions:
+                if tag == "liq":
+                    H = self.h_min + sg[None, :] * (h_c - self.h_min)
+                else:
+                    H = h_c + sg[None, :] * (self.h_max - h_c)
+                H = np.broadcast_to(H, (pg_s.size, sg.size)).copy()
+                P = np.broadcast_to(pg_s[:, None], H.shape).copy()
+                for prop in _PROPS:
+                    vals = self._source_batch(prop, P, H)
+                    n_filled += self._fill_nans_along_h(vals)
+                    data[f"sup_{tag}_{prop}"] = vals
         if n_filled and not self.disable_warnings:
             print(f"TabulatedMedium({self.medium}): {n_filled} failed source "
                   f"samples filled by neighbour interpolation")
@@ -753,9 +1178,14 @@ class TabulatedMedium:
         self._two_phase = bool(np.asarray(data["two_phase"]))
         self._sat = {}
         self._surf = {}
+        xmap = None
+        if "xi_map" in data:
+            xmap = _XiMap(*(float(v) for v in np.asarray(data["xi_map"])))
+            pg = np.asarray(data["xi_grid"])        # the dome block's abscissa
         if self._two_phase:
             for key in _SAT_KEYS:
-                self._sat[key] = _Sat1D(pg, np.asarray(data[f"sat_{key}"]))
+                spl = _Sat1D(pg, np.asarray(data[f"sat_{key}"]))
+                self._sat[key] = spl if xmap is None else _SatOnXi(spl, xmap)
             sat_hl = self._sat["h_l"]
             sat_hv = self._sat["h_v"]
             self._has_liq = f"liq_{next(iter(_PROPS))}" in data
@@ -764,11 +1194,11 @@ class TabulatedMedium:
                 if self._has_liq:
                     self._surf[f"liq_{prop}"] = _MappedSurface(
                         pg, sg, np.asarray(data[f"liq_{prop}"]), "liquid",
-                        self.h_min, self.h_max, sat_a=sat_hl)
+                        self.h_min, self.h_max, sat_a=sat_hl, xmap=xmap)
                 if self._has_vap:
                     self._surf[f"vap_{prop}"] = _MappedSurface(
                         pg, sg, np.asarray(data[f"vap_{prop}"]), "vapor",
-                        self.h_min, self.h_max, sat_b=sat_hv)
+                        self.h_min, self.h_max, sat_b=sat_hv, xmap=xmap)
         else:
             self._has_liq = self._has_vap = False
             h_grid = self.h_min + sg * (self.h_max - self.h_min)
@@ -776,20 +1206,42 @@ class TabulatedMedium:
                 self._surf[f"all_{prop}"] = _MappedSurface(
                     pg, h_grid, np.asarray(data[f"all_{prop}"]), "plain",
                     self.h_min, self.h_max)
+        self._crit = None
+        self._sup_surf = {}
+        if "crit" in data:
+            p_c, h_c = (float(v) for v in np.asarray(data["crit"]))
+            self._crit = (p_c, h_c)
+            pg_s = np.asarray(data["sup_p_grid"])
+            edge = _Sat1D(pg_s, np.full(pg_s.shape, h_c))
+            for prop in _PROPS:
+                for tag, kind in (("liq", "liquid"), ("vap", "vapor")):
+                    key = f"sup_{tag}_{prop}"
+                    if key in data:
+                        self._sup_surf[f"{tag}_{prop}"] = _MappedSurface(
+                            pg_s, sg, np.asarray(data[key]), kind,
+                            self.h_min, self.h_max, sat_a=edge, sat_b=edge)
 
     # --- disk cache ---------------------------------------------------------
+
+    def _signature(self):
+        if not hasattr(self, "_sig"):
+            self._sig = _source_signature(self.source)
+        return self._sig
 
     def _cache_key(self):
         payload = json.dumps({
             "v": _TABLE_CACHE_VERSION, "fluid": self.medium,
             "src": f"{type(self.source).__name__}:{getattr(self.source, 'backend', '')}",
+            "sig": self._signature(),
             "p": [self.p_min, self.p_max], "h": [self.h_min, self.h_max],
             "n": [self.n_p, self.n_h], "two_phase": self._two_phase,
+            # windows crossing p_crit: layout tag (dome block in xi + block above)
+            **({"xcrit": 1} if self._crossing_critical_point() is not None else {}),
         }, sort_keys=True)
         return hashlib.md5(payload.encode()).hexdigest()
 
     def _cache_path(self):
-        base = lambda_cache_default_dir()
+        base = lambda_cache_default_dir() if self._cache_enabled else None
         if base is None:
             return None
         return Path(base) / f"proptab_{self._cache_key()}.npz"
@@ -798,21 +1250,302 @@ class TabulatedMedium:
         path = self._cache_path()
         if path is None or not path.exists():
             return None
-        try:
-            with np.load(path) as z:
-                return {k: z[k] for k in z.files}
-        except Exception:
-            return None
+        return _load_npz(path)
 
     def _store_cached_tables(self, data):
         path = self._cache_path()
         if path is None:
             return
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(path, **data)
+            _atomic_savez(path, data)
         except Exception:
             pass  # cache is best-effort (e.g. read-only sandbox)
+
+    def _build_or_load(self):
+        data = self._load_cached_tables()
+        if data is None:
+            data = self._sample_tables()
+            self._store_cached_tables(data)
+        return data
+
+    def _root_only(self, fn):
+        """Run ``fn`` on rank 0 only and broadcast its result (serial: just
+        call it).  An exception on rank 0 is re-raised on every rank."""
+        if not _is_parallel(self.comm):
+            return fn()
+        res, err = None, None
+        if self.comm.rank == 0:
+            try:
+                res = fn()
+            except Exception as exc:          # noqa: BLE001 - re-raised below
+                err = f"{type(exc).__name__}: {exc}"
+        res, err = self.comm.bcast((res, err), root=0)
+        if err is not None:
+            raise RuntimeError(f"TabulatedMedium (rank 0): {err}")
+        return res
+
+    def _note(self, text):
+        """One warning per distinct message (growth limits, dome, ...)."""
+        if text in self._growth_notes:
+            return
+        self._growth_notes.add(text)
+        # not gated by `disable_warnings` (that silences property-library
+        # noise): a table that cannot cover the run is the user's business
+        warnings.warn(f"TabulatedMedium({self.medium}): {text}", stacklevel=3)
+
+    # --- extendable tables: tile lattice ------------------------------------
+
+    def _init_lattice(self, tile_n, max_tiles):
+        m = max(4, tile_n)
+        tp = max(1, round((self.n_p - 1) / m))
+        th = max(1, round((self.n_h - 1) / m))
+        x_lo, x_hi = math.log(self.p_min), math.log(self.p_max)
+        self._lat = {"m": m, "x0": x_lo, "dx": (x_hi - x_lo) / (tp * m),
+                     "y0": self.h_min, "dy": (self.h_max - self.h_min) / (th * m)}
+        self._max_tiles = int(max_tiles)
+        self._tiles = {}
+        self._rect = (0, tp - 1, 0, th - 1)          # (i0, i1, j0, j1)
+        self._limits = self._source_limits()
+        self._load_tiles(self._tiles_of(self._rect))
+        self._rebuild_from_tiles()
+
+    def _source_limits(self):
+        """``(p_max, T_min, T_max)`` of the source's equation of state where
+        it exposes them (CoolProp), else ``None`` entries."""
+        st = getattr(self.source, "abstarct_state_ph", None)
+        try:
+            return (float(st.pmax()), float(st.Tmin()), float(st.Tmax()))
+        except Exception:
+            return (None, None, None)
+
+    @staticmethod
+    def _tiles_of(rect):
+        i0, i1, j0, j1 = rect
+        return [(i, j) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1)]
+
+    def _node_x(self, g):
+        return self._lat["x0"] + self._lat["dx"] * np.asarray(g, dtype=float)
+
+    def _node_h(self, g):
+        return self._lat["y0"] + self._lat["dy"] * np.asarray(g, dtype=float)
+
+    def _tile_key(self):
+        lat = self._lat
+        payload = json.dumps({
+            "v": _TABLE_CACHE_VERSION, "fluid": self.medium,
+            "src": f"{type(self.source).__name__}:{getattr(self.source, 'backend', '')}",
+            "sig": self._signature(),
+            "lat": [repr(lat["x0"]), repr(lat["dx"]), repr(lat["y0"]),
+                    repr(lat["dy"]), lat["m"]],
+        }, sort_keys=True)
+        return hashlib.md5(payload.encode()).hexdigest()
+
+    def _tile_path(self, i, j):
+        base = lambda_cache_default_dir() if self._cache_enabled else None
+        if base is None:
+            return None
+        return Path(base) / f"proptab_{self._tile_key()}_t{i}_{j}.npz"
+
+    def _sample_tile(self, i, j):
+        """Raw source samples (NaN where the source fails) on tile (i, j);
+        nodes on global lattice indices, so shared edges are identical."""
+        m = self._lat["m"]
+        P = np.exp(self._node_x(i * m + np.arange(m + 1)))[:, None]
+        H = self._node_h(j * m + np.arange(m + 1))[None, :]
+        P, H = np.broadcast_arrays(P, H)
+        P, H = P.copy(), H.copy()
+        prev_pool = getattr(self.source, "batch_state_pool_size", None)
+        try:
+            if prev_pool is not None:
+                self.source.batch_state_pool_size = 1
+            return {prop: self._source_batch(prop, P, H) for prop in _PROPS}
+        finally:
+            if prev_pool is not None:
+                self.source.batch_state_pool_size = prev_pool
+            free = getattr(self.source, "_batch_state_free_ph", None)
+            if isinstance(free, list):
+                free.clear()
+
+    def _load_tiles(self, tiles):
+        """Make every tile in ``tiles`` available (cache, else sample); rank 0
+        does the work under MPI."""
+        missing = [t for t in tiles if t not in self._tiles]
+        if not missing:
+            return
+
+        def work():
+            out = {}
+            for (i, j) in missing:
+                path = self._tile_path(i, j)
+                data = _load_npz(path) if path is not None and path.exists() else None
+                if data is None:
+                    data = self._sample_tile(i, j)
+                    if path is not None:
+                        try:
+                            _atomic_savez(path, data)
+                        except Exception:
+                            pass
+                out[(i, j)] = data
+            return out
+
+        self._tiles.update(self._root_only(work))
+
+    def _rebuild_from_tiles(self):
+        """Assemble the built rectangle into one grid and re-fit the surfaces."""
+        i0, i1, j0, j1 = self._rect
+        m = self._lat["m"]
+        nx, ny = (i1 - i0 + 1) * m + 1, (j1 - j0 + 1) * m + 1
+        x = self._node_x(i0 * m + np.arange(nx))
+        h = self._node_h(j0 * m + np.arange(ny))
+        n_filled = 0
+        surf = {}
+        for prop in _PROPS:
+            G = np.full((nx, ny), np.nan)
+            for (i, j) in self._tiles_of(self._rect):
+                a, b = (i - i0) * m, (j - j0) * m
+                G[a:a + m + 1, b:b + m + 1] = self._tiles[(i, j)][prop]
+            n_filled += self._fill_nans_along_h(G)
+            surf[f"all_{prop}"] = _LogPSurface(x, h, G)
+        self._surf = surf
+        self._has_liq = self._has_vap = False
+        self.p_min, self.p_max = float(math.exp(x[0])), float(math.exp(x[-1]))
+        self.h_min, self.h_max = float(h[0]), float(h[-1])
+        self.clear_cache()
+        if n_filled:
+            self._note(f"{n_filled} failed source samples filled by neighbour "
+                       f"interpolation (part of the table lies outside the "
+                       f"source's valid region)")
+
+    # --- extendable tables: probe + growth ----------------------------------
+
+    def begin_probe(self):
+        """Start recording the (p, h) box of every property call (the model
+        evaluates its residuals once at an accepted state in between)."""
+        self.clear_cache()
+        self._probing = True
+        self._probe_box = [math.inf, -math.inf, math.inf, -math.inf]
+
+    def end_probe(self):
+        self._probing = False
+        box, self._probe_box = self._probe_box, None
+        return box
+
+    def _probe_note(self, p, h):
+        b = self._probe_box
+        p = np.asarray(p, dtype=float)
+        h = np.asarray(h, dtype=float)
+        ok = np.isfinite(p) & np.isfinite(h) & (p > 0.0)
+        if not np.any(ok):
+            return
+        p, h = p[ok], h[ok]
+        b[0] = min(b[0], float(p.min()))
+        b[1] = max(b[1], float(p.max()))
+        b[2] = min(b[2], float(h.min()))
+        b[3] = max(b[3], float(h.max()))
+
+    def grow_to(self, box):
+        """Grow the tile rectangle to cover ``box = (p_lo, p_hi, h_lo, h_hi)``
+        plus a quarter-tile margin, within the source's limits and
+        ``max_tiles``.  Collective when ``comm`` is set (the box is reduced
+        over all ranks first).  Returns True if the table changed."""
+        if not self.extend or box is None:
+            return False
+        if _is_parallel(self.comm):
+            from mpi4py import MPI
+            box = tuple(self.comm.allreduce(float(v), op=op) for v, op in
+                        zip(box, (MPI.MIN, MPI.MAX, MPI.MIN, MPI.MAX)))
+        p_lo, p_hi, h_lo, h_hi = box
+        if not (math.isfinite(p_lo) and math.isfinite(h_lo) and p_lo > 0.0):
+            return False
+        lat, m = self._lat, self._lat["m"]
+        tx, ty = m * lat["dx"], m * lat["dy"]
+        x_lo, x_hi = math.log(p_lo) - 0.25 * tx, math.log(p_hi) + 0.25 * tx
+        y_lo, y_hi = h_lo - 0.25 * ty, h_hi + 0.25 * ty
+        p_max_src, T_min, T_max = self._limits
+        if p_max_src is not None:
+            x_hi = min(x_hi, math.log(p_max_src))
+        i0, i1, j0, j1 = self._rect
+        n_i0 = min(i0, math.floor((x_lo - lat["x0"]) / tx))
+        n_i1 = max(i1, math.ceil((x_hi - lat["x0"]) / tx) - 1)
+        if T_min is not None or T_max is not None:
+            y_lo, y_hi = self._clip_h_to_T_limits(
+                y_lo, y_hi, math.exp(lat["x0"] + n_i0 * tx),
+                math.exp(lat["x0"] + (n_i1 + 1) * tx), T_min, T_max)
+        n_j0 = min(j0, math.floor((y_lo - lat["y0"]) / ty))
+        n_j1 = max(j1, math.ceil((y_hi - lat["y0"]) / ty) - 1)
+        cap = self._max_tiles
+        if n_i1 - n_i0 + 1 > cap or n_j1 - n_j0 + 1 > cap:
+            self._note(f"growth capped at max_tiles={cap} per axis; states "
+                       f"beyond use the linear extension")
+            n_i0, n_i1 = self._cap_axis(i0, i1, n_i0, n_i1, cap)
+            n_j0, n_j1 = self._cap_axis(j0, j1, n_j0, n_j1, cap)
+        new = (n_i0, n_i1, n_j0, n_j1)
+        if new == self._rect:
+            return False
+        if self._dome_in(new):
+            self._note("the run reaches the two-phase dome; an extendable "
+                       "table is single-phase, so it stops growing there")
+            return False
+        old_rect, old_tiles = self._rect, dict(self._tiles)
+        try:
+            self._load_tiles(self._tiles_of(new))
+            self._rect = new
+            self._rebuild_from_tiles()
+        except Exception as exc:              # noqa: BLE001 - keep the old table
+            self._rect, self._tiles = old_rect, old_tiles
+            self._rebuild_from_tiles()
+            self._note(f"could not grow the table ({exc}); keeping the "
+                       f"current window")
+            return False
+        self.n_extensions += 1
+        return True
+
+    @staticmethod
+    def _cap_axis(a0, a1, n0, n1, cap):
+        """Shrink a grown index range to ``cap`` tiles, keeping the current
+        range and growing evenly on both sides."""
+        room = cap - (a1 - a0 + 1)
+        if room <= 0:
+            return a0, a1
+        lo = min(a0 - n0, room // 2 + max(0, room - room // 2 - (n1 - a1)))
+        hi = min(n1 - a1, room - lo)
+        return a0 - lo, a1 + hi
+
+    def _clip_h_to_T_limits(self, y_lo, y_hi, p_lo, p_hi, T_min, T_max):
+        """Keep the enthalpy range inside ``h(p, T_min) .. h(p, T_max)`` of
+        the source over the pressure range (where it can say)."""
+        ps = np.exp(np.linspace(math.log(p_lo), math.log(p_hi), 5))
+        try:
+            if T_min is not None:
+                h_floor = min(float(self.source.eval_h_pT(float(p), T_min + 0.01))
+                              for p in ps)
+                y_lo = max(y_lo, h_floor)
+            if T_max is not None:
+                h_ceil = max(float(self.source.eval_h_pT(float(p), T_max - 0.01))
+                             for p in ps)
+                y_hi = min(y_hi, h_ceil)
+        except Exception:
+            pass
+        return y_lo, y_hi
+
+    def _dome_in(self, rect):
+        """Does the rectangle of tiles meet the two-phase dome?"""
+        if not hasattr(self.source, "sample_saturation"):
+            return False
+        lat, m = self._lat, self._lat["m"]
+        i0, i1, j0, j1 = rect
+        p_lo = math.exp(lat["x0"] + i0 * m * lat["dx"])
+        p_hi = math.exp(lat["x0"] + (i1 + 1) * m * lat["dx"])
+        h_lo = lat["y0"] + j0 * m * lat["dy"]
+        h_hi = lat["y0"] + (j1 + 1) * m * lat["dy"]
+        try:
+            sat = self.source.sample_saturation(
+                np.exp(np.linspace(math.log(p_lo), math.log(p_hi), 24)))
+        except Exception:
+            return False
+        h_l, h_v = np.asarray(sat["h_l"]), np.asarray(sat["h_v"])
+        ok = np.isfinite(h_l) & np.isfinite(h_v)
+        return bool(np.any((h_v[ok] > h_lo) & (h_l[ok] < h_hi)))
 
     # --- validation -----------------------------------------------------------
 
@@ -826,8 +1559,19 @@ class TabulatedMedium:
         if self._two_phase:
             hl = self._sat["h_l"](p)[0]
             hv = self._sat["h_v"](p)[0]
-            keep = (np.abs(h - hl) > 2 * self.blend_width) & \
-                   (np.abs(h - hv) > 2 * self.blend_width)
+            keep = np.ones(p.shape, dtype=bool)
+            if self._crit is not None:
+                p_c, h_c = self._crit
+                up = p >= p_c
+                hl = np.where(up, h_c, hl)
+                hv = np.where(up, h_c, hv)
+                # the critical point itself is singular (compressibility and
+                # conductivity diverge): no fixed grid resolves its
+                # neighbourhood to 1e-3, so it is not part of the check
+                keep &= ~((np.abs(p / p_c - 1.0) < 0.05)
+                          & (np.abs(h - h_c) < 0.1 * (self.h_max - self.h_min)))
+            keep &= (np.abs(h - hl) > 2 * self.blend_width) & \
+                    (np.abs(h - hv) > 2 * self.blend_width)
             p, h = p[keep], h[keep]
         worst = {}
         for prop in ("rho", "T"):
@@ -876,7 +1620,9 @@ class TabulatedMedium:
         precomputed `(h, h', h'')` saturation-edge tuples."""
         hl, hl1, hl2 = hl_t
         hv, hv1, hv2 = hv_t
-        W = hv - hl
+        # The dome closes at p_crit; a floor keeps the mixture rules finite
+        # in the last pressure interval below it.
+        W = np.maximum(hv - hl, self._w_floor)
         W1 = hv1 - hl1
         W2 = hv2 - hl2
         # Clip the quality with a wide margin: points far outside the dome
@@ -935,11 +1681,48 @@ class TabulatedMedium:
         fhh = np.zeros_like(f)
         return f, fp, fh, fpp, fph, fhh
 
+    @property
+    def _w_floor(self):
+        return 1e-9 * (self.h_max - self.h_min)
+
     def _eval_prop_core(self, prop, p, h, order):
         """Blended in-window evaluation (p, h already clipped)."""
         if not self._two_phase:
             return self._surf[f"all_{prop}"].eval(p, h, order)
+        if self._crit is None:
+            return self._eval_dome_block(prop, p, h, order)
+        up = p >= self._crit[0]
+        if not np.any(up):
+            return self._eval_dome_block(prop, p, h, order)
+        if np.all(up):
+            return self._eval_super_block(prop, p, h, order)
+        shape = p.shape
+        pf, hf, uf = p.ravel(), h.ravel(), up.ravel()
+        A = self._eval_dome_block(prop, pf[~uf], hf[~uf], order)
+        B = self._eval_super_block(prop, pf[uf], hf[uf], order)
+        out = []
+        for a, b in zip(A, B):
+            o = np.empty(pf.shape)
+            o[~uf] = a
+            o[uf] = b
+            out.append(o.reshape(shape))
+        return tuple(out)
 
+    def _eval_super_block(self, prop, p, h, order):
+        """Above p_crit: liquid-like and gas-like surfaces split at h_crit,
+        slopes blended across it like at a saturation edge."""
+        h_c = self._crit[1]
+        e = (np.full(np.shape(p), h_c), np.zeros(np.shape(p)),
+             np.zeros(np.shape(p)))
+        liq = self._sup_surf.get(f"liq_{prop}")
+        vap = self._sup_surf.get(f"vap_{prop}")
+        if liq is None or vap is None:
+            return (liq or vap).eval(p, h, order, sat_t=e)
+        return _join(liq.eval(p, h, order, sat_t=e),
+                     vap.eval(p, h, order, sat_t=e),
+                     self._blend_S(p, h, e), use_B=(h > h_c))
+
+    def _eval_dome_block(self, prop, p, h, order):
         # Saturation-edge tuples computed ONCE and shared by the sigma
         # mapping, the dome mixture rules, and the blend smoothstep.
         hl_t = self._sat["h_l"](p)
@@ -1027,7 +1810,7 @@ class TabulatedMedium:
     def _dome_eval_s(self, prop, p, h, hl_t, hv_t):
         hl, hl1, hl2 = hl_t
         hv, hv1, hv2 = hv_t
-        W, W1, W2 = hv - hl, hv1 - hl1, hv2 - hl2
+        W, W1, W2 = max(hv - hl, self._w_floor), hv1 - hl1, hv2 - hl2
         x = (h - hl) / W
         x = -0.1 if x < -0.1 else (1.1 if x > 1.1 else x)
         x_h = 1.0 / W
@@ -1066,6 +1849,17 @@ class TabulatedMedium:
         o = max(order, 1)
         if not self._two_phase:
             F = self._surf[f"all_{prop}"].scalar_eval(pc, hc, o)
+        elif self._crit is not None and pc >= self._crit[0]:
+            h_c = self._crit[1]
+            e = (h_c, 0.0, 0.0)
+            liq = self._sup_surf.get(f"liq_{prop}")
+            vap = self._sup_surf.get(f"vap_{prop}")
+            if liq is None or vap is None:
+                F = (liq or vap).scalar_eval(pc, hc, o, sat_t=e)
+            else:
+                F = _join_s(liq.scalar_eval(pc, hc, o, sat_t=e),
+                            vap.scalar_eval(pc, hc, o, sat_t=e),
+                            self._blend_S_s(hc, e), hc > h_c)
         else:
             hl_t = self._sat["h_l"].scalar(pc)
             hv_t = self._sat["h_v"].scalar(pc)
@@ -1110,6 +1904,8 @@ class TabulatedMedium:
         """Build a scalar-or-array evaluator returning component `comp` of
         the derivative tuple (0=f, 1=fp, 2=fh, 3=fpp, 4=fph, 5=fhh)."""
         def _eval(p, h):
+            if self._probing:
+                self._probe_note(p, h)
             scalar = not (isinstance(p, np.ndarray) and np.ndim(p) > 0) and \
                      not (isinstance(h, np.ndarray) and np.ndim(h) > 0)
             if scalar:
@@ -1217,181 +2013,45 @@ class TabulatedMedium:
         # Every tabulated evaluator is natively array-capable.
         self.batch_modules = self.modules
 
-        # numba (nopython) twins of the evaluators let the model JIT-compile
-        # whole equation templates that call them (see
-        # `Model.instantiate(numba=True)`).  They are built LAZILY: each
-        # evaluator gets a ``_hydrogen_numba_build`` hook the model calls only
-        # when numba was requested, because merely importing numba costs
-        # ~45 MB RSS per process (per MPI rank).  Only available for
-        # single-phase windows (the dome/blend path is python-level); failure
-        # to build them is never fatal -- the model keeps the numpy path.
-        self.numba_available = None          # unknown until first requested
-
-        def _build_twins_once():
-            if self.numba_available is None:
-                try:
-                    self._attach_numba_twins(ev)
-                except Exception:
-                    self.numba_available = False
-            return self.numba_available
-
-        for fn in ev.values():
-            fn._hydrogen_numba_build = _build_twins_once
+        # numba: each evaluator names the table and the derivative component
+        # it reads.  `Model.instantiate(numba=True)` compiles equation templates
+        # that call the module-level `_tab_kernel` with this table's CURRENT
+        # arrays as arguments (`numba_table`), so an extendable table can grow
+        # without recompiling.  numba itself is imported only when requested.
+        for key, fn in ev.items():
+            spec = _EV_TABLE_SPEC.get(key)
+            if spec is not None:
+                fn._hydrogen_numba_table = (self, spec[0], spec[1])
 
     # =====================================================================
-    # numba twins (single-phase windows only)
+    # numba (single-phase tables)
     # =====================================================================
 
-    def _attach_numba_twins(self, ev):
-        """Build `@njit` twins of the `(p, h)` evaluators and attach them as
-        ``_hydrogen_numba`` attributes so `Model.instantiate(numba=True)` can
-        compile whole equation templates in nopython mode.
-
-        Only supported for SINGLE-PHASE windows (``kind="plain"`` surfaces):
-        the twin is a scalar loop over the bicubic patch tensor with window
-        clamping and the same C^1 log-linear/linear extension as the numpy
-        path, so both paths return bit-comparable values.  Dome windows keep
-        the numpy path (their blend logic is python-level).
-        """
-        self.numba_available = False
+    def numba_table(self, prop):
+        """``(x, y, A, lim)`` for `_tab_kernel`: the grid axes, the per-cell
+        bicubic coefficients and ``[p_min, p_max, h_min, h_max, positive,
+        log_p]`` of property ``prop``'s CURRENT surface, or None when the
+        table has no numba form (dome windows, whose blend logic is Python;
+        tiny FITPACK grids).  The tuple is cached until the surface changes
+        (an extendable table's growth replaces it)."""
         if self._two_phase:
-            return
-        try:
-            from numba import njit
-        except ImportError:
-            return
-        surfs = {prop: self._surf[f"all_{prop}"] for prop in _PROPS}
-        if any(s._spl._A is None for s in surfs.values()):
-            return                       # tiny-grid FITPACK fallback in play
-
-        p_min, p_max = self.p_min, self.p_max
-        h_min, h_max = self.h_min, self.h_max
-
-        def _make_twin(prop, comp):
-            surf = surfs[prop]
-            xg = surf._spl._x
-            yg = surf._spl._y
-            A = surf._spl._A                     # (nx-1, ny-1, 4, 4)
-            positive = prop in self._POSITIVE_PROPS
-            nx2 = xg.size - 2
-            ny2 = yg.size - 2
-
-            @njit(cache=False, fastmath=False)
-            def _twin(p, h):
-                n = p.shape[0]
-                out = np.empty(n)
-                for k in range(n):
-                    pk = p[k]
-                    hk = h[k]
-                    pc = min(max(pk, p_min), p_max)
-                    hc = min(max(hk, h_min), h_max)
-                    i = np.searchsorted(xg, pc) - 1
-                    if i < 0:
-                        i = 0
-                    elif i > nx2:
-                        i = nx2
-                    j = np.searchsorted(yg, hc) - 1
-                    if j < 0:
-                        j = 0
-                    elif j > ny2:
-                        j = ny2
-                    hx = xg[i + 1] - xg[i]
-                    hy = yg[j + 1] - yg[j]
-                    u = (pc - xg[i]) / hx
-                    v = (hc - yg[j]) / hy
-                    # Bicubic patch f = U(u) . A[i,j] . V(v)^T.  Collapse the
-                    # v-axis first (Horner in v for each row m of A), then
-                    # Horner in u for the value and its u-derivatives.
-                    s0 = 0.0
-                    s1 = 0.0
-                    s2 = 0.0
-                    s3 = 0.0
-                    d0 = 0.0
-                    d1 = 0.0
-                    d2 = 0.0
-                    d3 = 0.0
-                    e0 = 0.0
-                    e1 = 0.0
-                    e2 = 0.0
-                    e3 = 0.0
-                    for m in range(4):
-                        a0 = A[i, j, m, 0]
-                        a1 = A[i, j, m, 1]
-                        a2 = A[i, j, m, 2]
-                        a3 = A[i, j, m, 3]
-                        sv = ((a3 * v + a2) * v + a1) * v + a0
-                        sdv = (3.0 * a3 * v + 2.0 * a2) * v + a1
-                        sddv = 6.0 * a3 * v + 2.0 * a2
-                        if m == 0:
-                            s0 = sv
-                            d0 = sdv
-                            e0 = sddv
-                        elif m == 1:
-                            s1 = sv
-                            d1 = sdv
-                            e1 = sddv
-                        elif m == 2:
-                            s2 = sv
-                            d2 = sdv
-                            e2 = sddv
-                        else:
-                            s3 = sv
-                            d3 = sdv
-                            e3 = sddv
-                    f = ((s3 * u + s2) * u + s1) * u + s0
-                    fu = (3.0 * s3 * u + 2.0 * s2) * u + s1
-                    fuu = 6.0 * s3 * u + 2.0 * s2
-                    fv = ((d3 * u + d2) * u + d1) * u + d0
-                    fuv = (3.0 * d3 * u + 2.0 * d2) * u + d1
-                    fvv = ((e3 * u + e2) * u + e1) * u + e0
-                    fx = fu / hx
-                    fy = fv / hy
-                    fxx = fuu / (hx * hx)
-                    fxy = fuv / (hx * hy)
-                    fyy = fvv / (hy * hy)
-                    dp = pk - pc
-                    dh = hk - hc
-                    if dp != 0.0 or dh != 0.0:
-                        if positive:
-                            uarg = (fx * dp + fy * dh) / f
-                            if uarg > 40.0:
-                                uarg = 40.0
-                            elif uarg < -40.0:
-                                uarg = -40.0
-                            g = np.exp(uarg)
-                            f *= g
-                            fx *= g
-                            fy *= g
-                            fxx *= g
-                            fxy *= g
-                            fyy *= g
-                        else:
-                            f = f + fx * dp + fy * dh
-                    if comp == 0:
-                        out[k] = f
-                    elif comp == 1:
-                        out[k] = fx
-                    elif comp == 2:
-                        out[k] = fy
-                    elif comp == 3:
-                        out[k] = fxx
-                    elif comp == 4:
-                        out[k] = fxy
-                    else:
-                        out[k] = fyy
-                return out
-
-            return _twin
-
-        for prop, order in _PROPS.items():
-            names = [(f"{prop}_ph", 0), (f"d{prop}_ph_dp", 1),
-                     (f"d{prop}_ph_dh", 2)]
-            if order >= 2:
-                names += [(f"dd{prop}_ph_dp_dp", 3), (f"dd{prop}_ph_dp_dh", 4),
-                          (f"dd{prop}_ph_dh_dh", 5)]
-            for key, comp in names:
-                ev[key]._hydrogen_numba = _make_twin(prop, comp)
-        self.numba_available = True
+            return None
+        surf = self._surf.get(f"all_{prop}")
+        cache = self.__dict__.setdefault("_numba_tables", {})
+        hit = cache.get(prop)
+        if hit is not None and hit[0] is surf:
+            return hit[1]
+        spl = getattr(surf, "_spl", None)
+        if spl is None or spl._A is None:
+            return None
+        log_p = 1.0 if isinstance(surf, _LogPSurface) else 0.0
+        lim = np.array([self.p_min, self.p_max, self.h_min, self.h_max,
+                        1.0 if prop in self._POSITIVE_PROPS else 0.0, log_p])
+        tab = (np.ascontiguousarray(spl._x, dtype=float),
+               np.ascontiguousarray(spl._y, dtype=float),
+               np.ascontiguousarray(spl._A, dtype=float), lim)
+        cache[prop] = (surf, tab)
+        return tab
 
     # --- introspection / cache management (interface parity) ----------------
 

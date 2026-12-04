@@ -4,7 +4,7 @@ Same system the UI builds from that project file, wired and run *without* the
 editor or the host/service layer -- so you can inspect the simulation output
 directly:
 
-    PressureSource ==> [ CompressibleValve ] ==> [ Pipe ] ==> [ Tank ]
+    PressureSource ==> [ ThrottleValve ] ==> [ Pipe ] ==> [ Tank ]
                               ^ opening
                               |
                             Ramp (0 -> 1 over 1 s, starting at t = 1 s)
@@ -35,7 +35,7 @@ from hydrogen.components.thermofluid.assemblies import (  # noqa: E402
     WallLayer,
 )
 from hydrogen.components.thermofluid.flow import (  # noqa: E402
-    CompressibleValve,
+    ThrottleValve,
     PressureSource,
 )
 
@@ -69,8 +69,8 @@ class SavedSystem2(Model):
         self.add_component("pressuresource_5", PressureSource(
             HYDROGEN, p_source=1001325.0, T_source=293.15, A=0.001,
             p_control=False))
-        self.add_component("compressiblevalve_4", CompressibleValve(
-            HYDROGEN, Kv=1.0, D=0.01))
+        self.add_component("compressiblevalve_4", ThrottleValve(
+            HYDROGEN, flow_law="gas", Kv=1.0, D=0.01))
         self.add_component("pipe_2", Pipe(
             HYDROGEN, D=0.01, L=1.0, epsilon=1e-6, z_in=0.0, z_out=0.0,
             n_segments=100, layers=WALL, p_ext=101325.0))

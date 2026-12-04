@@ -27,7 +27,7 @@ import CoolProp.CoolProp as CP
 from hydrogen import CoolPropMedium, Model, TabulatedMedium
 from hydrogen.components.control.control_components import SmoothRamp
 from hydrogen.components.thermofluid.flow import (
-    IncompressibleValve,
+    ThrottleValve,
     PressureOutlet,
     PressureSource,
     SegmentedChannel,
@@ -344,7 +344,7 @@ def test_water_hammer_runs_on_tabulated_medium():
             self.add_component("pipe", SegmentedChannel(
                 tab_w, D=D_HAM, L=L_HAM, epsilon=1e-6, z_in=0.0, z_out=0.0,
                 N=N_HAM, dynamic="acoustic", p_init=P_OUT))
-            self.add_component("valve", IncompressibleValve(
+            self.add_component("valve", ThrottleValve(
                 tab_w, Kv=5.0, D=D_HAM, opening=1.0))
             self.add_component("cmd", SmoothRamp(
                 offset=1.0, height=-1.0, duration=DUR_CLOSE,

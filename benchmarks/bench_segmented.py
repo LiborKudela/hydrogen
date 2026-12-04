@@ -45,7 +45,7 @@ from hydrogen.components.control.control_components import Ramp  # noqa: E402
 from hydrogen.components.materials import AISI_316  # noqa: E402
 from hydrogen.components.thermofluid.assemblies import Pipe, Tank, WallLayer  # noqa: E402
 from hydrogen.components.thermofluid.flow import (  # noqa: E402
-    CompressibleValve,
+    ThrottleValve,
     PressureSource,
     SegmentedChannel,
     StraightPipe,
@@ -108,8 +108,8 @@ def build_model(n_segments: int, engine: str, dynamic: str = "static",
             self.add_component("pressuresource_5", PressureSource(
                 med, p_source=1001325.0, T_source=293.15, A=0.001,
                 p_control=False))
-            self.add_component("compressiblevalve_4", CompressibleValve(
-                med, Kv=1.0, D=0.01))
+            self.add_component("compressiblevalve_4", ThrottleValve(
+                med, flow_law="gas", Kv=1.0, D=0.01))
             self.add_component("pipe_2", Pipe(
                 med, D=0.01, L=1.0, epsilon=1e-6, z_in=0.0, z_out=0.0,
                 n_segments=n_segments, layers=layers, channel_engine=engine,

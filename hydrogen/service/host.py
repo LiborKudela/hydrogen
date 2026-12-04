@@ -70,6 +70,7 @@ _INSTANTIATE_OPTS = (
     "max_remove_linear_block_passes",
     "enable_blt",
     "enable_var_scaling",
+    "numba",
 )
 
 

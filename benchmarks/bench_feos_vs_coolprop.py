@@ -60,7 +60,7 @@ def _build_model(medium):
     from hydrogen.components.materials import AISI_316
     from hydrogen.components.thermofluid.assemblies import Pipe, Tank, WallLayer
     from hydrogen.components.thermofluid.flow import (
-        CompressibleValve,
+        ThrottleValve,
         PressureSource,
     )
 
@@ -71,8 +71,8 @@ def _build_model(medium):
             self.add_component("pressuresource_5", PressureSource(
                 medium, p_source=1001325.0, T_source=293.15, A=0.001,
                 p_control=False))
-            self.add_component("compressiblevalve_4", CompressibleValve(
-                medium, Kv=1.0, D=0.01))
+            self.add_component("compressiblevalve_4", ThrottleValve(
+                medium, flow_law="gas", Kv=1.0, D=0.01))
             self.add_component("pipe_2", Pipe(
                 medium, D=0.01, L=1.0, epsilon=1e-6, z_in=0.0, z_out=0.0,
                 n_segments=100, layers=wall))

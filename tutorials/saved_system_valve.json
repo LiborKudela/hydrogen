@@ -51,7 +51,7 @@
         "params": {
           "D": 0.01,
           "Kv": 0.1,
-          "flow_law": "incompressible",
+          "flow_law": "liquid",
           "L_body": 0.1,
           "opening": 1.0,
           "layers": [

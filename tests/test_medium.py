@@ -168,3 +168,90 @@ def test_batch_modules_have_same_keys_as_scalar(heos_air):
     scalar_keys = {next(iter(d)) for d in heos_air.modules}
     batch_keys = {next(iter(d)) for d in heos_air.batch_modules}
     assert scalar_keys == batch_keys
+
+
+def test_failing_transport_partial_is_tried_once():
+    """CoolProp >= 8 raises for every analytic d(mu|k) partial; the medium
+    remembers the first failure and then goes straight to the central
+    difference (same values, no exception per call)."""
+    import CoolProp.CoolProp as CP
+    med = CoolPropMedium("Water", disable_warnings=True)
+    p, h = 2e5, 2e5
+    try:
+        med.set_state_ph(p, h)
+        med.abstarct_state_ph.first_partial_deriv(CP.iviscosity, CP.iP, CP.iHmass)
+        pytest.skip("this CoolProp has analytic transport partials")
+    except ValueError:
+        pass
+    assert med._analytic_transport_partials
+    first = med.eval_dmu_ph_dp(p, h)
+    assert not med._analytic_transport_partials
+    eps = max(10.0, 1e-5 * p)
+    fd = (med.eval_mu_ph(p + eps, h) - med.eval_mu_ph(p - eps, h)) / (2 * eps)
+    assert first == fd == med.eval_dmu_ph_dp(p, h)
+    ps, hs = np.full(5, p), np.linspace(1e5, 3e5, 5)
+    np.testing.assert_array_equal(med.eval_dk_ph_dh_batch(ps, hs),
+                                  [med.eval_dk_ph_dh(a, b) for a, b in zip(ps, hs)])
+
+
+def test_spec_media_use_batch_modules_by_default():
+    from hydrogen.serialization.registry import make_medium, serialize_medium
+    on = make_medium({"fluid": "Water", "backend": "BICUBIC&HEOS"})
+    off = make_medium({"fluid": "Water", "backend": "BICUBIC&HEOS", "batch": False})
+    assert on.batch and on.modules is on.batch_modules
+    assert not off.batch and off.modules is off.scalar_modules
+    assert [list(d) for d in on.modules] == [list(d) for d in off.modules]
+    assert "batch" not in serialize_medium(on)            # default: unchanged files
+    assert serialize_medium(off)["batch"] is False
+    assert not make_medium(serialize_medium(off)).batch
+    # the Python constructor keeps the scalar set unless asked
+    assert not CoolPropMedium("Water", disable_warnings=True).batch
+
+
+def test_batch_and_scalar_media_give_identical_runs():
+    """The UI fill system (hydrogen, 8-cell pipe) with and without batch."""
+    import contextlib, copy, io, json
+    from pathlib import Path
+    import hydrogen as hd
+    data = json.loads((Path(__file__).parent / "data" / "valve_fill_system.json").read_text())
+
+    def run(batch):
+        spec = copy.deepcopy(data["spec"]); spec.pop("_note", None)
+        spec["media"]["Hydrogen"]["batch"] = batch
+        so = data["sim_options"]; sim = dict(so["simulate"])
+        strat = {"name": sim.pop("strategy"), "tol_local": sim.pop("tol_local"),
+                 "atol": sim.pop("atol")}
+        sim.update(stop_time=1.0)
+        m = hd.from_dict(spec)
+        assert m["pipe_1"].medium.batch is batch
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.instantiate(aditional_modules=m["pipe_1"].medium.modules, **so["instantiate"])
+            m.initialise(**so["initialise"])
+            m.run(strategy=strat, raise_on_no_convergence=False, **sim)
+        return np.asarray(m.record["state"])
+
+    a, b = run(True), run(False)
+    assert a.shape == b.shape
+    np.testing.assert_allclose(a, b, rtol=1e-12, atol=0)
+
+
+def test_ui_default_medium_is_tabulated(tmp_path, monkeypatch):
+    import warnings
+    from hydrogen.serialization.registry import (MediumFallbackWarning,
+                                                 make_medium, serialize_medium)
+    from hydrogen.tabulated import TabulatedMedium
+    from hydrogen.ui.media import default_media_spec
+    monkeypatch.setenv("HYDROGEN_LAMBDA_CACHE", str(tmp_path))
+    spec = default_media_spec("Hydrogen")
+    assert spec["tabulated"] is True
+    med = make_medium(spec)
+    assert isinstance(med, TabulatedMedium) and med.extend
+    assert "batch" not in serialize_medium(med)
+    # an automatic window that cuts the dome (R134a boils at -26 C) falls
+    # back to the CoolProp backend instead of failing
+    with pytest.warns(MediumFallbackWarning, match="no automatic table"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            warnings.simplefilter("always", MediumFallbackWarning)
+            r = make_medium(default_media_spec("R134a"))
+    assert isinstance(r, CoolPropMedium) and r.backend == "BICUBIC&HEOS" and r.batch

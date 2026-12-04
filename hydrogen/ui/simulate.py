@@ -44,6 +44,12 @@ _INSTANTIATE_OPTS = [
      "tip": "Passes of duplicate-equation elimination."},
     {"name": "max_remove_linear_block_passes", "type": "int", "default": 3,
      "tip": "Passes of multi-var linear-block elimination."},
+    {"name": "numba", "type": "bool", "default": False,
+     "tip": "Compile the vectorised equation templates with numba.  Pays off "
+            "with tabulated media (fixed or growing tables): their property "
+            "calls compile too, CoolProp ones keep the numpy path.  The first "
+            "build compiles (tens of seconds); later builds load the compiled "
+            "templates from the disk cache."},
 ]
 _INITIALISE_OPTS = [
     {"name": "n", "type": "int", "default": 1,

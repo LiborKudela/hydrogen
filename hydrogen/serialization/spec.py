@@ -31,6 +31,7 @@ import numpy as np
 from ..model import DifferentialVariable, Model, Parameter, Variable
 from .errors import SerializationError, SystemSpecError
 from .registry import (
+    READABLE_SCHEMA_VERSIONS,
     SCHEMA_VERSION,
     build_registry,
     make_medium,
@@ -256,6 +257,9 @@ def _validate_composite(cspec, ctx, where, errors):
     for conn in cspec.get("connections", []):
         _validate_connection(conn, where, errors)
     _validate_exposed(cspec.get("exposed_ports", {}), where, errors)
+    if "nets" in cspec:
+        from .nets import validate_nets
+        validate_nets(cspec["nets"], where, errors)
 
 
 def _validate_component(name, cspec, ctx, parent_path, errors):
@@ -272,6 +276,19 @@ def _validate_component(name, cspec, ctx, parent_path, errors):
         if "params" in cspec:
             errors.append(f"{where}: an inline composite (type 'Model') cannot carry 'params'")
         _validate_composite(cspec, ctx, where, errors)
+        return
+
+    if ctype == "FEM":
+        # a FEM block described as data (hydrogen.fem.spec, docs/spec_format.md)
+        for bad in ("params", "components", "connections", "exposed_ports", "variables"):
+            if bad in cspec:
+                errors.append(f"{where}: a FEM block keeps everything under 'fem', not {bad!r}")
+        try:
+            from ..fem.spec import validate_fem_spec
+        except ImportError as exc:
+            errors.append(f"{where}: FEM blocks need dolfinx ({exc})")
+            return
+        errors.extend(validate_fem_spec(cspec.get("fem"), f"{where}.fem"))
         return
 
     cls = ctx.registry.get(ctype)
@@ -302,10 +319,10 @@ def _check_versions(spec, strict, errors):
     sv = spec.get("schema_version")
     if sv is None:
         errors.append("missing 'schema_version'")
-    elif sv != SCHEMA_VERSION:
+    elif sv not in READABLE_SCHEMA_VERSIONS:
         errors.append(
             f"unsupported schema_version {sv!r}; this build reads "
-            f"schema_version {SCHEMA_VERSION}"
+            f"schema_version {list(READABLE_SCHEMA_VERSIONS)}"
         )
     hv = spec.get("hydrogen_version")
     if hv is not None and hv != _hydrogen_version():
@@ -329,6 +346,9 @@ def _build_component(cspec, ctx):
     medium = ctx.media.get(cspec["medium"]) if "medium" in cspec else None
     if ctype == "Model":
         return _SpecComposite(cspec, ctx, medium=medium)
+    if ctype == "FEM":
+        from ..fem.spec import SpecFEM
+        return SpecFEM(cspec["fem"])
     cls = ctx.registry[ctype]
     params = {k: decode_value(v) for k, v in cspec.get("params", {}).items()}
     if medium is not None:
@@ -345,9 +365,11 @@ class _SpecComposite(Model):
     exactly like the hand-written composites (e.g. `ConjugatePipe`).
     """
 
-    def __init__(self, spec, ctx, medium=None):
+    def __init__(self, spec, ctx, medium=None, global_nets=None):
         self._spec = spec
         self._ctx = ctx
+        self._global_nets = list(global_nets or [])
+        self._net_pairs = []
         if medium is not None:
             self.medium = medium
         super().__init__()
@@ -371,10 +393,16 @@ class _SpecComposite(Model):
                 flow_orientation=p.flow_orientation,
                 medium=p.medium,
             ))
+        nets = list(self._spec.get("nets", []) or []) + self._global_nets
+        if nets:
+            from .nets import resolve_nets
+            self._net_pairs = resolve_nets(self, nets)
 
     def declare_equations(self):
         for conn in self._spec.get("connections", []):
             self._wire(conn)
+        for a, b in self._net_pairs:
+            self.connect(a, b)
         return []
 
     def _wire(self, conn):
@@ -407,6 +435,11 @@ def from_dict(spec: dict, *, strict_version: bool = False) -> Model:
 
     errors: list[str] = []
     _check_versions(spec, strict_version, errors)
+    original = spec
+    from .sheets import expand_sheets
+    spec, global_nets = expand_sheets(spec, errors)
+    from .registry import upgrade_legacy_types
+    spec = upgrade_legacy_types(spec)
 
     registry = build_registry(spec, errors)
     media = {}
@@ -422,7 +455,9 @@ def from_dict(spec: dict, *, strict_version: bool = False) -> Model:
     if errors:
         raise SystemSpecError(errors)
 
-    return _SpecComposite(spec, ctx, medium=None)
+    root = _SpecComposite(spec, ctx, medium=None, global_nets=global_nets)
+    root._original_spec = original
+    return root
 
 
 # ---------------------------------------------------------------------------
@@ -561,6 +596,9 @@ def _composite_to_dict(model, ctx) -> dict:
                     f"component {cname!r}: Input serialization is a later phase"
                 )
             continue
+        if type(comp).__name__ == "SpecFEM" and callable(getattr(comp, "to_spec", None)):
+            components[cname] = {"type": "FEM", "fem": comp.to_spec()}
+            continue
         if isinstance(comp, _SpecComposite):
             entry = {"type": "Model"}
             medium = getattr(comp, "medium", None)
@@ -588,6 +626,19 @@ def _composite_to_dict(model, ctx) -> dict:
 _HEADER_KEYS = ("hydrogen_version", "schema_version")
 
 
+def _uses_v2(spec) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("sheets") or spec.get("nets"):
+        return True
+    for c in (spec.get("components") or {}).values():
+        if isinstance(c, dict) and (c.get("type") == "FEM"
+                                    or str(c.get("type", "")).startswith("sheet:")
+                                    or _uses_v2(c)):
+            return True
+    return False
+
+
 def to_dict(model: Model) -> dict:
     """Serialize a live `Model` (treated as the root system) to a spec dict.
 
@@ -608,9 +659,12 @@ def to_dict(model: Model) -> dict:
     `instantiate()` or call `declare_equations()` first.
     """
     if isinstance(model, _SpecComposite):
-        out = dict(model._spec)
+        out = dict(getattr(model, "_original_spec", None) or model._spec)
         out["hydrogen_version"] = _hydrogen_version()
-        out["schema_version"] = SCHEMA_VERSION
+        # exact echo: keep the spec's own schema version unless it uses
+        # version-2 features (sheets, nets, FEM blocks)
+        out["schema_version"] = (SCHEMA_VERSION if _uses_v2(out)
+                                 else out.get("schema_version", SCHEMA_VERSION))
         # Keep the header keys first for readability.
         ordered = {k: out[k] for k in _HEADER_KEYS}
         ordered.update({k: v for k, v in out.items() if k not in _HEADER_KEYS})
