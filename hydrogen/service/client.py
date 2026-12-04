@@ -756,7 +756,10 @@ class SystemProxy:
         :meth:`vars_stream` channels -- variable data is no longer carried by
         ``run`` itself.
 
-        ``every`` throttles the cadence of ``status`` progress events.
+        ``every`` throttles the cadence of ``status`` progress events (one per
+        ``every`` accepted steps); ``status_interval=1.0`` instead emits one per
+        second of wall clock, whatever the model's speed (the UI uses this).
+        The ``elapsed`` carried by the final ``done`` event excludes paused time.
         ``delay`` throttles the host to roughly that many seconds of wall-clock
         per step (real-time / slow-motion playback) so a UI can watch the model
         evolve live; ``0.0`` runs as fast as possible.
@@ -795,15 +798,18 @@ class SystemProxy:
         return self._conn.call(
             "update_run_config", system_id=self.system_id, **config)
 
-    def continue_run(self, *, stream=True, every=1, delay=0.0):
+    def continue_run(self, *, stream=True, every=1, delay=0.0,
+                     status_interval=None):
         """Resume integrating from the current model time without re-initialising.
 
         Requires ``stop_time`` to lie ahead of the current model time (extend it
         via :meth:`update_run_config` after a natural finish if needed).
+        ``status_interval`` as for :meth:`run` (None keeps the run's setting).
         """
+        kw = {} if status_interval is None else {"status_interval": status_interval}
         return self._conn.call(
             "continue_run", system_id=self.system_id,
-            stream=stream, every=every, delay=delay)
+            stream=stream, every=every, delay=delay, **kw)
 
     def close(self):
         """Free this model on the host (the connection stays open)."""

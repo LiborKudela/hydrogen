@@ -1,7 +1,7 @@
 # Performance plan
 
 Status of the speed work on hydrogen (1-D models, FEM coupling, media,
-benchmarks) and what comes next.  Updated 2026-12-03.
+benchmarks) and what comes next.  Updated 2026-12-04.
 
 Measured numbers come from `benchmarks/` (reports under
 `local_results/benchmarks/`, see `benchmarks/_report.py`); cluster numbers
@@ -16,6 +16,7 @@ from the 40-core box, at most 30 ranks.
 | Shaped instantiate (level 1): equations as (shape, symbol tuple) through every reducer; segmented-pipe cells emitted pre-shaped | 4096 couplings 45.2 → 7.3 s (symbolic part 43.6 → 5.7 s), bitwise-identical results; `HYDROGEN_SHAPED=0` keeps the SymPy path | `hydrogen/shaped.py` |
 | Equation-cache key: shared Parameters keyed by their sharing pattern | 255-pipe tree 18.0 → 2.3 s instantiate; pipe segments replay instead of being declared per instance | `_cache_key_values`, `_cache_key_params` |
 | `TabulatedMedium` scalar fast path | 200 → 14 µs per single-value call; boiling ramp 3.6 → 0.8 s | `hydrogen/tabulated.py` |
+| 1-D Newton: adaptive Jacobian reuse (`run(jacobian="adaptive")`, default), residual-only template twins, numba substitution on SuperLU's factors (`SuperLU.solve` cost ~1-2 ms per call on ~2000 unknowns, the numba solve 30-90 us), numba twin sources cached (no `sp.diff` on a warm build), residual-only table probe | 2026-12-04, whole run incl. instantiate: 100-cell water front (tabulated, numba) 6.2 -> 2.6 s (run 3.2 -> 1.2 s, instantiate 2.9 -> 1.2 s); 130-cell CO2 fill (tabulated) 4.9 -> 3.9 s (run 3.3 -> 2.1 s).  `jacobian="newton"` matches the old results to 1e-12, adaptive to 1e-8 | `hydrogen/model.py`, `hydrogen/numerics.py` |
 | Benchmark harness | uninstrumented timing pass separate from profiling (tracemalloc, PETSc log, cProfile); Markdown reports with checks; pipe trees up to 255 pipes | `benchmarks/_bench.py`, `_report.py` |
 
 Fixed along the way: linear-block reducer dropped parameter / previous-step
@@ -67,11 +68,19 @@ Interleaved with the FEM platform work as phases P0/P1 of
 5. **BLT gives no speed-up** (0.99x / 1.00x in `bench_blt`).  Kept on: it
    costs 0.02 s; the tearing analysis that came with it (0.25 s) is now
    opt-in.  Revisit when a workload with real block structure shows up.
-6. **`TabulatedMedium` robustness:** lazy table extension when a run leaves its
-   range; windows crossing the critical pressure; MPI-safe cache (rank 0
-   builds, atomic write); CoolProp version and reference state in the cache key.
+6. ~~**`TabulatedMedium` robustness:**~~ Done (`eb37767`): lazy table
+   extension when a run leaves its range; windows crossing the critical
+   pressure; MPI-safe cache (rank 0 builds, atomic write); CoolProp version and
+   reference state in the cache key.
 7. **Explicit array variables** for component authors (convenience; level 1
    already finds repeated cells automatically, so not needed for speed).
+8. **Small-model wall time after the Newton work** (2026-12-04 profile of the
+   two UI systems): the run is now evaluation-bound -- per-template Python glue
+   and numba dispatch (~18 template calls per evaluation, ~30 us each for a
+   numba template with its table arguments); next lever: one fused kernel per
+   evaluation.  Remaining factorisations cost ~2 ms each on the 2500-unknown CO2
+   fill (a refactorisation that reuses the pivot order would cut it).
+   `import hydrogen` takes ~3.5 s (CoolProp ~2.3 s); paid once per process.
 
 ## Housekeeping
 

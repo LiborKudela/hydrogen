@@ -489,6 +489,17 @@ needle, roughly in impact order:
 - **Newton knobs** (shared by `initialise` / `solve_dae_step`): `relaxation` (drop
   to `0.5` for hard `t=0` solves), `tol`, `max_iter`,
   `raise_on_no_convergence`.
+- **Jacobian reuse: `run(jacobian="adaptive")`** (the default; also
+  `Model.jacobian_policy`, and the *jacobian* option in the UI). The sparse LU of
+  the Jacobian is kept across Newton iterations, TR-BDF2 stages and steps while
+  the iteration contracts fast (`theta = |delta_k| / |delta_k-1| <= 0.1`) and the
+  effective step `a*dt` stays within 4x; those iterations evaluate only the
+  residual (dead-code-eliminated twins of the generated templates). A lagged step
+  that contracts worse is not taken (a lagged step before it is undone) and the
+  rest of that solve runs plain Newton, so on stiff states the iterates are
+  exactly Newton's. `jacobian="newton"` refactors every iteration. On a 100-cell
+  advected temperature front and a 130-cell CO2 fill (tabulated media) the run
+  is 1.3-1.8x faster; converged results agree within the Newton tolerance.
 - **Env vars**: `HYDROGEN_LAMBDA_CACHE` (cache dir; `""`/`"0"` disables),
   `HYDROGEN_PARALLEL_LAMBDIFY` (worker count for parallel codegen),
   `HYDROGEN_VECTORISE_MIN` (min instances/template before the vectorised evaluator

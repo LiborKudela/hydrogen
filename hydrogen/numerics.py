@@ -119,6 +119,76 @@ def fast_linear_solve(A, b):
     return np.linalg.solve(A, b)
 
 
+_LU_KERNEL = None
+
+
+def _lu_kernel():
+    """numba triangular solve on SuperLU's factors (None without numba).
+
+    scipy's ``SuperLU.solve`` carries a fixed overhead of ~1-2 ms per call on
+    the ~2000-unknown Jacobians of a segmented pipe -- as much as the
+    factorisation itself, and independent of the right-hand side.  Two plain
+    column-oriented substitutions over ``L`` and ``U`` take ~30-90 us."""
+    global _LU_KERNEL
+    if _LU_KERNEL is not None:
+        return _LU_KERNEL or None
+    try:
+        import numba as _nb
+    except Exception:                                   # noqa: BLE001
+        _LU_KERNEL = False
+        return None
+
+    @_nb.njit(cache=True)
+    def lu_solve(Lp, Li, Lx, Up, Ui, Ux, pr, pc, b):
+        # Pr A Pc = L U  ->  x = Pc U^-1 L^-1 Pr b
+        n = b.size
+        y = np.empty(n)
+        for i in range(n):
+            y[pr[i]] = b[i]
+        for j in range(n):                    # L: unit lower, by columns
+            yj = y[j]
+            if yj != 0.0:
+                for k in range(Lp[j], Lp[j + 1]):
+                    i = Li[k]
+                    if i > j:
+                        y[i] -= Lx[k] * yj
+        for j in range(n - 1, -1, -1):        # U: upper, by columns
+            d = 0.0
+            for k in range(Up[j], Up[j + 1]):
+                if Ui[k] == j:
+                    d = Ux[k]
+            yj = y[j] / d
+            y[j] = yj
+            if yj != 0.0:
+                for k in range(Up[j], Up[j + 1]):
+                    i = Ui[k]
+                    if i < j:
+                        y[i] -= Ux[k] * yj
+        x = np.empty(n)
+        for i in range(n):
+            x[i] = y[pc[i]]
+        return x
+
+    _LU_KERNEL = lu_solve
+    return lu_solve
+
+
+def lu_solver(lu):
+    """``solve(b) -> x`` for a ``scipy.sparse.linalg.SuperLU`` factorisation:
+    the numba substitution (`_lu_kernel`) when available, else ``lu.solve``."""
+    kern = _lu_kernel()
+    if kern is None:
+        return lu.solve
+    L, U = lu.L, lu.U
+    args = (L.indptr.astype(np.int64), L.indices.astype(np.int64), L.data,
+            U.indptr.astype(np.int64), U.indices.astype(np.int64), U.data,
+            lu.perm_r.astype(np.int64), lu.perm_c.astype(np.int64))
+
+    def solve(b):
+        return kern(*args, np.ascontiguousarray(b, dtype=float).reshape(-1))
+    return solve
+
+
 def _equilibrated_splu_solve(A, b):
     """Solve ``A x = b`` (A a CSC matrix) after two-sided infinity-norm
     equilibration.
@@ -155,8 +225,35 @@ def _equilibrated_splu_solve(A, b):
     dc = 1.0 / c_max
     data = data * dc[col_idx]
     A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
-    y = _spla.splu(A_s).solve(dr * b)
+    y = lu_solver(_spla.splu(A_s))(dr * b)
     return dc * y
+
+
+def equilibrated_splu(A):
+    """Factor ``A`` (CSC) once, after the same equilibration as
+    `_equilibrated_splu_solve`; returns ``solve(b) -> x``.  Used by the
+    Jacobian-reuse Newton path, which solves many right-hand sides against one
+    factorisation."""
+    n = A.shape[0]
+    row_idx = A.indices
+    col_idx = np.repeat(np.arange(n, dtype=np.intp), np.diff(A.indptr))
+    absd = np.abs(A.data)
+    r_max = np.zeros(n)
+    np.maximum.at(r_max, row_idx, absd)
+    r_max[r_max == 0.0] = 1.0
+    dr = 1.0 / r_max
+    data = A.data * dr[row_idx]
+    c_max = np.zeros(n)
+    np.maximum.at(c_max, col_idx, np.abs(data))
+    c_max[c_max == 0.0] = 1.0
+    dc = 1.0 / c_max
+    data = data * dc[col_idx]
+    lu = lu_solver(_spla.splu(_sp.csc_matrix((data, A.indices, A.indptr),
+                                             shape=A.shape, copy=False)))
+
+    def solve(b):
+        return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
+    return solve
 
 
 def fast_sparse_solve(values, rows, cols, shape, b):

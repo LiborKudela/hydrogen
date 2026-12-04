@@ -22,6 +22,7 @@ import gc
 import itertools
 import math
 import inspect
+import json
 import os
 import time
 
@@ -37,8 +38,8 @@ from .caching import (
     load_lambdified_source,
     save_lambdified_source,
 )
-from .numerics import (fast_error_norm, fast_linear_solve, fast_sparse_solve,
-                        fast_sparse_solve_cached, lambdify_compat)
+from .numerics import (equilibrated_splu, fast_error_norm, fast_linear_solve,
+                        fast_sparse_solve, fast_sparse_solve_cached, lambdify_compat)
 from .paramspec import cache_key_flag_names
 
 
@@ -495,18 +496,71 @@ def _template_rows(f, use_vec, idx_mat, vals_arr, n_outputs):
         out_list = f(*vals_arr[idx_mat])
         if isinstance(out_list, (list, tuple)):
             # items are arrays of shape (n_inst_t,) or scalars (entries that
-            # CSE-folded to a constant): broadcast either case
+            # CSE-folded to a constant): row assignment broadcasts either
             for k, item in enumerate(out_list):
-                if np.isscalar(item) or (isinstance(item, np.ndarray) and item.ndim == 0):
-                    rows[k, :] = float(item)
-                else:
-                    rows[k, :] = item
+                rows[k] = item
         else:
             rows[:] = np.asarray(out_list).reshape(n_outputs, n_inst_t)
     else:
         for col in range(n_inst_t):
             rows[:, col] = f(*vals_arr[idx_mat[:, col]])
     return rows
+
+def _residual_only_template(fn):
+    """A twin of the lambdified template `fn` (``-> [residual, d/dph_0,
+    ...]``) that returns only ``[residual]``: the generated source is
+    straight-line code (CSE assignments + one ``return [...]``), so dead-code
+    elimination on its AST drops every assignment only the Jacobian entries
+    need.  Executed in `fn`'s own globals (same medium callbacks, vectorised
+    wrappers included).  Returns None when the source has another shape."""
+    import ast
+    src = getattr(fn, "__hydrogen_source__", None)
+    try:
+        if src is None:
+            src = inspect.getsource(fn)
+        tree = ast.parse(src)
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        return None
+    fdef = tree.body[0]
+    *assigns, ret = fdef.body
+    if (not isinstance(ret, ast.Return)
+            or not isinstance(ret.value, (ast.List, ast.Tuple))
+            or not ret.value.elts):
+        return None
+    for a in assigns:
+        if not (isinstance(a, ast.Assign) and len(a.targets) == 1
+                and isinstance(a.targets[0], ast.Name)):
+            return None
+
+    def loads(node):
+        return {n.id for n in ast.walk(node)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+
+    first = ret.value.elts[0]
+    need = loads(first)
+    keep = []
+    for a in reversed(assigns):
+        if a.targets[0].id in need:
+            keep.append(a)
+            need |= loads(a.value)
+    keep.reverse()
+    name = fdef.name + "_residual"
+    fdef.name = name
+    fdef.body = keep + [ast.Return(value=ast.List(elts=[first], ctx=ast.Load()))]
+    fdef.decorator_list = []
+    ast.fix_missing_locations(tree)
+    new_src = ast.unparse(tree)
+    ns = fn.__globals__
+    try:
+        exec(compile(new_src, f"<residual of {fn.__name__}>", "exec"), ns)
+    except Exception:                                   # noqa: BLE001
+        return None
+    out = ns.pop(name)
+    out.__hydrogen_source__ = new_src
+    return out
+
 
 def _table_fetcher(groups):
     """``fetch() -> (x0, y0, A0, lim0, x1, ...)``: the CURRENT arrays of each
@@ -543,7 +597,7 @@ def _numba_compile_cached(fn, kernel, nb):
     import importlib.util
     import sys
     from . import tabulated as _tab
-    src = inspect.getsource(fn)
+    src = getattr(fn, "__hydrogen_source__", None) or inspect.getsource(fn)
     head = ["import numpy", "from hydrogen.tabulated import numba_table_kernel as _k",
             "_K = _k()"]
     ok = True
@@ -3387,11 +3441,11 @@ class Model:
                 cached_func = load_lambdified_source(self._lambda_cache_dir, key, namespace)
                 if cached_func is not None:
                     print(f"  [lambda-cache HIT  for {label}: {key[:8]}]")
-            # The differentiated block is only needed to LAMBDIFY (cache miss)
-            # or to scan for numba twins; skip the expensive `sp.diff` on a
-            # plain cache hit.
+            # The differentiated block is only needed to LAMBDIFY (cache miss);
+            # skip the expensive `sp.diff` on a plain cache hit (the numba
+            # twins have their own source cache, `_numba_jit_templates`).
             exprs_list = None
-            if cached_func is None or numba:
+            if cached_func is None:
                 exprs_list = [template] + [sp.diff(template, ph)
                                            for ph in placeholders]
             prep_per_template.append({
@@ -3921,6 +3975,57 @@ class Model:
             print(f"  [lambda-cache MISS for {label}: {key[:8]} (saved)]")
         return func
 
+    _NUMBA_SRC_VERSION = "numba-src-v1"
+
+    def _numba_source_key(self, prep):
+        if self._lambda_cache_dir is None or prep.get("key") is None:
+            return None
+        import hashlib
+        return hashlib.sha256(f"{prep['key']}|{self._NUMBA_SRC_VERSION}".encode()).hexdigest()
+
+    def _save_numba_source(self, prep, fn, group_reps, call_names):
+        """Keep the numba twin's generated source and its table layout (one
+        representative property-function name per table group, in argument
+        order) next to the lambda cache: a warm instantiate then skips the
+        `sp.diff` + substitution + lambdify of every template."""
+        key = self._numba_source_key(prep)
+        if key is None:
+            return
+        try:
+            save_lambdified_source(self._lambda_cache_dir, key, fn,
+                                   self._lambda_modules_sig)
+            (self._lambda_cache_dir / f"{key}.numba.json").write_text(
+                json.dumps({"groups": group_reps, "calls": call_names}))
+        except Exception:                               # noqa: BLE001 - cache only
+            pass
+
+    def _numba_source_cached(self, prep, medium_fns, kernel):
+        """``(fn, groups)`` from `_save_numba_source`'s cache, or None (miss,
+        or a property function that no longer has a numba table)."""
+        key = self._numba_source_key(prep)
+        if key is None or kernel is None:
+            return None
+        try:
+            meta = json.loads((self._lambda_cache_dir / f"{key}.numba.json").read_text())
+        except Exception:                               # noqa: BLE001 - miss
+            return None
+        groups = []
+        for g, name in enumerate(meta["groups"]):
+            spec = getattr(medium_fns.get(name), "_hydrogen_numba_table", None)
+            if spec is None or spec[0].numba_table(spec[1]) is None:
+                return None
+            groups.append((spec[0], spec[1], sp.symbols(
+                f"_tab{g}_x _tab{g}_y _tab{g}_A _tab{g}_lim")))
+        for name in meta["calls"]:
+            if getattr(medium_fns.get(name), "_hydrogen_numba_table", None) is None:
+                return None
+        ns = self._build_lambdify_namespace([])
+        ns.update({name: kernel for name in meta["calls"]})
+        fn = load_lambdified_source(self._lambda_cache_dir, key, ns)
+        if fn is None:
+            return None
+        return fn, groups
+
     def _numba_jit_templates(self, prep_per_template, aditional_modules, cse):
         """Compile the vectorised equation templates in numba nopython mode.
 
@@ -3963,6 +4068,28 @@ class Model:
             if not use_vec:
                 continue
             prep = prep_per_template[tid]
+            hit = self._numba_source_cached(prep, medium_fns, kernel)
+            if hit is not None:
+                fn, groups = hit
+                try:
+                    jit = _numba_compile_cached(fn, kernel, _nb)
+                    fetch = _table_fetcher(groups)
+                    dummy = [np.full(2, 1.05) for _ in range(prep["n_ph"])]
+                    with np.errstate(all="ignore"):
+                        jit(*dummy, *fetch())
+                    from_disk = sum(getattr(getattr(jit, "stats", None),
+                                            "cache_hits", {}).values()) > 0
+                    self._template_lambdas[tid] = (_with_tables(jit, fetch)
+                                                   if groups else jit)
+                    n_ok += 1
+                    n_cached += bool(from_disk)
+                    continue
+                except Exception:                     # noqa: BLE001 - rebuild below
+                    pass
+            if prep["block"] is None:
+                ph = list(prep["args_mat"])
+                prep["block"] = [prep["template"]] + [sp.diff(prep["template"], p)
+                                                      for p in ph]
             # the WHOLE block (residual + Jacobian rows): differentiating a
             # property call introduces new names (`Water_T_ph` ->
             # `Water_dT_ph_dp`) that only appear in the derivative rows
@@ -4013,6 +4140,12 @@ class Model:
             self._template_lambdas[tid] = _with_tables(jit, fetch) if groups else jit
             n_ok += 1
             n_cached += bool(from_disk)
+            reps = {}
+            for call in sorted(calls, key=str):
+                med, prop, _comp = medium_fns[type(call).__name__]._hydrogen_numba_table
+                reps.setdefault((id(med), prop), type(call).__name__)
+            self._save_numba_source(prep, fn, [reps[k] for k in tables],
+                                    sorted({type(c).__name__ for c in calls}))
         n_vec = sum(self._vec_template_use)
         print(f"  [numba: {n_ok}/{n_vec} vectorised templates jitted in "
               f"{time.time() - t0:.1f} s ({n_cached} from the disk cache)"
@@ -4516,23 +4649,15 @@ class Model:
         # The probe records the states inside the media's Python evaluators:
         # evaluate through the numpy templates (numba-compiled ones read the
         # tables directly) and bypass the residual cache.
-        compiled = self._template_lambdas
-        numpy_lambdas = getattr(self, "_template_lambdas_numpy", None)
+        # Residual only: every property call of a Jacobian entry comes from
+        # the chain rule on the residual, at the same (p, h) arguments.
         for med in media:
             med.begin_probe()
         try:
-            if numpy_lambdas is not None:
-                self._template_lambdas = numpy_lambdas
-            cache = getattr(self, "_eval_cache", None)
-            if cache is not None:
-                cache["key"] = None
-            self.lambdified_eqs(*self.values)
+            self._residual_only_values(numpy_only=True)
         except Exception:                      # noqa: BLE001 - probing only
             pass
         finally:
-            self._template_lambdas = compiled
-            if getattr(self, "_eval_cache", None) is not None:
-                self._eval_cache["key"] = None
             boxes = [med.end_probe() for med in media]
         grew = [med.grow_to(box) for med, box in zip(media, boxes)]
         return any(grew)
@@ -5018,6 +5143,7 @@ class Model:
         """
         self.set_t_values([0.0, 0.0, 0.0])
         self._ext_call("_ext_reset")
+        self._drop_kept_lu()
         init_values = np.array([var.value for var in self.active_vars_references])
         init_params = np.array([param.value for param in self.raw_param_references])
         self.set_vars_values(init_values)
@@ -5100,8 +5226,12 @@ class Model:
         # dense, so SuperLU wins both in time and memory vs a dense LU.
         if getattr(self, "_lambdified_jac_values", None) is not None:
             self.set_vars_values(self.get_vars_values())  # no-op write to refresh `values`
+            if self._delta_with_kept_lu():
+                return
             jac_vals = np.asarray(self._lambdified_jac_values(*self.values)).reshape(-1)
             r = np.asarray(self.eval_residuals(self.get_vars_values())).reshape(-1)
+            if self._delta_with_new_lu(jac_vals, r):
+                return
             n_eq = self.delta_values.size  # square system: n_eq == n_v
             if self._jac_csc_perm is not None:
                 self.delta_values[:] = fast_sparse_solve_cached(
@@ -5143,13 +5273,17 @@ class Model:
             the un-permuted `splu` path.
         """
         self.set_vars_values(self.get_vars_values())  # refresh `values`
+        plan = self._blt_plan
+        mode = plan['solve_mode']
+        if mode == 'monolithic' and self._delta_with_kept_lu():
+            return
         jac_vals = np.asarray(
             self._lambdified_jac_values(*self.values)
         ).reshape(-1)
         r = np.asarray(self.eval_residuals(self.get_vars_values())).reshape(-1)
-
-        plan = self._blt_plan
-        mode = plan['solve_mode']
+        self._jac_fresh = True
+        if mode == 'monolithic' and self._delta_with_new_lu(jac_vals, r):
+            return
         if mode == 'triangular':
             self._blt_solve_triangular(jac_vals, r)
         elif mode == 'blockwise':
@@ -5255,6 +5389,111 @@ class Model:
 
         self.delta_values[:] = delta
 
+    # --- Jacobian reuse (``jacobian="adaptive"``) ----------------------------
+    #: Newton Jacobian policy of the sparse 1-D solve: ``"newton"`` (new
+    #: Jacobian + factorisation every iteration) or ``"adaptive"`` (keep the
+    #: factorisation across iterations, stages and steps; refresh when the
+    #: iteration contracts slowly, the effective step ``a*dt`` changes by more
+    #: than `_JAC_H_RATIO`, or a solve fails).  Set per run with
+    #: ``run(jacobian=...)``.
+    jacobian_policy = "adaptive"
+    _JAC_H_RATIO = 4.0
+    #: contraction rate above which the kept Jacobian is refreshed
+    _JAC_THETA_MAX = 0.1
+
+    def _jac_step_h(self):
+        """Effective implicit step ``a*dt`` the Jacobian's derivative rows
+        scale with (the same in both TR-BDF2 stages: SDIRK)."""
+        base = 2 * self.n_v + self.n_p
+        return float(self.values[base + 5] * self.values[base + 2])
+
+    def _drop_kept_lu(self):
+        self._lu_keep = None
+
+    def _delta_with_kept_lu(self):
+        """Newton step from the kept factorisation, if the policy allows it
+        here; returns True when `delta_values` was filled."""
+        if self.jacobian_policy != "adaptive":
+            return False
+        keep = getattr(self, "_lu_keep", None)
+        if (keep is None or getattr(self, "_jac_refresh", False)
+                or getattr(self, "_jac_reuse_off", False)
+                or keep["pattern"] is not self._jac_csc_perm):
+            return False
+        h, h0 = self._jac_step_h(), keep["h"]
+        if h != h0:
+            if h <= 0.0 or h0 <= 0.0:
+                return False
+            q = h / h0
+            if q > self._JAC_H_RATIO or q * self._JAC_H_RATIO < 1.0:
+                return False
+        r = self._residual_only_values()
+        self.delta_values[:] = keep["solve"](r)
+        self._jac_fresh = False
+        st = self.__dict__.setdefault("jac_stats", {"factorisations": 0, "reuses": 0})
+        st["reuses"] += 1
+        return True
+
+    def _delta_with_new_lu(self, jac_vals, r):
+        """Factor the fresh Jacobian, keep it (adaptive policy) and fill
+        `delta_values`.  Returns False when the policy is ``"newton"`` (the
+        caller then runs its one-shot solve)."""
+        self._jac_fresh = True
+        if self.jacobian_policy != "adaptive" or self._jac_csc_perm is None:
+            return False
+        n = self.n_v
+        from scipy.sparse import csc_matrix
+        A = csc_matrix((jac_vals[self._jac_csc_perm], self._jac_csc_indices,
+                        self._jac_csc_indptr), shape=(n, n), copy=False)
+        self._lu_keep = None
+        solve = equilibrated_splu(A)
+        self._lu_keep = {"solve": solve, "h": self._jac_step_h(),
+                         "pattern": self._jac_csc_perm}
+        self._jac_refresh = False
+        st = self.__dict__.setdefault("jac_stats", {"factorisations": 0, "reuses": 0})
+        st["factorisations"] += 1
+        self.delta_values[:] = solve(r)
+        return True
+
+    def _residual_only_values(self, numpy_only=False):
+        """Residual at the current `values` without the Jacobian entries
+        (the kept-Jacobian iterations need only F).  Uses the residual-only
+        twins of the numpy templates (`_residual_only_template`), built on
+        first use; a template without a twin is evaluated in full.  A
+        numba-compiled template is called as is, unless ``numpy_only`` (the
+        table probe of `_grow_media`, which must see every property call in
+        Python).  A residual already in the evaluation cache is returned as
+        is (not with ``numpy_only``)."""
+        vals = self.values
+        cache = getattr(self, "_eval_cache", None)
+        if not numpy_only and cache is not None and cache["key"] is not None:
+            key = bytes(np.asarray(vals, dtype=float).tobytes())
+            if cache["key"] == key:
+                return np.asarray(cache["r"]).reshape(-1)
+        compiled = self._template_lambdas
+        numpy_lambdas = getattr(self, "_template_lambdas_numpy", None) or compiled
+        if getattr(self, "_res_only_for", None) is not numpy_lambdas:
+            self._res_only = [_residual_only_template(f) for f in numpy_lambdas]
+            self._res_only_for = numpy_lambdas
+        vals_arr = np.asarray(vals, dtype=float)
+        r = np.zeros(self.delta_values.size)
+        for tid, twin in enumerate(self._res_only):
+            eqr = self._vec_template_eq_rows[tid]
+            if eqr.size == 0:
+                continue
+            idx_mat = self._vec_template_input_idx[tid]
+            full = compiled[tid] if not numpy_only else numpy_lambdas[tid]
+            if twin is None or full is not numpy_lambdas[tid]:
+                r[eqr] = _template_rows(full, self._vec_template_use[tid],
+                                        idx_mat, vals_arr,
+                                        self._vec_template_n_out[tid])[0]
+            elif self._vec_template_use[tid]:
+                r[eqr] = twin(*vals_arr[idx_mat])[0]
+            else:
+                for col in range(idx_mat.shape[1]):
+                    r[eqr[col]] = twin(*vals_arr[idx_mat[:, col]])[0]
+        return r
+
     @line_profiler.profile
     def custom_solve(self, tol=1e-6, max_iter=100, relaxation=1.0,
                      raise_on_no_convergence=False, line_search=False,
@@ -5309,6 +5548,12 @@ class Model:
             inv_scales = self._var_inv_scales
             buf = self._scaled_delta_buf
         bounded = getattr(self, "_var_bounds", None) is not None
+        # Jacobian reuse: contraction of the previous step (None = unknown)
+        reuse = (self.jacobian_policy == "adaptive"
+                 and getattr(self, "_ext_newton", None) is None)
+        prev_step_norm = None
+        x_before_stale = None
+        self._jac_reuse_off = False
         while error_norm > tol and i < max_iter:
             try:
                 self.update_delta()
@@ -5320,6 +5565,7 @@ class Model:
                 # record the failure so `raise_on_no_convergence` callers
                 # (every adaptive strategy) reject the step and retry at a
                 # smaller dt instead of crashing the whole run.
+                self._drop_kept_lu()
                 self._last_solve_error_norm = np.inf
                 self._last_solve_iters = i
                 if raise_on_no_convergence:
@@ -5328,6 +5574,7 @@ class Model:
             except ExternalSolveError as exc:
                 # The coupled (monolithic FEM) linear solve failed -- treat it
                 # like a singular Jacobian: non-convergence at this dt.
+                self._drop_kept_lu()
                 self._last_solve_error_norm = np.inf
                 self._last_solve_iters = i
                 if raise_on_no_convergence:
@@ -5345,6 +5592,7 @@ class Model:
                 # shrink dt and retry instead of aborting the whole run.
                 if "singular" not in str(exc).lower():
                     raise
+                self._drop_kept_lu()
                 self._last_solve_error_norm = np.inf
                 self._last_solve_iters = i
                 if raise_on_no_convergence:
@@ -5361,6 +5609,39 @@ class Model:
             ext = getattr(self, "_ext_newton", None)
             if ext is not None:
                 full_step_norm = max(full_step_norm, ext.step_norm())
+            # Kept (lagged) Jacobian: the chord iteration must contract fast.
+            # theta = ||delta_k|| / ||delta_k-1|| measures how well the last
+            # step worked.  When it exceeds _JAC_THETA_MAX (or the step is not
+            # finite) the current lagged step is NOT taken, a lagged step
+            # before it is undone, and the iteration continues from there with
+            # a fresh Jacobian -- so wherever reuse does not clearly work, the
+            # iterates are exactly Newton's (a stiff state, e.g. entering a
+            # two-phase dome, is not steered onto another root); the rest of
+            # that solve then runs plain Newton.  The first
+            # lagged step of a solve (no theta yet) can never count as
+            # converged.
+            conv_scale = 1.0
+            if reuse:
+                stale = not getattr(self, "_jac_fresh", True)
+                if stale:
+                    theta = (full_step_norm / prev_step_norm
+                             if prev_step_norm else None)
+                    if (not np.isfinite(full_step_norm)
+                            or (theta is not None and theta > self._JAC_THETA_MAX)):
+                        self._jac_refresh = True
+                        self._jac_reuse_off = True   # plain Newton to the end
+                        if x_before_stale is not None:
+                            guess[:] = x_before_stale
+                        x_before_stale = None
+                        prev_step_norm = None
+                        i += 1
+                        continue
+                    if theta is None and full_step_norm > 0.0:
+                        conv_scale = np.inf
+                    x_before_stale = guess.copy()
+                else:
+                    x_before_stale = None
+                prev_step_norm = full_step_norm
             # Physical bounds (`Variable(min=, max=)`): shorten the step so no
             # bounded variable crosses its bound.  Inactive near a solution
             # (the bounds hold there with room to spare), so the converged
@@ -5395,11 +5676,12 @@ class Model:
                 # applied to `guess`; convergence is judged on what we took.
                 # A bound-shortened step never counts as converged.
                 error_norm = lam * full_step_norm if alpha >= 1.0 else full_step_norm
+                error_norm *= conv_scale
             else:
                 lam = relaxation * alpha
                 delta *= lam
                 error_norm = (relaxation * full_step_norm if alpha >= 1.0
-                              else full_step_norm)
+                              else full_step_norm) * conv_scale
                 guess -= delta
                 if ext is not None:
                     ext.apply_step(lam)
@@ -5409,6 +5691,8 @@ class Model:
         # the residual.  Both attributes are always set, even on success.
         self._last_solve_error_norm = float(error_norm)
         self._last_solve_iters = i
+        if error_norm > tol:
+            self._drop_kept_lu()
         if raise_on_no_convergence and error_norm > tol:
             raise NewtonConvergenceFailure(error_norm, i, max_iter, tol)
         return guess
@@ -6327,7 +6611,7 @@ class Model:
                  dt_min=1e-9, dt_max=None, dt_start=None,
                  grow=1.5, shrink=0.5, max_retries=20,
                  relaxation=1.0, tol=1e-6, max_iter=100, line_search=False,
-                 event_eps=1e-6):
+                 event_eps=1e-6, jacobian=None):
         """Generator kernel shared by `Model.run` and the service run loop.
 
         Each `next()` selects this step's `dt` (the adaptive `_dt_hint` clipped
@@ -6356,6 +6640,11 @@ class Model:
         """
         name, _ = _normalise_adaptive_strategy(strategy)
         is_fixed = (name == "fixed")
+        if jacobian is not None:
+            if jacobian not in ("newton", "adaptive"):
+                raise ValueError("jacobian must be 'newton' or 'adaptive'")
+            self.jacobian_policy = jacobian
+        self._drop_kept_lu()
         t_start = self.get_t_value()
         if dt_max is None and not is_fixed:
             if stop_time is not None:
@@ -6452,7 +6741,7 @@ class Model:
             grow=1.5, shrink=0.5, max_retries=20,
             relaxation=1.0, tol=1e-6, max_iter=100, line_search=False,
             max_steps=None, wall_budget=None, on_step=None,
-            raise_on_no_convergence=True, event_eps=1e-6):
+            raise_on_no_convergence=True, event_eps=1e-6, jacobian=None):
         """Integrate from the current time, owning the whole step loop.
 
         This is the high-level driver for scripts/examples: it pulls steps from
@@ -6502,6 +6791,12 @@ class Model:
             Half-width of the crossing step forced around each explicit time
             event (see :meth:`iter_run`); the stepper lands at `te +/- event_eps`
             so it never integrates across a declared discontinuity.
+        jacobian : {"adaptive", "newton"} | None
+            Newton Jacobian policy (sets `jacobian_policy`; None keeps it).
+            ``"adaptive"`` (default) keeps the sparse factorisation across
+            iterations, stages and steps and refreshes it when the iteration
+            contracts slowly, the step size changes a lot or a solve fails;
+            ``"newton"`` rebuilds and refactors it every iteration.
 
         Returns
         -------
@@ -6523,7 +6818,8 @@ class Model:
             stop_time=stop_time, strategy=strategy, dt=dt, dt_min=dt_min,
             dt_max=dt_max, dt_start=dt_start, grow=grow, shrink=shrink,
             max_retries=max_retries, relaxation=relaxation, tol=tol,
-            max_iter=max_iter, line_search=line_search, event_eps=event_eps)
+            max_iter=max_iter, line_search=line_search, event_eps=event_eps,
+            jacobian=jacobian)
 
         n_steps = 0
         n_rej = 0

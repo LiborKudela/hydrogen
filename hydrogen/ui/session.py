@@ -52,6 +52,11 @@ def structural_param_names(type_name: str) -> frozenset[str]:
     return frozenset(names)
 
 
+#: Real-time cadence [s] of the host's run status events (step, sim time,
+#: progress) while a UI run streams -- independent of the model's speed.
+STATUS_INTERVAL_S = 1.0
+
+
 class SimulationSession:
     """Owns the host connection + the currently-built model.
 
@@ -77,6 +82,17 @@ class SimulationSession:
         # status/done events by `poll_logs`).  ``None`` means no run has been
         # launched on the current model; otherwise one of the host phases
         # ("running" / "paused" / "finished" / "stopped" / "error").
+        # Wall-clock timing of the run counts only time the run is actually
+        # advancing (phase "running"): `_run_wall_accum` holds the closed
+        # running segments, `_run_wall_seg` the start of the open one (None
+        # while paused / finished / stopped, so time spent afterwards -- e.g.
+        # in the settings -- is never added).  `_run_wall_base` is the total
+        # before a `continue_run`, to which the host's `done` elapsed adds.
+        self._run_wall_t0: float | None = None
+        self._run_wall_accum = 0.0
+        self._run_wall_seg: float | None = None
+        self._run_wall_base = 0.0
+        self._run_phase_v: str | None = None
         self._run_phase: str | None = None
         self._stopping = False            # a stop was requested; label the finish
         # Latest run status (from the host's throttled status/done events), for
@@ -85,11 +101,6 @@ class SimulationSession:
         self._run_total = 0
         self._run_t = 0.0
         self._run_stop_time: float | None = None
-        # Wall-clock timing of the run: `_run_wall_t0` is the monotonic start
-        # (None when no run has begun); `_run_wall_elapsed` freezes the final
-        # elapsed the host reports on `done`.
-        self._run_wall_t0: float | None = None
-        self._run_wall_elapsed = 0.0
         self._continuable = False
         # Compact solver post-mortem carried by the host's `error` event
         # (summary + culprit components); the full report is fetched on demand
@@ -231,15 +242,37 @@ class SimulationSession:
         return None
 
     @property
+    def _run_phase(self) -> str | None:
+        return self._run_phase_v
+
+    @_run_phase.setter
+    def _run_phase(self, phase: str | None):
+        """Set the run phase and open / close the wall-clock segment: only
+        time spent in "running" counts as run wall time."""
+        now = time.monotonic()
+        if phase == "running":
+            if self._run_wall_seg is None and self._run_wall_t0 is not None:
+                self._run_wall_seg = now
+        elif self._run_wall_seg is not None:
+            self._run_wall_accum += now - self._run_wall_seg
+            self._run_wall_seg = None
+        self._run_phase_v = phase
+
+    def _reset_run_wall(self):
+        self._run_wall_t0 = None
+        self._run_wall_accum = 0.0
+        self._run_wall_seg = None
+        self._run_wall_base = 0.0
+
+    @property
     def run_wall_time(self) -> float | None:
-        """Wall-clock seconds the current run has taken -- counting live while
-        it advances, frozen at the host-reported total once it ends.  ``None``
-        before any run."""
+        """Wall-clock seconds the current run has spent advancing -- counting
+        live while it runs, not while it is paused or after it ended (time in
+        the settings, say).  ``None`` before any run."""
         if self._run_wall_t0 is None:
             return None
-        if self.run_active:
-            return time.monotonic() - self._run_wall_t0
-        return self._run_wall_elapsed
+        seg = self._run_wall_seg
+        return self._run_wall_accum + (time.monotonic() - seg if seg is not None else 0.0)
 
     # --- structural classification ----------------------------------------- #
     @staticmethod
@@ -448,8 +481,10 @@ class SimulationSession:
         # arrives over vars_stream, so status is only needed for phase/progress).
         stream_kw = dict(run_kw)
         stream_kw["stream"] = True
-        stream_kw.setdefault("every", 20)
+        stream_kw.setdefault("status_interval", STATUS_INTERVAL_S)
         self._stopping = False
+        self._reset_run_wall()
+        self._run_wall_t0 = time.monotonic()
         self._run_phase = "running"
         self._last_error = None
         # Reset run-status tracking so step/progress restart for this run.
@@ -458,8 +493,6 @@ class SimulationSession:
         self._run_total = int(run_kw.get("steps") or 0)
         st = run_kw.get("stop_time")
         self._run_stop_time = float(st) if st is not None else None
-        self._run_wall_t0 = time.monotonic()
-        self._run_wall_elapsed = 0.0
         log(f"starting run with {run_kw} … (streaming; keeps running in the "
             f"background)", "status")
         ack = self._sysp.run(**stream_kw)
@@ -514,19 +547,24 @@ class SimulationSession:
             time.sleep(0.05)
         self._stopping = False
 
-    def continue_run(self, *, every: int = 20):
-        """Continue integrating from the current model time (no re-init)."""
+    def continue_run(self, *, status_interval: float | None = None):
+        """Continue integrating from the current model time (no re-init).
+        The run's wall time carries on from where it stopped."""
         sysp = self._sysp
         if sysp is None or not self.can_continue or self._run_stale:
             return
+        if status_interval is None:
+            status_interval = STATUS_INTERVAL_S
         self._stopping = False
+        if self._run_wall_t0 is None:
+            self._run_wall_t0 = time.monotonic()
+        self._run_wall_base = self.run_wall_time or 0.0
         self._run_phase = "running"
         self._continuable = False
-        self._run_wall_t0 = time.monotonic()
 
         def go():
             try:
-                sysp.continue_run(stream=True, every=every)
+                sysp.continue_run(stream=True, status_interval=status_interval)
             except Exception:
                 pass
 
@@ -585,8 +623,7 @@ class SimulationSession:
             self._run_total = 0
             self._run_t = 0.0
             self._run_stop_time = None
-            self._run_wall_t0 = None
-            self._run_wall_elapsed = 0.0
+            self._reset_run_wall()
             self._continuable = False
             self._run_checkpoint = None
             self._run_stale = False
@@ -626,8 +663,7 @@ class SimulationSession:
             self._run_total = 0
             self._run_t = 0.0
             self._run_stop_time = None
-            self._run_wall_t0 = None
-            self._run_wall_elapsed = 0.0
+            self._reset_run_wall()
             self._continuable = False
             self._run_checkpoint = None
             self._run_stale = False
@@ -713,11 +749,12 @@ class SimulationSession:
         t = ev.get("t")
         if isinstance(t, (int, float)):
             self._run_t = float(t)
-        elapsed = ev.get("elapsed")       # only on `done` -> freeze wall time
-        if isinstance(elapsed, (int, float)):
-            self._run_wall_elapsed = float(elapsed)
-        elif self._run_wall_t0 is not None:
-            self._run_wall_elapsed = time.monotonic() - self._run_wall_t0
+        # only on `done`: the host's running time of this run / continuation
+        # (pauses excluded) -- the exact total, replacing the local clock
+        elapsed = ev.get("elapsed")
+        if isinstance(elapsed, (int, float)) and self._run_wall_t0 is not None:
+            self._run_wall_seg = None
+            self._run_wall_accum = self._run_wall_base + float(elapsed)
 
     def _log_run_summary(self, ev: dict, phase: str, log: LogFn):
         """Emit an end-of-run summary block (steps, sim/wall time, last solve)

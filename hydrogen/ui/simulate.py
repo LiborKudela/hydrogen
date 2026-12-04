@@ -100,6 +100,12 @@ _SIMULATE_OPTS = [
     {"name": "line_search", "type": "bool", "default": False,
      "tip": "Feasibility-guarded backtracking line search per internal solve "
             "(damps Newton overshoots into infeasible thermodynamic states)."},
+    {"name": "jacobian", "type": "choice", "default": "adaptive",
+     "choices": ["adaptive", "newton"],
+     "tip": "Newton Jacobian policy.  'adaptive' keeps the factorised "
+            "Jacobian across iterations and steps while the iteration "
+            "contracts fast, and falls back to plain Newton where it does "
+            "not; 'newton' rebuilds it every iteration."},
     {"name": "tol_local", "type": "float", "default": 1e-3,
      "tip": "richardson / tr_bdf2: local error tolerance (relative)."},
     {"name": "atol", "type": "float", "default": 1.0,

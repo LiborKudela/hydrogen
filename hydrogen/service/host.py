@@ -317,6 +317,11 @@ class _SystemRuntime:
         self.run_adaptive: dict = {}
         self.run_every = 1
         self.run_delay = 0.0
+        # Real-time cadence [s] of status events (None: every `run_every` steps)
+        self.run_status_interval: float | None = None
+        # Wall seconds spent paused in the current run loop (excluded from the
+        # `elapsed` reported on `done`).
+        self.paused_s = 0.0
         self.continuable = False
         # Cached solver post-mortem from the last failed run (see
         # `Model.diagnose`), captured at the failing state so the UI can inspect
@@ -446,6 +451,15 @@ def _apply_params(model, assignments):
         params[i].set_value(fval)
         applied[names[i]] = fval
     return applied
+
+
+def _status_interval(value) -> float | None:
+    """``status_interval`` run argument: seconds of wall clock between status
+    events, or None (step-based ``every``)."""
+    if value is None:
+        return None
+    value = float(value)
+    return value if value > 0.0 else None
 
 
 _LIVE_ADAPTIVE_KEYS = (
@@ -1045,6 +1059,8 @@ class _Engine:
         stream = bool(args.get("stream", True))
         every = max(1, args.get("every", rt.run_every) or rt.run_every)
         delay = max(0.0, float(args.get("delay", rt.run_delay) or rt.run_delay))
+        if "status_interval" in args:
+            rt.run_status_interval = _status_interval(args.get("status_interval"))
         cfg = (rt, rt.run_dt, rt.run_steps, rt.run_stop_time, rt.run_strategy,
                rt.run_adaptive, every, delay)
         if stream:
@@ -1052,7 +1068,8 @@ class _Engine:
                                  "stop_time": rt.run_stop_time})
             t0 = time.monotonic()
             self._run_loop(*cfg, stream=True, continue_from=rt.step)
-            done = {"type": "done", "elapsed": time.monotonic() - t0}
+            done = {"type": "done",
+                    "elapsed": time.monotonic() - t0 - rt.paused_s}
             done.update(rt.status())
             done["type"] = "done"
             self._bus.emit(done)
@@ -1073,9 +1090,11 @@ class _Engine:
         strategy = args.get("strategy")
         adaptive = args.get("adaptive") or {}
         stream = args.get("stream", True)
-        # `every` throttles the cadence of `status` progress events only.
+        # `every` throttles the cadence of `status` progress events only;
+        # `status_interval` (seconds of wall clock) replaces it when given.
         every = max(1, args.get("every", 1) or 1)
         delay = max(0.0, float(args.get("delay", 0.0) or 0.0))
+        rt.run_status_interval = _status_interval(args.get("status_interval"))
 
         if steps is None and stop_time is None:
             self._reply_error(
@@ -1098,7 +1117,8 @@ class _Engine:
             self._run_loop(*cfg, stream=True)
             # Carry the final run stats on `done` (step count, sim time, wall
             # time, last-solve diagnostics) so the client can print a summary.
-            done = {"type": "done", "elapsed": time.monotonic() - t0}
+            done = {"type": "done",
+                    "elapsed": time.monotonic() - t0 - rt.paused_s}
             done.update(rt.status())
             done["type"] = "done"           # status() has no 'type'; keep 'done'
             self._bus.emit(done)
@@ -1134,7 +1154,7 @@ class _Engine:
         dt_start = adaptive.get("dt_start", dt)
         extra = {k: adaptive[k] for k in
                  ("grow", "shrink", "max_retries", "relaxation", "tol",
-                  "max_iter", "line_search")
+                  "max_iter", "line_search", "jacobian")
                  if k in adaptive}
         steps_gen = model.iter_run(
             stop_time=stop_time, strategy=("fixed" if is_fixed else strategy),
@@ -1156,6 +1176,9 @@ class _Engine:
                 _capture_warnings(self._bus, rt.id, self._rank,
                                   lambda: rt.model):
             k = int(continue_from or 0)
+            rt.paused_s = 0.0
+            interval = rt.run_status_interval
+            last_status = time.monotonic()
             while not _done(k):
                 self._drain_during_run(sel, rt)
                 # Honour a pause request at this step boundary: park here (still
@@ -1189,8 +1212,15 @@ class _Engine:
                 rt.step = k
                 # Push any open variable streams (the live data channel).
                 self._flush_streams(rt)
-                if stream and k % every == 0:
-                    self._bus.emit({"type": "status", **rt.status()})
+                if stream:
+                    if interval:
+                        # real-time cadence, whatever the model's speed
+                        now = time.monotonic()
+                        if now - last_status >= interval:
+                            last_status = now
+                            self._bus.emit({"type": "status", **rt.status()})
+                    elif k % every == 0:
+                        self._bus.emit({"type": "status", **rt.status()})
                 # Real-time pacing: throttle the loop so wall-clock ~ delay per
                 # step (minus the time already spent solving). Lets a UI watch a
                 # fast model evolve live instead of finishing instantly.
@@ -1298,6 +1328,7 @@ class _Engine:
         the UI can reflect paused / running without polling.
         """
         rt.phase = "paused"
+        t_pause = time.monotonic()
         self._bus.emit({"type": "status", **rt.status()})
         # No socket means there is no way to receive a resume (e.g. an MPI
         # follower, which never reaches this path) -- don't deadlock.
@@ -1308,6 +1339,7 @@ class _Engine:
             # the timeout bounds how quickly we notice a shutdown.
             if sel.select(timeout=0.2):
                 self._drain_during_run(sel, rt)
+        rt.paused_s += time.monotonic() - t_pause
         if not rt.stop_requested and not self._shutdown:
             rt.phase = "running"
             self._bus.emit({"type": "status", **rt.status()})
