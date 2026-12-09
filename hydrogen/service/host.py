@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import json
 import os
 import re
 import selectors
@@ -770,13 +771,18 @@ class _Engine:
         dist = args.get("distribute_1d", "auto")
         # followers gather their own medium modules (they hold CoolProp
         # states, which do not pickle)
+        lean = _lean_instantiate(rt.model, dist)
         self._broadcast({"op": "instantiate", "sid": rt.id, "opts": dict(opts),
-                         "distribute_1d": dist})
+                         "distribute_1d": dist, "lean": lean})
         opts.setdefault("aditional_modules", _gather_modules(rt.model))
         with _capture_logs(self._bus, rt.id, self._rank), \
                 _capture_warnings(self._bus, rt.id, self._rank,
                                   lambda: rt.model):
-            rt.model.instantiate(**opts)
+            if lean:
+                from ..runtime import lead_instantiate
+                lead_instantiate(rt.model, _COMM, **opts)
+            else:
+                rt.model.instantiate(comm=_instantiate_comm(dist), **opts)
             _apply_distribution(rt.model, dist)
         rt.phase = "instantiated"
         self._reply(req_id, {"n_vars": int(getattr(rt.model, "n_v", 0)),
@@ -816,9 +822,14 @@ class _Engine:
         rt = self._require(args["system_id"])
         assignments = _param_assignments(args)
         applied = _apply_params(rt.model, assignments)
-        # Keep MPI followers' model copies in sync (no-op when SIZE == 1).
+        # Keep MPI followers' model copies in sync (no-op when SIZE == 1);
+        # tree-less followers (`ModelRuntime`) take parameter slots.
+        slots = None
+        if _SIZE > 1 and getattr(rt.model, "n_v", None) is not None:
+            from ..runtime import param_slots
+            slots = param_slots(rt.model, assignments)
         self._broadcast({"op": "set_param", "sid": rt.id,
-                         "assignments": assignments})
+                         "assignments": assignments, "slots": slots})
         self._reply(req_id, applied)
 
     def _cmd_var_tree(self, req_id, args):
@@ -1437,31 +1448,86 @@ def _apply_distribution(model, mode="auto"):
             _SIZE, n_v, solver)
 
 
+def _instantiate_comm(mode):
+    """The communicator for `Model.instantiate` (rank 0 does the symbolic
+    work, the other ranks take its result) when the 1-D model may be split
+    over the ranks; None when every rank solves alone."""
+    if _SIZE <= 1 or mode in (False, None, "off"):
+        return None
+    return _COMM
+
+
+def _lean_instantiate(model, mode):
+    """Rank 0 instantiates alone and the other ranks run a tree-less
+    `ModelRuntime` (see `hydrogen.runtime`): a pure 1-D model that may be
+    split over > 1 rank.  ``HYDROGEN_LEAN_RANKS=0`` keeps full copies."""
+    from ..model import _find_external_blocks
+    from ..runtime import lean_ranks_enabled
+    return (_instantiate_comm(mode) is not None and lean_ranks_enabled()
+            and not _find_external_blocks(model))
+
+
+class _FollowerSpec:
+    """A follower's system: the spec, the parameter changes made since it
+    was loaded (replayed when the follower builds the tree itself) and the
+    model -- None until instantiate, then a full model or a tree-less
+    `ModelRuntime`."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.params = []
+        self.model = None
+
+    def tree(self):
+        """The full model, built from the spec on first use."""
+        from ..runtime import ModelRuntime
+        from ..serialization import from_dict
+        if self.model is None or isinstance(self.model, ModelRuntime):
+            self.model = from_dict(self.spec)
+            for assignments in self.params:
+                _apply_params(self.model, assignments)
+        return self.model
+
+
 def _follower_op(op, systems):
-    """Apply one broadcast op on a follower rank; False on shutdown."""
-    from ..serialization import from_dict, from_json
+    """Apply one broadcast op on a follower rank; False on shutdown.
+    ``systems`` maps a system id to its `_FollowerSpec`."""
     kind = op.get("op")
     if kind == "shutdown":
         return False
     if kind == "load_json":
-        systems[op["sid"]] = from_json(op["spec"])
+        systems[op["sid"]] = _FollowerSpec(json.loads(op["spec"]))
     elif kind == "load_dict":
-        systems[op["sid"]] = from_dict(op["spec"])
+        systems[op["sid"]] = _FollowerSpec(op["spec"])
     elif kind == "instantiate":
+        fs = systems[op["sid"]]
         opts = dict(op["opts"])
-        opts.setdefault("aditional_modules", _gather_modules(systems[op["sid"]]))
-        systems[op["sid"]].instantiate(**opts)
-        _apply_distribution(systems[op["sid"]], op.get("distribute_1d", "auto"))
+        dist = op.get("distribute_1d", "auto")
+        if op.get("lean"):
+            from ..runtime import follow_instantiate
+            fs.model = None
+            fs.model = follow_instantiate(fs.spec, _COMM, **opts)
+        else:
+            m = fs.tree()
+            opts.setdefault("aditional_modules", _gather_modules(m))
+            m.instantiate(comm=_instantiate_comm(dist), **opts)
+        _apply_distribution(fs.model, dist)
     elif kind == "initialise":
-        systems[op["sid"]].initialise(n=op["n"], **op["kw"])
+        systems[op["sid"]].model.initialise(n=op["n"], **op["kw"])
     elif kind == "step":
-        m = systems[op["sid"]]
+        m = systems[op["sid"]].model
         m.solve_dae_step(op["dt"])
         m.next_step()
     elif kind == "set_param":
-        _apply_params(systems[op["sid"]], op["assignments"])
+        from ..runtime import ModelRuntime
+        fs = systems[op["sid"]]
+        fs.params.append(op["assignments"])
+        if isinstance(fs.model, ModelRuntime):
+            fs.model.set_param_slots(op.get("slots") or {})
+        elif fs.model is not None:
+            _apply_params(fs.model, op["assignments"])
     elif kind == "run_ctrl":
-        m = systems[op["sid"]]
+        m = systems[op["sid"]].model
         if op.get("ctrl"):
             m._run_ctrl = dict(op["ctrl"])
         if op.get("dt_hint") is not None:
@@ -1479,7 +1545,7 @@ def _follower_run(systems, start):
     ``run_step go=True`` control, until ``go=False``.  Other ops arriving at
     a step boundary (live parameter / controller edits) are applied in
     between, exactly where the lead applied them."""
-    m = systems[start["sid"]]
+    m = systems[start["sid"]].model
     gen = m.iter_run(**start["kw"])
     alive = True
     try:

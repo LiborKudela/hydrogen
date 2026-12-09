@@ -4,11 +4,38 @@ A pure 1-D model (no FEM block) can split its time stepping over MPI ranks:
 
 ```python
 from mpi4py import MPI
-m.instantiate(...)
+from hydrogen.runtime import instantiate_distributed
+m = instantiate_distributed(spec, MPI.COMM_WORLD, **instantiate_options)
 m.initialise(...)
 m.distribute(MPI.COMM_WORLD)        # solver="schur" (default) | "root"
 m.run(...)                          # every rank, in lock step
 ```
+
+`instantiate_distributed` gives the full model on rank 0 only. Rank 0 does
+the symbolic work once, and every other rank receives a `ModelRuntime`: the
+numeric plan and the generated (and numba) source, with no component tree and
+no model symbols. Whatever the time loop would read from the tree comes with
+the plan:
+* start vectors and per-variable tolerances;
+* differential-state indices;
+* the `Input` signals (a `Step` is shipped as a copy holding only its plain
+  data, checked against the original);
+* the derived-parameter source and the event times.
+
+The media are rebuilt from the spec's `media` table. Only rank 0 records.
+A live parameter change goes to the other ranks as (slot, value) pairs
+(`ModelRuntime.set_param_slots`).
+
+When a model cannot run without its tree, the other ranks build and
+instantiate their own copy instead, with a warning. That happens for:
+* FEM blocks;
+* a signal that does not ship;
+* a medium function the spec's media lack.
+
+`HYDROGEN_LEAN_RANKS=0` keeps a full copy on every rank.
+`m.instantiate(..., comm=comm)` on a model already built on every rank is
+the middle way: rank 0 instantiates and the other ranks take the same plan
+into their tree.
 
 From the UI or the host: *Settings → Simulation host → MPI, N ranks*, with
 the *1-D model split* mode (`distribute_1d` instantiate option of the host:
@@ -206,8 +233,40 @@ per-iteration latency take over; this size does not need more than 16 ranks.
 
 At this size the split keeps paying off up to the 30-rank cap.
 
-Instantiate is not split yet: every rank runs it in full, slower with more
-ranks from memory contention. The cluster numbers above were measured with
-42 s at 72k and 379 s at 288k; three passes that grew with the square of the
-size are fixed since (laptop, serial: 72k 41.7 -> 25.8 s, 288k 390 -> 104 s,
-see `docs/performance_plan.md`).
+The cluster numbers above were measured while every rank still
+instantiated in full (42 s at 72k; 379 s at 288k on 1 rank, 696 s on 30,
+from memory contention). Since then:
+* three passes that grew with the square of the size are fixed (laptop,
+  serial: 72k 41.7 -> 25.8 s, 288k 390 -> 104 s, see
+  `docs/performance_plan.md`);
+* rank 0 instantiates alone, so instantiate on any number of ranks costs a
+  serial instantiate (see Memory).
+
+## Memory per rank
+
+Resident memory (`VmRSS`) per rank from `bench_distributed_1d.py` (the
+`rss_*` / `peak_*` fields). Measured 2026-12-09 on the laptop: 72k
+unknowns, Schur, after instantiate / after the run:
+
+| | 1 rank | 2 ranks | 4 ranks | instantiate |
+|---|---|---|---|---|
+| before: full model on every rank | 990 / 1027 MB | 1000 / 1108 MB each | 1001 / 1063 MB each | 29-32 s |
+| rank 0 | 903 / 961 MB | 923 / 1060 MB | 921 / 1008 MB | 29 s |
+| other ranks (`ModelRuntime`) | | 467 / 619 MB | 469 / 561 MB | |
+
+Of an other rank's 470 MB:
+* Python, NumPy / SciPy / SymPy, CoolProp, numba and hydrogen imports:
+  about 215 MB;
+* the media: 30 MB;
+* the numba templates: 70 MB;
+* the numeric plan (Jacobian pattern, template index matrices) plus the
+  values: about 120 MB.
+
+The plan is still the whole model's. Sending each rank only its own rows'
+part is the next step; it would cut most of those 120 MB, which grow with
+the model size.
+
+Rank 0 drops what instantiate no longer needs and returns the freed heap to
+the OS (`malloc_trim`), which saves about 90 MB, serial runs included. The
+rest is the component tree with its symbols (about 290 MB at 72k), plus heap
+that the symbolic passes leave fragmented.

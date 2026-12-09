@@ -135,6 +135,32 @@ def test_mpi_distribute_before_initialise():
     assert par["stats"]["fallbacks"] == 0
 
 
+def test_mpi_lean_ranks_match_serial():
+    """`instantiate_distributed`: rank 0 instantiates, the other ranks run a
+    `ModelRuntime` with no component tree and no model symbols.  The run --
+    distributed after or before `initialise`, with the `Step` input and a
+    live parameter change by slot -- matches serial."""
+    pytest.importorskip("mpi4py")
+    configs = ["lean:schur", "leanearly:schur", "leanparam:schur"]
+    ser = _run(1, "adaptive:schur", "leanparam:schur")
+    par = _run(3, *configs)
+    for c in configs:
+        ref = ser["leanparam:schur" if c == "leanparam:schur" else "adaptive:schur"]
+        got = par[c]
+        assert got["stop"] == ref["stop"] == "stop_time", c
+        assert got["steps"] == ref["steps"], c
+        np.testing.assert_allclose(got["T"], ref["T"], rtol=0, atol=1e-9, err_msg=c)
+        lead, *others = got["kinds"]
+        assert lead[0] != "ModelRuntime" and lead[1] > 100, lead
+        for kind, n_models, n_symbols in others:
+            assert kind == "ModelRuntime"
+            # one tree node: the shipped copy of the Step behind the input
+            assert n_models <= 1, n_models
+            assert n_symbols < lead[2] // 10, (n_symbols, lead[2])
+    # the parameter change took effect
+    assert ser["leanparam:schur"]["T"][-1] != ser["adaptive:schur"]["T"][-1]
+
+
 def test_singular_piece_moves_null_mode_to_interface():
     """Unit check of the guard on a block that is singular on its own (a
     chain whose level is fixed only by its first row) and one that is
@@ -179,6 +205,8 @@ def _host_run(workers, dist):
     try:
         sysp = svc.load_dict(spec())
         sysp.instantiate(**({"distribute_1d": dist} if dist else {}))
+        # a parameter change reaches the followers (tree-less ones by slot)
+        sysp.set_param("src.m_flow", 50.0)
         sysp.initialise(n=1)
         sysp.run(stop_time=10.0, strategy={"name": "tr_bdf2", "tol_local": 1e-3,
                                            "atol": 1.0},
@@ -197,8 +225,9 @@ def _host_run(workers, dist):
 
 
 def test_mpi_host_runs_distributed_model_in_lock_step():
-    """`start_host(workers=2)` + ``distribute_1d``: the followers step the
-    same run (a distributed Newton step is collective) and the streamed run
+    """`start_host(workers=2)` + ``distribute_1d``: the followers (tree-less
+    `ModelRuntime`s) step the same run (a distributed Newton step is
+    collective) and the streamed run
     reproduces the serial host."""
     pytest.importorskip("mpi4py")
     if not Path(sys.executable).with_name("mpirun").exists() and not shutil.which("mpirun"):

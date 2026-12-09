@@ -20,9 +20,11 @@ from tests.test_jacobian_reuse import _LAYER
 N = 30
 
 
-def _model():
+def _model(comm=None):
+    """With ``comm`` rank 0 instantiates and the other ranks take its
+    result (`Model.instantiate(comm=)`)."""
     m = hd.from_dict(spec())
-    m.instantiate(aditional_modules=m["pipe"].medium.modules)
+    m.instantiate(aditional_modules=m["pipe"].medium.modules, comm=comm)
     return m
 
 
@@ -49,22 +51,63 @@ def spec():
     return spec
 
 
-def run(jacobian, solver, comm, early=False):
+def _tree_count():
+    """Component-tree models and SymPy symbols alive in this process."""
+    import gc
+    import sympy as sp
+    from hydrogen.runtime import ModelRuntime
+    gc.collect()
+    objs = gc.get_objects()
+    return (sum(1 for o in objs if isinstance(o, hd.Model)
+                and not isinstance(o, ModelRuntime)),
+            sum(1 for o in objs if isinstance(o, sp.Symbol)))
+
+
+def run(jacobian, solver, comm, early=False, lean=False, param_at=None):
     """``early``: distribute before `initialise` (the MPI host's order), so
     the steady initialisation already runs split, from the uniform-pressure
-    guess."""
+    guess.  ``lean``: `instantiate_distributed` (tree-less other ranks).
+    ``param_at``: lower the inlet flow to 50 kg/s after that many steps
+    (a live parameter change, by slot on the tree-less ranks)."""
+    from hydrogen.runtime import ModelRuntime, instantiate_distributed, param_slots
     with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        m = _model()
+        if lean:
+            m = instantiate_distributed(spec(), comm)
+        else:
+            m = _model(comm)
         d = None
         if early and comm is not None:
             d = m.distribute(comm, solver=solver)
         m.initialise()
         if not early and comm is not None:
             d = m.distribute(comm, solver=solver)
-        s = m.run(strategy={"name": "tr_bdf2", "tol_local": 1e-3, "atol": 1.0},
+        kw = dict(strategy={"name": "tr_bdf2", "tol_local": 1e-3, "atol": 1.0},
                   stop_time=10.0, dt_start=0.1, dt_max=5.0, grow=3.0,
                   raise_on_no_convergence=False, jacobian=jacobian)
+        if param_at is None:
+            s = m.run(**kw)
+        else:
+            kw.pop("raise_on_no_convergence")
+            n = 0
+            for _ in m.iter_run(**kw):          # the caller owns the stop check
+                n += 1
+                if m.get_t_value() >= kw["stop_time"] - 1e-12:
+                    break
+                if n == param_at:
+                    change = {"src.m_flow": 50.0}
+                    if isinstance(m, ModelRuntime):
+                        m.set_param_slots(comm.bcast(None, root=0))
+                    else:
+                        if comm is not None:
+                            comm.bcast(param_slots(m, change), root=0)
+                        m["src"]["m_flow"].set_value(50.0)
+            s = {"steps": n, "stop_reason": "stop_time"}
+    rows = comm.allgather(int(d.stats["rows_local"])) if d is not None else None
+    if comm is not None and lean:
+        kinds = comm.gather((type(m).__name__, *_tree_count()), root=0)
+    if isinstance(m, ModelRuntime):
+        return None
     names = list(m.record["vars_names"])
     i = next(k for k, n in enumerate(names) if n.endswith(f"pipe.T_{N}"))
     T = np.asarray(m.record["state"])[:, i]
@@ -73,7 +116,9 @@ def run(jacobian, solver, comm, early=False):
     if d is not None:
         out["stats"] = {k: v for k, v in d.stats.items() if isinstance(v, (int, float))}
         out["stats"].setdefault("fallbacks", 0)
-        out["rows"] = comm.allgather(int(d.stats["rows_local"]))
+        out["rows"] = rows
+    if comm is not None and lean:
+        out["kinds"] = kinds
     return out
 
 
@@ -90,7 +135,7 @@ def run_tree(solver, comm):
         medium = make_tabulated({"fluid": "Air", "disable_warnings": True}, True)
         m = TreeSystem(medium, dynamic="compressible", N=5, K=2, M=4)
         m.instantiate(aditional_modules=m.medium.modules,
-                      max_remove_trival_passes=4, numba=True)
+                      max_remove_trival_passes=4, numba=True, comm=comm)
         seed_flows(m, _bernoulli_warm_start(m))
         m.initialise(line_search=True, max_iter=400, steady=True)
         d = m.distribute(comm, solver=solver) if comm is not None else None
@@ -128,6 +173,12 @@ def main():
             res[c] = run_tree(solver, par)
         elif jac == "early":
             res[c] = run("adaptive", solver, par, early=True)
+        elif jac == "lean":
+            res[c] = run("adaptive", solver, par, lean=True)
+        elif jac == "leanearly":
+            res[c] = run("adaptive", solver, par, early=True, lean=True)
+        elif jac == "leanparam":
+            res[c] = run("adaptive", solver, par, lean=True, param_at=6)
         else:
             res[c] = run(jac, solver, par)
     if comm.rank == 0:

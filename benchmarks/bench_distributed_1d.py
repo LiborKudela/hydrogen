@@ -79,6 +79,33 @@ def project_spec(project: dict, segments: int | None = None) -> dict:
             "connections": list(project["canvas"]["connections"])}
 
 
+def _mem_mb():
+    """(current, peak) resident memory of this process in MB (Linux)."""
+    cur = peak = float("nan")
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    cur = int(line.split()[1]) / 1024
+                elif line.startswith("VmHWM:"):
+                    peak = int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return cur, peak
+
+
+def _mem_report(comm, out, tag):
+    """Memory of rank 0 and the largest of the other ranks, after ``tag``."""
+    import gc
+    gc.collect()
+    mem = comm.allgather(_mem_mb())
+    out[f"rss_{tag}_rank0"] = mem[0][0]
+    out[f"peak_{tag}_rank0"] = mem[0][1]
+    if len(mem) > 1:
+        out[f"rss_{tag}_others"] = max(m[0] for m in mem[1:])
+        out[f"peak_{tag}_others"] = max(m[1] for m in mem[1:])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("project", nargs="?", default=str(_DEFAULT_PROJECT))
@@ -111,13 +138,18 @@ def main(argv=None):
     t0 = time.perf_counter()
     with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        m = hd.from_dict(project_spec(project, a.segments))
-        m.instantiate(aditional_modules=_gather_modules(m), **inst)
-        out["t_instantiate"] = time.perf_counter() - t0
+        # rank 0 instantiates; the other ranks get a tree-less runtime
+        # (`HYDROGEN_LEAN_RANKS=0`: a full model built on every rank)
+        from hydrogen.runtime import instantiate_distributed
+        m = instantiate_distributed(project_spec(project, a.segments), comm, **inst)
+        out["t_instantiate"] = comm.allreduce(time.perf_counter() - t0, op=MPI.MAX)
+        _mem_report(comm, out, "instantiate")
         t1 = time.perf_counter()
         m.initialise(**init)
         out["t_initialise"] = time.perf_counter() - t1
+        _mem_report(comm, out, "initialise")
         d = m.distribute(comm, solver=a.solver) if comm.size > 1 else None
+        _mem_report(comm, out, "distribute")
         prof = None
         if a.profile and comm.rank == 0:
             import cProfile
@@ -129,6 +161,7 @@ def main(argv=None):
         if prof is not None:
             prof.disable()
             prof.dump_stats(a.profile)
+    _mem_report(comm, out, "run")
     out.update(n_v=int(m.n_v), steps=s["steps"], stop=s["stop_reason"],
                t_end=float(m.get_t_value()))
     if d is not None:

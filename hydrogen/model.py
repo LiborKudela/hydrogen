@@ -691,6 +691,55 @@ class _StateRecord(Sequence):
         return (list, ([self._row(k) for k in range(len(self))],))
 
 
+def _release_heap():
+    """Return the free heap left by the symbolic passes to the OS (glibc
+    keeps it otherwise: ~100 MB at 72k unknowns).  No-op elsewhere."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _plain_data(v):
+    if v is None or isinstance(v, (bool, int, float, str, np.number)):
+        return True
+    if isinstance(v, (tuple, list)):
+        return all(_plain_data(x) for x in v)
+    return isinstance(v, np.ndarray) and v.dtype.kind in "biuf"
+
+
+def _portable_signal(func, events=()):
+    """Pickled form of an `Input` signal ``func(t)`` for a rank without the
+    component tree, or None.  A bound method of a component (`Step.signal`)
+    is shipped on a copy of the component that keeps only its plain-data
+    attributes (the tree and media stay behind); the copy must give the
+    same values as the original at a set of probe times."""
+    import pickle
+    try:
+        return pickle.dumps(func)
+    except Exception:                                  # noqa: BLE001
+        pass
+    owner = getattr(func, "__self__", None)
+    if owner is None or not hasattr(owner, "__dict__"):
+        return None
+    try:
+        clone = object.__new__(type(owner))
+        clone.__dict__.update({k: v for k, v in vars(owner).items() if _plain_data(v)})
+        data = pickle.dumps(getattr(clone, func.__name__))
+        probe = pickle.loads(data)
+        ts = [0.0, 1e-3, 0.5, 1.0, 10.0, 1e3, 1e6]
+        for t_ev in events:
+            ts += [t_ev - 1e-9, t_ev, t_ev + 1e-9]
+        for t in ts:
+            a, b = float(func(t)), float(probe(t))
+            if not (a == b or (np.isnan(a) and np.isnan(b))):
+                return None
+    except Exception:                                  # noqa: BLE001
+        return None
+    return data
+
+
 class Model:
     # Shared symbols used by every Model/Variable instance.  Previously each
     # `Variable.__init__` re-allocated a fresh triple, which for a system with
@@ -2734,7 +2783,7 @@ class Model:
                     lambda_cache_dir=None, max_remove_duplicate_passes=5,
                     enable_blt=True, max_remove_linear_block_passes=3,
                     enable_var_scaling=True, eliminate_param_linear=None,
-                    numba=False, eliminate_output_only="fem"):
+                    numba=False, eliminate_output_only="fem", comm=None):
         # Step B's `declare_equations()` template cache is scoped to this single
         # `instantiate()` call to avoid cross-call contamination (e.g. Air's
         # `Air_rho_ph` Function nodes leaking into a subsequent Hydrogen
@@ -2789,23 +2838,36 @@ class Model:
             # rebuild the same evaluators from a plain-data image of the
             # result (numeric plan + generated source).  Falls back to a full
             # instantiate on every rank when the image cannot be formed.
-            comm = None
-            if ext_blocks and not numba and \
-                    os.environ.get("HYDROGEN_INSTANTIATE_BROADCAST", "1") != "0":
-                comms = [blk.comm for blk in ext_blocks if blk._ext_comm_size() > 1]
-                comm = comms[0] if comms else None
-            if comm is None:
+            #
+            # `comm` (a communicator of > 1 rank) asks for this for a pure 1-D
+            # model that will be split over those ranks (`distribute`); FEM
+            # models take their blocks' communicator as before.
+            bcast_comm = None
+            if os.environ.get("HYDROGEN_INSTANTIATE_BROADCAST", "1") != "0":
+                if comm is not None and comm.size > 1 and not ext_blocks:
+                    bcast_comm = comm
+                elif ext_blocks and not numba:
+                    comms = [blk.comm for blk in ext_blocks if blk._ext_comm_size() > 1]
+                    bcast_comm = comms[0] if comms else None
+            if bcast_comm is None:
                 result = _full()
-            elif comm.rank == 0:
-                result = _full()
+            elif bcast_comm.rank == 0:
+                try:
+                    result = _full()
+                except BaseException as exc:
+                    # the other ranks wait in the broadcast: release them
+                    bcast_comm.bcast({"error": f"{type(exc).__name__}: {exc}"}, root=0)
+                    raise
                 try:
                     img = self._export_instantiated(ext_blocks)
                 except Exception as exc:  # noqa: BLE001 -- fall back, never fail
                     print(f"  [instantiate broadcast unavailable: {exc}]")
                     img = None
-                comm.bcast(img, root=0)
+                bcast_comm.bcast(img, root=0)
             else:
-                img = comm.bcast(None, root=0)
+                img = bcast_comm.bcast(None, root=0)
+                if img is not None and "error" in img:
+                    raise RuntimeError(f"instantiate failed on rank 0: {img['error']}")
                 result = (_full() if img is None else
                           self._import_instantiated(img, ext_blocks, aditional_modules))
             self._ext_blocks_list = ext_blocks
@@ -3966,12 +4028,19 @@ class Model:
         if not self._raw_sub_exprs:
             self.improve_subs = {}
             self.record['subs'] = {}
+        if self._raw_sub_groups is not None:
+            # grouped reconstruction: the single-lambdify fallback (and its
+            # symbol matrix, ~50 MB at 72k unknowns) is never built
+            self._raw_symbols_matrix = None
+        # instantiate-only: the per-instance index matrices are built
+        self._inst_state_indices = None
 
         self._setup_derived_params(all_modules)
         self._setup_inputs_events()
 
         _t0_gc = time.time()
         gc.collect()
+        _release_heap()
         _timings.append(("gc.collect", time.time() - _t0_gc, []))
 
         _t_total = time.time() - _t_instantiate_start
@@ -4077,7 +4146,7 @@ class Model:
         fn = load_lambdified_source(self._lambda_cache_dir, key, ns)
         if fn is None:
             return None
-        return fn, groups
+        return fn, groups, meta
 
     def _numba_jit_templates(self, prep_per_template, aditional_modules, cse):
         """Compile the vectorised equation templates in numba nopython mode.
@@ -4115,6 +4184,9 @@ class Model:
                 medium_fns.update({k: v for k, v in m.items() if callable(v)})
 
         self._template_lambdas_numpy = list(self._template_lambdas)
+        # per jitted template: (name, source, table group names, call names),
+        # what another rank needs to compile the same template (image)
+        self._numba_export = {}
         n_ok = n_cached = 0
         skipped = []
         for tid, use_vec in enumerate(self._vec_template_use):
@@ -4123,7 +4195,7 @@ class Model:
             prep = prep_per_template[tid]
             hit = self._numba_source_cached(prep, medium_fns, kernel)
             if hit is not None:
-                fn, groups = hit
+                fn, groups, meta = hit
                 try:
                     jit = _numba_compile_cached(fn, kernel, _nb)
                     fetch = _table_fetcher(groups)
@@ -4134,6 +4206,8 @@ class Model:
                                             "cache_hits", {}).values()) > 0
                     self._template_lambdas[tid] = (_with_tables(jit, fetch)
                                                    if groups else jit)
+                    self._numba_export[tid] = (*self._function_source(fn),
+                                               list(meta["groups"]), list(meta["calls"]))
                     n_ok += 1
                     n_cached += bool(from_disk)
                     continue
@@ -4197,8 +4271,10 @@ class Model:
             for call in sorted(calls, key=str):
                 med, prop, _comp = medium_fns[type(call).__name__]._hydrogen_numba_table
                 reps.setdefault((id(med), prop), type(call).__name__)
-            self._save_numba_source(prep, fn, [reps[k] for k in tables],
-                                    sorted({type(c).__name__ for c in calls}))
+            group_names = [reps[k] for k in tables]
+            call_names = sorted({type(c).__name__ for c in calls})
+            self._save_numba_source(prep, fn, group_names, call_names)
+            self._numba_export[tid] = (*self._function_source(fn), group_names, call_names)
         n_vec = sum(self._vec_template_use)
         print(f"  [numba: {n_ok}/{n_vec} vectorised templates jitted in "
               f"{time.time() - t0:.1f} s ({n_cached} from the disk cache)"
@@ -4213,7 +4289,7 @@ class Model:
     #: 0 to the other ranks by the instantiate broadcast
     _PLAN_ATTRS = (
         "n_v", "n_p", "n_t", "_n_eq", "_n_instances", "_inst_template",
-        "_inst_state_indices", "_inst_eq_idx", "_jac_sparse_rows", "_jac_sparse_cols",
+        "_inst_eq_idx", "_jac_sparse_rows", "_jac_sparse_cols",
         "_jac_inst", "_jac_out", "_jac_nnz", "_jac_csc_indices", "_jac_csc_indptr",
         "_jac_csc_perm", "_vec_template_eq_rows", "_vec_template_input_idx",
         "_vec_template_jac_col", "_vec_template_jac_g", "_vec_template_jac_out",
@@ -4221,7 +4297,7 @@ class Model:
         "_var_scaling_active", "_scaled_delta_buf", "_merged_atols",
         "_raw_passthrough_dst", "_raw_passthrough_src", "_raw_sub_dst", "_raw_total",
         "_raw_cse", "values", "delta_values", "_blt_plan", "_eliminate_param_linear",
-        "_lambda_modules_sig", "_lambda_cache_dir",
+        "_lambda_modules_sig", "_lambda_cache_dir", "_var_bounds",
     )
 
     @staticmethod
@@ -4251,7 +4327,11 @@ class Model:
         return {
             "plain": {k: getattr(self, k) for k in self._PLAN_ATTRS},
             "improved": [raw_index[s] for s in self.improved_vars],
-            "templates": [self._function_source(fn) for fn in self._template_lambdas],
+            "templates": [self._function_source(fn) for fn in
+                          (getattr(self, "_template_lambdas_numpy", None)
+                           or self._template_lambdas)],
+            "numba": dict(getattr(self, "_numba_export", None) or {})
+            if getattr(self, "_template_lambdas_numpy", None) else {},
             "raw_sub": raw_sub,
             "raw_groups": raw_groups,
             "record": {k: v for k, v in self.record.items() if k != "subs"},
@@ -4269,34 +4349,55 @@ class Model:
         """Other ranks' side of the instantiate broadcast: no symbolic work --
         number the tree, take the plan, exec the generated source."""
         _t0 = time.time()
-        aditional_modules = list(aditional_modules or [])
         self.assign_symbols(top_level=True)
+
+        def _tree():
+            raws = self.raw_vars_references
+            self.improved_vars = [raws[i].symbol for i in img["improved"]]
+            improved = set(self.improved_vars)
+            self.active_vars_references = [v for v in raws if v.symbol in improved]
+            for blk, data in zip(ext_blocks, img["ext"]):
+                blk.declare_equations()      # registers the block's module functions
+                blk._ext_import(data)
+
+        all_modules = self._import_plan(img, aditional_modules, _tree)
+        self._setup_derived_params(all_modules)
+        self._setup_inputs_events()
+        print(f"Instantiated from rank 0's plan in {time.time() - _t0:.2f} s "
+              f"({self.n_v} unknowns, {len(self._template_lambdas)} templates)")
+        return None
+
+    def _import_plan(self, img, aditional_modules, before_exec=None, raw=True):
+        """The tree-free part of `_import_instantiated`: take the numeric
+        plan and exec / jit the generated source.  ``raw=False`` skips the
+        raw-variable reconstruction (recording), which a rank that does not
+        record never needs.  Returns the lambdify module list."""
+        aditional_modules = list(aditional_modules or [])
         for k, v in img["plain"].items():
             setattr(self, k, v)
-        raws = self.raw_vars_references
-        self.improved_vars = [raws[i].symbol for i in img["improved"]]
-        improved = set(self.improved_vars)
-        self.active_vars_references = [v for v in raws if v.symbol in improved]
-        for blk, data in zip(ext_blocks, img["ext"]):
-            blk.declare_equations()          # registers the block's module functions
-            blk._ext_import(data)
+        if before_exec is not None:
+            before_exec()
         all_modules = ["numpy"] + aditional_modules
         self._template_lambdas = [
             self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
             for name, src in img["templates"]]
         if any(self._vec_template_use):
             self._patch_vectorised_globals(self._template_lambdas, aditional_modules)
+        if img.get("numba"):
+            self._import_numba_templates(img["numba"], aditional_modules)
         self._install_evaluators(self._n_eq)
         self._raw_modules = all_modules
         self._raw_symbols_matrix = None
         self._raw_sub_exprs = [None] * int(self._raw_sub_dst.size)
         self._lambdified_raw_subs = None
-        if img["raw_sub"] is not None:
+        if raw and img.get("raw_sub") is not None:
             name, src = img["raw_sub"]
             self._lambdified_raw_subs = self._exec_source(
                 name, src, self._build_lambdify_namespace(all_modules))
         self._raw_sub_groups = self._raw_sub_fns = None
-        if img.get("raw_groups") is not None:
+        if not raw:
+            self._raw_sub_dst = np.zeros(0, dtype=np.int64)
+        elif img.get("raw_groups") is not None:
             fns = []
             for (name, src), _n, _pos, _idx in img["raw_groups"]:
                 fn = self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
@@ -4304,7 +4405,7 @@ class Model:
                 fns.append(fn)
             self._raw_sub_groups = [(None, n, pos, idx) for _s, n, pos, idx in img["raw_groups"]]
             self._raw_sub_fns = fns
-        self.record.update(img["record"])
+        self.record.update(img.get("record") or {})
         self.record["subs"] = {}
         self.improve_subs = {}
         self._ext_newton = None
@@ -4313,11 +4414,84 @@ class Model:
                      "raw_var_symbols", "raw_prev_var_symbols", "raw_param_symbols",
                      "jacobian"):
             setattr(self, attr, None)
-        self._setup_derived_params(all_modules)
-        self._setup_inputs_events()
-        print(f"Instantiated from rank 0's plan in {time.time() - _t0:.2f} s "
-              f"({self.n_v} unknowns, {len(self._template_lambdas)} templates)")
-        return None
+        return all_modules
+
+    def _export_runtime(self, modules):
+        """Image for a rank without the component tree (`ModelRuntime`):
+        the numeric plan plus what the time loop otherwise reads from the
+        tree -- start vectors, tolerances, differential-state indices, the
+        `Input` signals, derived parameters, events.  ``modules``: the
+        lambdify modules of instantiate (their function names are checked
+        on the receiving rank).  Raises when the model cannot run without
+        its tree (external blocks, an `Input` signal that does not pickle)."""
+        if getattr(self, "_ext_blocks_list", ()):
+            raise RuntimeError("external (FEM) blocks need the component tree")
+        img = self._export_instantiated([])
+        img.pop("raw_sub"), img.pop("raw_groups"), img.pop("improved")
+        img["record"] = {}
+        merged = getattr(self, "_merged_atols", {})
+        inputs = []
+        for inp, i_cur, i_prev in getattr(self, "_input_refs", None) or ():
+            data = _portable_signal(inp.func, self._event_times)
+            if data is None:
+                raise RuntimeError(f"Input signal {inp.func!r} cannot be shipped")
+            inputs.append((data, i_cur, i_prev))
+        derived = None
+        d = getattr(self, "_derived", None)
+        if d is not None:
+            derived = (d[0], *self._function_source(d[2]))
+        init_values, init_params = self._initial_vectors()
+        img["runtime"] = {
+            "init_values": init_values, "init_params": init_params,
+            "atol_over": np.array(
+                [v.atol if v.atol is not None else merged.get(v.symbol, np.nan)
+                 for v in self.active_vars_references], dtype=float),
+            "diff_pairs": list(self._get_diff_var_index_pairs()),
+            "diff_states": np.asarray(self._get_diff_state_indices()),
+            "inputs": inputs, "derived": derived,
+            "events": list(self._event_times),
+            "module_names": sorted({k for mod in modules if isinstance(mod, dict)
+                                    for k, v in mod.items() if callable(v)}),
+        }
+        return img
+
+    def _import_numba_templates(self, exported, aditional_modules):
+        """Compile rank 0's numba templates from their shipped source (the
+        numba disk cache makes this a load on a warm machine).  A template
+        that does not compile here keeps its numpy twin, as on rank 0."""
+        try:
+            import numba as _nb
+        except ImportError:
+            return
+        from .tabulated import numba_table_kernel
+        kernel = numba_table_kernel()
+        medium_fns = {}
+        for mod in aditional_modules:
+            if isinstance(mod, dict):
+                medium_fns.update({k: v for k, v in mod.items() if callable(v)})
+        self._template_lambdas_numpy = list(self._template_lambdas)
+        self._numba_export = {}
+        for tid, (name, src, group_names, call_names) in exported.items():
+            try:
+                groups = []
+                for g, gname in enumerate(group_names):
+                    med, prop, _comp = medium_fns[gname]._hydrogen_numba_table
+                    groups.append((med, prop, sp.symbols(
+                        f"_tab{g}_x _tab{g}_y _tab{g}_A _tab{g}_lim")))
+                ns = self._build_lambdify_namespace([])
+                ns.update({c: kernel for c in call_names})
+                fn = self._exec_source(name, src, ns)
+                jit = _numba_compile_cached(fn, kernel, _nb)
+                fetch = _table_fetcher(groups)
+                dummy = [np.full(2, 1.05) for _ in range(fn.__code__.co_argcount
+                                                          - 4 * len(groups))]
+                with np.errstate(all="ignore"):
+                    jit(*dummy, *fetch())
+            except Exception as exc:                  # noqa: BLE001 - numpy twin
+                print(f"  [numba template {tid} kept numpy path: {exc}]")
+                continue
+            self._template_lambdas[tid] = _with_tables(jit, fetch) if groups else jit
+            self._numba_export[tid] = (name, src, group_names, call_names)
 
     def _setup_derived_params(self, modules):
         """Compile the `ParameterExpression`s of the tree into one evaluator
@@ -5370,8 +5544,7 @@ class Model:
         self.set_t_values([0.0, 0.0, 0.0])
         self._ext_call("_ext_reset")
         self._drop_kept_lu()
-        init_values = np.array([var.value for var in self.active_vars_references])
-        init_params = np.array([param.value for param in self.raw_param_references])
+        init_values, init_params = self._initial_vectors()
         self.set_vars_values(init_values)
         self.set_prev_vars_values(init_values)
         self.set_param_values(init_params)
@@ -5429,6 +5602,12 @@ class Model:
             self.set_scheme_coeffs(*_CN_COEFFS)
             self.set_t_values([0.0, 0.0, 0.0])
             self.next_step()
+
+    def _initial_vectors(self):
+        """Start values of the unknowns and the parameter block (from the
+        tree's `Variable` / `Parameter` objects)."""
+        return (np.array([var.value for var in self.active_vars_references]),
+                np.array([param.value for param in self.raw_param_references]))
 
     def update_delta(self):
         # Monolithic external coupling (FEM fields solved inside this Newton
