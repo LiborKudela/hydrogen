@@ -72,9 +72,53 @@ _FLOPPY_AS_SVG = """
 """
 
 
+#: QSettings keys of the simulation-host preferences.
+_HOST_WORKERS_KEY = "host_workers"
+_HOST_DIST_KEY = "host_distribute_1d"
+#: Most MPI ranks offered for a local host.
+MAX_HOST_RANKS = 30
+_DIST_MODES = [
+    ("Auto (large models only)", "auto"),
+    ("Always — Schur substructuring", "schur"),
+    ("Always — rank-0 LU", "root"),
+    ("Off (every rank solves all)", "off"),
+]
+
+
+def load_host_settings() -> tuple[int, str]:
+    """``(workers, distribute_1d)`` saved by the Settings dialog."""
+    st = QtCore.QSettings(theme._ORG, theme._APP)
+    try:
+        workers = int(st.value(_HOST_WORKERS_KEY, 1))
+    except (TypeError, ValueError):
+        workers = 1
+    dist = str(st.value(_HOST_DIST_KEY, "auto"))
+    if dist not in {k for _l, k in _DIST_MODES}:
+        dist = "auto"
+    return max(1, min(workers, MAX_HOST_RANKS)), dist
+
+
+def save_host_settings(workers: int, dist: str) -> None:
+    st = QtCore.QSettings(theme._ORG, theme._APP)
+    st.setValue(_HOST_WORKERS_KEY, int(workers))
+    st.setValue(_HOST_DIST_KEY, str(dist))
+
+
+def _mpi_available() -> bool:
+    import shutil
+    if shutil.which("mpirun") is None:
+        return False
+    try:
+        import mpi4py  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 class SettingsDialog(QtWidgets.QDialog):
-    """Editor preferences.  Currently a single group: the appearance (theme)
-    selector, applied live so the effect is visible before committing."""
+    """Editor preferences: the appearance (theme) selector, applied live so
+    the effect is visible before committing, and the simulation host type
+    (serial process or MPI host with N ranks), applied on OK."""
 
     _MODES = [
         ("Light", "light"),
@@ -103,6 +147,43 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("Theme", self._theme_combo)
         layout.addWidget(group)
 
+        # -- simulation host ------------------------------------------------
+        workers, dist = load_host_settings()
+        self._start_host = (workers, dist)
+        hgroup = QtWidgets.QGroupBox("Simulation host")
+        hform = QtWidgets.QFormLayout(hgroup)
+        self._host_combo = QtWidgets.QComboBox()
+        self._host_combo.addItem("Serial (one process)", "serial")
+        self._host_combo.addItem("MPI (mpirun)", "mpi")
+        mpi_ok = _mpi_available()
+        if not mpi_ok:
+            self._host_combo.model().item(1).setEnabled(False)
+            self._host_combo.setToolTip("mpirun / mpi4py not found in this environment")
+        self._host_combo.setCurrentIndex(1 if workers > 1 and mpi_ok else 0)
+        hform.addRow("Host", self._host_combo)
+        self._ranks_spin = QtWidgets.QSpinBox()
+        self._ranks_spin.setRange(2, MAX_HOST_RANKS)
+        self._ranks_spin.setValue(max(2, workers))
+        hform.addRow("MPI ranks", self._ranks_spin)
+        self._dist_combo = QtWidgets.QComboBox()
+        for label, key in _DIST_MODES:
+            self._dist_combo.addItem(label, key)
+        self._dist_combo.setCurrentIndex(max(0, self._dist_combo.findData(dist)))
+        self._dist_combo.setToolTip(
+            "How an MPI host splits a 1-D model (no FEM block): each rank "
+            "evaluates its share of the equations and the Newton step is a "
+            "distributed linear solve.  FEM models use their own setting.")
+        hform.addRow("1-D model split", self._dist_combo)
+        self._host_combo.currentIndexChanged.connect(self._sync_host_widgets)
+        self._sync_host_widgets()
+        layout.addWidget(hgroup)
+        host_hint = QtWidgets.QLabel(
+            "Changing the host stops the running host (and any run on it); "
+            "the new host starts with the next simulation.")
+        host_hint.setWordWrap(True)
+        host_hint.setStyleSheet(f"color: {theme.current().muted}; font-size: 11px;")
+        layout.addWidget(host_hint)
+
         hint = QtWidgets.QLabel(
             "Dark mode restyles the whole editor, including the canvas and "
             "plot objects.")
@@ -119,6 +200,17 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def selected_mode(self) -> str:
         return self._theme_combo.currentData()
+
+    def selected_host(self) -> tuple[int, str]:
+        """``(workers, distribute_1d)``: 1 worker = serial host."""
+        workers = (self._ranks_spin.value()
+                   if self._host_combo.currentData() == "mpi" else 1)
+        return workers, self._dist_combo.currentData()
+
+    def _sync_host_widgets(self):
+        mpi = self._host_combo.currentData() == "mpi"
+        self._ranks_spin.setEnabled(mpi)
+        self._dist_combo.setEnabled(mpi)
 
     def _preview(self):
         """Apply the highlighted theme immediately for a live preview."""
@@ -141,7 +233,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._path: str | None = None             # current project file
         self._sim_options = default_sim_options()  # persisted run settings
         self._media = {"Hydrogen": default_media_spec("Hydrogen")}  # shared fluids
-        self._session = SimulationSession()        # long-lived host + model
+        _workers, _dist = load_host_settings()
+        if _workers > 1 and not _mpi_available():
+            _workers = 1
+        self._session = SimulationSession(_workers, _dist)  # long-lived host + model
         self.setWindowTitle("hydrogen — component palette")
         self._build_menu()
         self._build_toolbar()
@@ -465,7 +560,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if exec_(dlg):
             # The dialog previews (and persists) the chosen theme live; accepting
             # simply keeps it.
-            self._set_status(f"Appearance set to {theme.mode()}.")
+            msg = f"Appearance set to {theme.mode()}."
+            workers, dist = dlg.selected_host()
+            sess = self._session
+            if (workers, dist) != (sess.host_workers, sess.distribute_1d):
+                if (workers != sess.host_workers and sess.run_active
+                        and QtWidgets.QMessageBox.question(
+                            self, "Change simulation host",
+                            "A simulation is running on the current host. "
+                            "Changing the host stops it.  Continue?")
+                        != QtWidgets.QMessageBox.Yes):
+                    self._set_status(msg + " Simulation host unchanged.")
+                    return
+                save_host_settings(workers, dist)
+                sess.set_host_config(workers, dist)
+                host = "serial" if workers == 1 else f"MPI, {workers} ranks"
+                msg += f" Simulation host: {host} (starts with the next simulation)."
+            self._set_status(msg)
 
     def _on_theme_changed(self):
         """Re-theme every custom-painted / stylesheet-driven surface after a

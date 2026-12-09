@@ -674,8 +674,13 @@ class Pipe(Model):
 
     def declare_equations(self):
         K = len(self.layers)
-        for i in range(self.n_segments):
-            seg_wall = self['pipe'].segment_wall_ports[i]
+        # the port lists are built on each access: fetch them once, not per
+        # segment (that was quadratic in n_segments)
+        n_seg = self.n_segments
+        wall_ports = self['pipe'].segment_wall_ports if n_seg else []
+        leak_ports = self['pipe'].segment_leak_ports if n_seg and self.any_leaky else []
+        for i in range(n_seg):
+            seg_wall = wall_ports[i]
 
             if K == 0:
                 # Bare pipe: the boundary acts on the fluid segment directly (its
@@ -698,7 +703,7 @@ class Pipe(Model):
 
             # --- permeation chain: fluid -> leaky layers in series -> env ---
             if self.any_leaky:
-                self.connect(self['pipe'].segment_leak_ports[i],
+                self.connect(leak_ports[i],
                              self[f'wall_{i}_0'].ports['leak_a'])
                 for k in range(self.n_leaky - 1):
                     self.connect(self[f'wall_{i}_{k}'].ports['leak_b'],
@@ -1065,8 +1070,11 @@ class Valve(Model):
 
         eqs = []
         env_flow = 0
+        # fetch the port lists once (built on each access)
+        wall_ports = self['valve'].segment_wall_ports if n else []
+        leak_ports = self['valve'].segment_leak_ports if n and self.any_leaky else []
         for c in range(n):
-            seg_wall = self['valve'].segment_wall_ports[c]
+            seg_wall = wall_ports[c]
             if K == 0:
                 if self.outer_thermal != 'expose':
                     self.connect(seg_wall, self[f'outer{sfx(c)}'].ports['heat'])
@@ -1082,7 +1090,7 @@ class Valve(Model):
 
             # --- permeation chain: fluid -> leaky layers in series -> env ---
             if self.any_leaky:
-                self.connect(self['valve'].segment_leak_ports[c],
+                self.connect(leak_ports[c],
                              self[f'wall_0{sfx(c)}'].ports['leak_a'])
                 for k in range(self.n_leaky - 1):
                     self.connect(self[f'wall_{k}{sfx(c)}'].ports['leak_b'],

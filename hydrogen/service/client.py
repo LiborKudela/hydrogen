@@ -1084,6 +1084,13 @@ def start_host(
 
     base = [python, "-m", "hydrogen.service", "--host", host, "--port", str(port)]
     if workers > 1:
+        if launcher == "mpirun":
+            # the launcher of this Python's MPI: a system `mpirun` earlier on
+            # PATH may belong to another MPI implementation
+            from pathlib import Path
+            local = Path(python).with_name("mpirun")
+            if local.exists():
+                launcher = str(local)
         cmd = [launcher, "-n", str(workers), *(launcher_args or []), *base]
     else:
         cmd = base

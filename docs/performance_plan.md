@@ -1,7 +1,7 @@
 # Performance plan
 
 Status of the speed work on hydrogen (1-D models, FEM coupling, media,
-benchmarks) and what comes next.  Updated 2026-12-04.
+benchmarks) and what comes next.  Updated 2026-12-09.
 
 Measured numbers come from `benchmarks/` (reports under
 `local_results/benchmarks/`, see `benchmarks/_report.py`); cluster numbers
@@ -17,6 +17,9 @@ from the 40-core box, at most 30 ranks.
 | Equation-cache key: shared Parameters keyed by their sharing pattern | 255-pipe tree 18.0 → 2.3 s instantiate; pipe segments replay instead of being declared per instance | `_cache_key_values`, `_cache_key_params` |
 | `TabulatedMedium` scalar fast path | 200 → 14 µs per single-value call; boiling ramp 3.6 → 0.8 s | `hydrogen/tabulated.py` |
 | 1-D Newton: adaptive Jacobian reuse (`run(jacobian="adaptive")`, default), residual-only template twins, numba substitution on SuperLU's factors (`SuperLU.solve` cost ~1-2 ms per call on ~2000 unknowns, the numba solve 30-90 us), numba twin sources cached (no `sp.diff` on a warm build), residual-only table probe | 2026-12-04, whole run incl. instantiate: 100-cell water front (tabulated, numba) 6.2 -> 2.6 s (run 3.2 -> 1.2 s, instantiate 2.9 -> 1.2 s); 130-cell CO2 fill (tabulated) 4.9 -> 3.9 s (run 3.3 -> 2.1 s).  `jacobian="newton"` matches the old results to 1e-12, adaptive to 1e-8 | `hydrogen/model.py`, `hydrogen/numerics.py` |
+| Distributed 1-D time step (`Model.distribute`, MPI host `distribute_1d`, UI host setting): METIS split balanced by measured row cost, owner computes (own unknowns + halo inside a step, scalar reductions for norms / bounds / error metric, one state gather per accepted step), Schur substructuring (column-only interface, refinement), Jacobian reuse, collective table growth; derived parameters only when a base parameter changed; recorded state built on read; MPI host followers in lock step | 2026-12-05: 72k-unknown tabulated water front, 4 laptop ranks 21.8 -> 15.0 s (serial 25.9 s); cluster: see `docs/distributed_1d.md` | `hydrogen/distributed.py`, `hydrogen/model.py`, `hydrogen/service/host.py`, `hydrogen/ui/app.py` |
+| Instantiate of long pipes: three passes that grew with the square of the model size | 2026-12-09, water front (one pipe, tabulated, numba), laptop serial: 72k unknowns 41.7 -> 25.8 s, 288k unknowns 390 -> 104 s; reduced model bit-identical (unknowns, Jacobian pattern, residual and Jacobian values, BLT plan).  (1) linear-block reducer: a pivot visits only the candidate equations containing it (was a scan of all candidates per pivot): 288k 390 -> 182 s; (2) BLT plan: nonzeros grouped by block with one stable sort (was a mask over all nonzeros per block): 41.4 -> 0.28 s at 288k; (3) pipe / valve assemblies read `segment_wall_ports` once (the property builds the list on every access, read per cell): 38 s profiled at 288k | `hydrogen/shaped.py`, `hydrogen/model.py`, `assemblies.py` |
+| Singular pieces of the distributed split | a (near) singular interior block (smallest singular value of the equilibrated block below 1e-11, by power iteration with the kept LU) moves its null-mode unknown onto the Schur interface, whatever produced the split; the rank-0 fallback is a warned last resort.  The estimate uses numba forward / transposed substitutions (`lu_solver_t`): 0.3 s of a 17.6 s 4-rank run (scipy's `SuperLU.solve` cost 6 s) | `hydrogen/distributed.py`, `hydrogen/numerics.py` |
 | Benchmark harness | uninstrumented timing pass separate from profiling (tracemalloc, PETSc log, cProfile); Markdown reports with checks; pipe trees up to 255 pipes | `benchmarks/_bench.py`, `_report.py` |
 
 Fixed along the way: linear-block reducer dropped parameter / previous-step
@@ -57,6 +60,11 @@ Interleaved with the FEM platform work as phases P0/P1 of
    tearing analysis (structural statistics only, never used by the solver) is
    opt-in (`HYDROGEN_TEARING_ANALYSIS=1`): 127-pipe tree 1.14 -> 0.90 s.
    Level 2 (skip declaring the first instances) is not worth it now.
+   Long pipes (2026-12-09 profile, 72k-unknown front after the fixes above):
+   instantiate now grows linearly with the cell count; the largest item is
+   `SegmentedChannel.declare_equations` building face closures, the upwind
+   face-enthalpy reconstruction and cell balances in SymPy per cell (~25 %);
+   only the momentum rows use `CellTemplate`.  Next lever for long pipes.
 4. ~~**Instantiate under MPI ~2x slower than serial.**~~ P1.  Cause: rank 0
    built the raw-variable reconstruction eagerly for the broadcast -- one
    lambdify over every substitution (0.7 s at 1024 couplings; in serial runs

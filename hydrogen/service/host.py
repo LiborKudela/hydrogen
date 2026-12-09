@@ -767,12 +767,17 @@ class _Engine:
     def _cmd_instantiate(self, req_id, args):
         rt = self._require(args["system_id"])
         opts = {k: args[k] for k in _INSTANTIATE_OPTS if k in args}
+        dist = args.get("distribute_1d", "auto")
+        # followers gather their own medium modules (they hold CoolProp
+        # states, which do not pickle)
+        self._broadcast({"op": "instantiate", "sid": rt.id, "opts": dict(opts),
+                         "distribute_1d": dist})
         opts.setdefault("aditional_modules", _gather_modules(rt.model))
-        self._broadcast({"op": "instantiate", "sid": rt.id, "opts": opts})
         with _capture_logs(self._bus, rt.id, self._rank), \
                 _capture_warnings(self._bus, rt.id, self._rank,
                                   lambda: rt.model):
             rt.model.instantiate(**opts)
+            _apply_distribution(rt.model, dist)
         rt.phase = "instantiated"
         self._reply(req_id, {"n_vars": int(getattr(rt.model, "n_v", 0)),
                              "n_recorded": len(rt.var_names())})
@@ -1156,9 +1161,19 @@ class _Engine:
                  ("grow", "shrink", "max_retries", "relaxation", "tol",
                   "max_iter", "line_search", "jacobian")
                  if k in adaptive}
-        steps_gen = model.iter_run(
-            stop_time=stop_time, strategy=("fixed" if is_fixed else strategy),
-            dt=dt, dt_min=dt_min, dt_max=dt_max, dt_start=dt_start, **extra)
+        run_kw = dict(stop_time=stop_time, strategy=("fixed" if is_fixed else strategy),
+                      dt=dt, dt_min=dt_min, dt_max=dt_max, dt_start=dt_start, **extra)
+        # MPI followers run the same generator, one step per `go` control
+        self._broadcast({"op": "run_start", "sid": rt.id, "kw": run_kw})
+        steps_gen = model.iter_run(**run_kw)
+        try:
+            return self._run_steps(rt, model, steps_gen, steps, every, delay,
+                                   stream=stream, continue_from=continue_from)
+        finally:
+            self._broadcast_control(False)          # followers leave the run
+
+    def _run_steps(self, rt, model, steps_gen, steps, every, delay, *, stream,
+                   continue_from):
 
         sel = selectors.DefaultSelector()
         if self._sock is not None:
@@ -1305,6 +1320,9 @@ class _Engine:
                 try:
                     applied = _apply_run_config(
                         rt, msg.get("args", {}) or {})
+                    self._broadcast({"op": "run_ctrl", "sid": rt.id,
+                                     "ctrl": rt.model.get_run_control(),
+                                     "dt_hint": getattr(rt.model, "_dt_hint", None)})
                     self._reply(req_id, applied)
                 except Exception as exc:  # noqa: BLE001
                     self._reply_error(req_id, exc, kind=type(exc).__name__)
@@ -1384,40 +1402,119 @@ class _Engine:
 # ---------------------------------------------------------------------------
 
 
-def _run_follower():  # pragma: no cover - requires mpirun -n >1
-    """Non-zero ranks: build/instantiate/step in lockstep with rank 0.
+#: ``distribute_1d="auto"``: split a pure 1-D model over the ranks from this
+#: many unknowns (below it every rank solves the whole, small system).
+DIST_1D_MIN_NV = 5000
 
-    No socket, no streaming.  This validates the collective control path; the
-    per-step solve becomes a genuinely distributed operation once a
-    domain-decomposed model backend exists.
-    """
+
+def _apply_distribution(model, mode="auto"):
+    """Under an MPI host (all ranks, right after `instantiate`): split the
+    Newton step of a pure 1-D model over the ranks (`Model.distribute`).
+
+    ``mode``: ``"auto"`` (from `DIST_1D_MIN_NV` unknowns, Schur),
+    ``"schur"`` / ``"root"`` / ``True`` (always, with that linear
+    solver; see `Model.distribute`), ``False`` / ``"off"`` (every rank solves
+    the full system).  Models with a FEM block are left alone: their
+    monolithic coupler distributes the 1-D rows itself (``distribute_1d`` of
+    the FEM block)."""
+    if _SIZE <= 1 or mode in (False, None, "off"):
+        return
+    from ..model import _find_external_blocks
+    if any(True for _ in _find_external_blocks(model)):
+        return
+    n_v = int(getattr(model, "n_v", 0))
+    if mode == "auto" and n_v < DIST_1D_MIN_NV:
+        if _RANK == 0:
+            logging.getLogger("hydrogen").info(
+                "1-D model with %d unknowns: not distributed (auto threshold %d); "
+                "every rank solves the full system", n_v, DIST_1D_MIN_NV)
+        return
+    solver = mode if mode in ("schur", "root") else "schur"
+    model.distribute(_COMM, solver=solver)
+    if _RANK == 0:
+        logging.getLogger("hydrogen").info(
+            "1-D Newton step distributed over %d ranks (%d unknowns, %s)",
+            _SIZE, n_v, solver)
+
+
+def _follower_op(op, systems):
+    """Apply one broadcast op on a follower rank; False on shutdown."""
     from ..serialization import from_dict, from_json
+    kind = op.get("op")
+    if kind == "shutdown":
+        return False
+    if kind == "load_json":
+        systems[op["sid"]] = from_json(op["spec"])
+    elif kind == "load_dict":
+        systems[op["sid"]] = from_dict(op["spec"])
+    elif kind == "instantiate":
+        opts = dict(op["opts"])
+        opts.setdefault("aditional_modules", _gather_modules(systems[op["sid"]]))
+        systems[op["sid"]].instantiate(**opts)
+        _apply_distribution(systems[op["sid"]], op.get("distribute_1d", "auto"))
+    elif kind == "initialise":
+        systems[op["sid"]].initialise(n=op["n"], **op["kw"])
+    elif kind == "step":
+        m = systems[op["sid"]]
+        m.solve_dae_step(op["dt"])
+        m.next_step()
+    elif kind == "set_param":
+        _apply_params(systems[op["sid"]], op["assignments"])
+    elif kind == "run_ctrl":
+        m = systems[op["sid"]]
+        if op.get("ctrl"):
+            m._run_ctrl = dict(op["ctrl"])
+        if op.get("dt_hint") is not None:
+            m._dt_hint = op["dt_hint"]
+    elif kind == "run_start":
+        return _follower_run(systems, op)
+    elif kind == "close":
+        systems.pop(op["sid"], None)
+    # "run_step" outside a run: a stale stop control, ignored
+    return True
 
+
+def _follower_run(systems, start):
+    """Step the same `iter_run` generator as the lead: one accepted step per
+    ``run_step go=True`` control, until ``go=False``.  Other ops arriving at
+    a step boundary (live parameter / controller edits) are applied in
+    between, exactly where the lead applied them."""
+    m = systems[start["sid"]]
+    gen = m.iter_run(**start["kw"])
+    alive = True
+    try:
+        while True:
+            op = _COMM.bcast(None, root=0)
+            if op.get("op") == "run_step":
+                if not op.get("go"):
+                    return True
+                if alive:
+                    try:
+                        next(gen)
+                    except StopIteration:
+                        alive = False
+                    except Exception:            # noqa: BLE001 - the lead reports it
+                        alive = False
+                continue
+            if not _follower_op(op, systems):
+                return False
+    finally:
+        m.clear_run_control()
+
+
+def _run_follower():  # pragma: no cover - requires mpirun -n >1
+    """Non-zero ranks: build / instantiate / run in lock step with rank 0.
+
+    No socket, no streaming: every op rank 0 acts on is broadcast and applied
+    here in the same order, and a run advances one accepted step per control
+    message.  With a distributed model (`Model.distribute`, see
+    `_apply_distribution`) the Newton step is a collective operation, so this
+    lock step is what keeps the ranks' solves matched."""
     systems = {}
     while True:
         op = _COMM.bcast(None, root=0)
-        kind = op.get("op")
-        if kind == "shutdown":
+        if not _follower_op(op, systems):
             return
-        if kind == "load_json":
-            systems[op["sid"]] = from_json(op["spec"])
-        elif kind == "load_dict":
-            systems[op["sid"]] = from_dict(op["spec"])
-        elif kind == "instantiate":
-            systems[op["sid"]].instantiate(**op["opts"])
-        elif kind == "initialise":
-            systems[op["sid"]].initialise(n=op["n"], **op["kw"])
-        elif kind == "step":
-            m = systems[op["sid"]]
-            m.solve_dae_step(op["dt"])
-            m.next_step()
-        elif kind == "set_param":
-            _apply_params(systems[op["sid"]], op["assignments"])
-        elif kind == "close":
-            systems.pop(op["sid"], None)
-        elif kind == "run_step":
-            # Should be consumed inside the follower run loop below; ignore here.
-            pass
 
 
 # ---------------------------------------------------------------------------

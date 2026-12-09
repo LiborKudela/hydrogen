@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+from collections.abc import Sequence
 import gc
 import itertools
 import math
@@ -637,6 +638,57 @@ def _numba_compile_cached(fn, kernel, nb):
         return nb.njit(cache=True, nogil=True)(getattr(mod, fn.__name__))
     except Exception:                              # noqa: BLE001 - best effort
         return nb.njit(cache=False, nogil=True)(fn)
+
+
+class _StateRecord(Sequence):
+    """``model.record['state']``: one full raw-state row per recorded step,
+    built on first access.
+
+    `Model.record_state` stores only the solver-buffer slots the raw-variable
+    reconstruction reads (`Model._record_slots`), so recording a step is a
+    copy of those values; the rows (`Model._raw_from_values`) are made when
+    read, once each.  Behaves like the list it replaces: ``len``, indexing,
+    slicing, iteration, ``np.asarray``; `append` takes a finished row."""
+
+    def __init__(self, model, rows=()):
+        self._model = model
+        self._data = []          # per step: compact slot values or a finished row
+        self._done = []          # True where `_data[i]` is already a row
+        for r in rows:
+            self.append(r)
+
+    def append(self, row):
+        self._data.append(np.asarray(row, dtype=float))
+        self._done.append(True)
+
+    def append_slots(self, slot_values):
+        self._data.append(slot_values)
+        self._done.append(False)
+
+    def __len__(self):
+        return len(self._data)
+
+    def _row(self, i):
+        if not self._done[i]:
+            self._data[i] = self._model._raw_from_slots(self._data[i])
+            self._done[i] = True
+        return self._data[i]
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self._row(k) for k in range(*i.indices(len(self)))]
+        n = len(self)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError("state record index out of range")
+        return self._row(i)
+
+    def __array__(self, dtype=None, copy=None):
+        return np.array([self._row(k) for k in range(len(self))], dtype=dtype)
+
+    def __reduce__(self):
+        return (list, ([self._row(k) for k in range(len(self))],))
 
 
 class Model:
@@ -2273,17 +2325,22 @@ class Model:
         lower_global_cols = []
         block_solver = []
 
+        # Nonzeros grouped by row block with one stable sort (ascending
+        # nonzero index within a block, as a per-block mask would give);
+        # masking all nonzeros per block was quadratic in the model size.
+        nz_order = np.argsort(jac_row_block, kind="stable")
+        nz_start = np.searchsorted(jac_row_block[nz_order],
+                                   np.arange(n_blocks + 1, dtype=np.int64))
         for b in range(n_blocks):
-            in_block_rows = jac_row_block == b
+            in_b = nz_order[nz_start[b]:nz_start[b + 1]]
+            col_b = jac_col_block[in_b]
 
-            diag_mask = in_block_rows & (jac_col_block == b)
-            di = np.nonzero(diag_mask)[0]
+            di = in_b[col_b == b]
             diag_jac_idx.append(di)
             diag_local_rows.append(eq_local[rows[di]])
             diag_local_cols.append(var_local[cols[di]])
 
-            lower_mask = in_block_rows & (jac_col_block < b)
-            li = np.nonzero(lower_mask)[0]
+            li = in_b[col_b < b]
             lower_jac_idx.append(li)
             lower_local_rows.append(eq_local[rows[li]])
             lower_global_cols.append(cols[li].astype(np.int64, copy=False))
@@ -2324,16 +2381,12 @@ class Model:
         # CSR matrix is genuinely lower-triangular.
         var_perm = np.empty(self.n_v, dtype=np.int64)   # old_col -> new_col
         eq_perm = np.empty(self.n_v, dtype=np.int64)    # old_row -> new_row
-        cursor = 0
-        for b in range(n_blocks):
-            for v in block_vars[b]:
-                var_perm[v] = cursor
-                cursor += 1
-        cursor = 0
-        for b in range(n_blocks):
-            for e in block_eqs[b]:
-                eq_perm[e] = cursor
-                cursor += 1
+        var_order = np.concatenate([np.asarray(v, dtype=np.int64) for v in block_vars]
+                                    or [np.zeros(0, dtype=np.int64)])
+        eq_order = np.concatenate([np.asarray(e, dtype=np.int64) for e in block_eqs]
+                                   or [np.zeros(0, dtype=np.int64)])
+        var_perm[var_order] = np.arange(var_order.size, dtype=np.int64)
+        eq_perm[eq_order] = np.arange(eq_order.size, dtype=np.int64)
         # Inverse perms: new_idx -> old_idx (used to scatter solved delta back)
         var_perm_inv = np.empty(self.n_v, dtype=np.int64)
         var_perm_inv[var_perm] = np.arange(self.n_v, dtype=np.int64)
@@ -4306,16 +4359,29 @@ class Model:
         self._update_derived_params()
 
     def _update_derived_params(self):
+        """Re-evaluate the `ParameterExpression`s, only when a base
+        parameter (or an input slot they may depend on) changed since the
+        last evaluation: they are constant during a run otherwise, and this
+        is called at every solve and input refresh."""
         d = getattr(self, "_derived", None)
         if d is None:
             return
         slots, params, fn = d
         base = 2 * self.n_v
         pv = self.values[base:base + self.n_p]
+        last = getattr(self, "_derived_base", None)
+        if last is not None and last[0] is d:
+            keep = last[1]
+            if np.array_equal(pv[keep], last[2]):
+                return
+        else:
+            keep = np.ones(self.n_p, dtype=bool)
+            keep[slots] = False
         vals = np.asarray(fn(*pv), dtype=float).reshape(-1)
         pv[slots] = vals
         for p, v in zip(params, vals):
             p.value = float(v)
+        self._derived_base = (d, keep, pv[keep].copy())
 
     def _setup_inputs_events(self):
         # --- time-dependent Input signals --------------------------------------
@@ -4651,10 +4717,14 @@ class Model:
         # tables directly) and bypass the residual cache.
         # Residual only: every property call of a Jacobian entry comes from
         # the chain rule on the residual, at the same (p, h) arguments.
+        ext = getattr(self, "_ext_newton", None)
         for med in media:
             med.begin_probe()
         try:
-            self._residual_only_values(numpy_only=True)
+            if ext is not None and hasattr(ext, "probe"):
+                ext.probe(self)        # distributed: own rows; growth is collective
+            else:
+                self._residual_only_values(numpy_only=True)
         except Exception:                      # noqa: BLE001 - probing only
             pass
         finally:
@@ -4666,14 +4736,26 @@ class Model:
         self.set_vars_values(vars)
         return self.lambdified_eqs(*self.values)
 
-    def make_row_evaluator(self, rows):
+    def make_row_evaluator(self, rows, residual_only=False, numpy_only=False,
+                           local=False):
         """Evaluator of a SUBSET of equation rows: ``f(values) -> (r, jvals)``
         with ``r`` (n_eq,) and ``jvals`` (nnz,) filled only for ``rows`` (and
         the Jacobian entries of those rows); everything else is zero.
 
         Used to split the 1-D evaluation across MPI ranks (each rank evaluates
         the rows it owns).  Same per-template code path as the full
-        evaluator, so the entries it does compute are bit-identical."""
+        evaluator, so the entries it does compute are bit-identical.
+
+        ``residual_only``: ``f(values) -> r`` through the residual-only twins
+        of the numpy templates (see `_residual_only_values`; numba templates
+        are evaluated in full), for kept-Jacobian iterations; with
+        ``numpy_only`` the numpy templates even where numba ones exist (the
+        table-growth probe, which must see every property call in Python).
+
+        ``local``: return only the entries of ``rows`` -- ``r`` in ascending
+        row order and ``jvals`` in ascending Jacobian-entry order of those
+        rows -- instead of full-length arrays (a distributed step evaluates
+        a few rows of a large system every iteration)."""
         n_eq = self.delta_values.size          # square system
         mask = np.zeros(n_eq, dtype=bool)
         mask[np.asarray(rows, dtype=np.int64)] = True
@@ -4691,6 +4773,43 @@ class Model:
                          self._vec_template_jac_out[tid][jsel],
                          colmap[jcol[jsel]] if jcol.size else jcol))
         nnz = self._jac_nnz
+        if local:
+            eqmap = np.full(n_eq, -1, dtype=np.int64)
+            sel_rows = np.flatnonzero(mask)
+            eqmap[sel_rows] = np.arange(sel_rows.size)
+            own_nnz = np.flatnonzero(mask[np.asarray(self._jac_sparse_rows)])
+            nnzmap = np.full(nnz, -1, dtype=np.int64)
+            nnzmap[own_nnz] = np.arange(own_nnz.size)
+            plan = [(tid, eqmap[eqr], idx, nnzmap[jg], jout, jcol)
+                    for tid, eqr, idx, jg, jout, jcol in plan]
+            n_eq, nnz = sel_rows.size, own_nnz.size
+
+        if residual_only:
+            compiled = self._template_lambdas
+            numpy_lambdas = getattr(self, "_template_lambdas_numpy", None) or compiled
+            if getattr(self, "_res_only_for", None) is not numpy_lambdas:
+                self._res_only = [_residual_only_template(f) for f in numpy_lambdas]
+                self._res_only_for = numpy_lambdas
+            if numpy_only:
+                compiled = numpy_lambdas
+
+            def evaluate_r(values):
+                vals_arr = np.asarray(values, dtype=float)
+                r = np.zeros(n_eq)
+                for tid, eqr, idx_mat, _jg, _jout, _jcol in plan:
+                    twin = self._res_only[tid]
+                    if twin is None or compiled[tid] is not numpy_lambdas[tid]:
+                        r[eqr] = _template_rows(compiled[tid], self._vec_template_use[tid],
+                                                idx_mat, vals_arr,
+                                                self._vec_template_n_out[tid])[0]
+                    elif self._vec_template_use[tid]:
+                        r[eqr] = twin(*vals_arr[idx_mat])[0]
+                    else:
+                        for col in range(idx_mat.shape[1]):
+                            r[eqr[col]] = twin(*vals_arr[idx_mat[:, col]])[0]
+                return r
+
+            return evaluate_r
 
         def evaluate(values):
             vals_arr = np.asarray(values, dtype=float)
@@ -4707,6 +4826,65 @@ class Model:
 
         return evaluate
 
+    def distribute(self, comm=None, solver="schur"):
+        """Split the Newton step of this (pure 1-D) model over the MPI
+        communicator ``comm`` (default ``COMM_WORLD``): each rank evaluates
+        its share of the equation rows (balanced by measured cost; METIS
+        partition).  The linear solve: ``solver="schur"`` (default) is a
+        Schur-complement substructuring -- each rank factors its interior,
+        rank 0 solves the small interface system; ``"root"`` gathers the
+        rows to rank 0, which factors with the serial sparse LU and broadcasts
+        the step (the simple reference).  The adaptive Jacobian
+        policy keeps the factorisation as in the serial path.  Call after
+        `instantiate` on every rank; all ranks then run `run` / `iter_run` in
+        lock step.  ``comm.size == 1`` or ``comm=False`` restores the serial
+        path.  Returns the installed step object (``stats``: timings,
+        factorisations, reuses)."""
+        old = getattr(self, "_ext_newton", None)
+        if old is not None and hasattr(old, "destroy"):
+            if not hasattr(old, "probe"):
+                raise RuntimeError("model already has a monolithic FEM coupler")
+            old.destroy()
+        self._ext_newton = None
+        if comm is False:
+            return None
+        if comm is None:
+            from mpi4py import MPI
+            comm = MPI.COMM_WORLD
+        if comm.size == 1:
+            return None
+        if getattr(self, "_template_lambdas", None) is None:
+            raise RuntimeError("distribute() needs an instantiated model")
+        from .distributed import Distributed1DNewton
+        self._drop_kept_lu()
+        self._ext_newton = Distributed1DNewton(self, comm, solver=solver)
+        return self._ext_newton
+
+    def _err_max(self, ratio, idx=None):
+        """Step-controller metric ``max(ratio)`` over variables ``idx``
+        (all when None).  With a distributed Newton step each rank holds
+        only its own variables (and a halo) up to date inside a step: the
+        max is over the own entries, reduced over the ranks."""
+        ext = getattr(self, "_ext_newton", None)
+        if ext is not None and hasattr(ext, "global_max"):
+            own = ext.own_mask(idx)
+            local = float(np.max(ratio[own])) if own.any() else 0.0
+            return ext.global_max(local)
+        return float(np.max(ratio)) if np.size(ratio) else 0.0
+
+    def row_value_indices(self, rows):
+        """Solver-buffer slots (``values`` indices: variables, previous
+        values, parameters, time) read by the equation ``rows``."""
+        mask = np.zeros(self.delta_values.size, dtype=bool)
+        mask[np.asarray(rows, dtype=np.int64)] = True
+        parts = [np.zeros(0, dtype=np.int64)]
+        for tid, eqr in enumerate(self._vec_template_eq_rows):
+            sel = np.flatnonzero(mask[eqr])
+            if sel.size:
+                parts.append(np.asarray(self._vec_template_input_idx[tid][:, sel],
+                                        dtype=np.int64).reshape(-1))
+        return np.unique(np.concatenate(parts))
+
     def _safe_residual_norm(self):
         """`||F(x)||` at the CURRENT variable values, returning `+inf` instead
         of raising / NaN when the state is thermodynamically invalid.
@@ -4717,6 +4895,9 @@ class Model:
         a property call raise or produce NaN) is exactly what lets the line
         search REJECT that step and backtrack to a feasible one.
         """
+        ext = getattr(self, "_ext_newton", None)
+        if ext is not None and hasattr(ext, "residual_norm"):
+            return ext.residual_norm()
         try:
             r = np.asarray(self.eval_residuals(self.get_vars_values())).reshape(-1)
         except Exception:
@@ -4804,10 +4985,13 @@ class Model:
         Kept callable-shaped so external code that previously did
         `model.lambdified_raw_vars(*model.values)` keeps working.
         """
+        return self._raw_from_values(np.asarray(values, dtype=float))
+
+    def _raw_from_values(self, values):
+        """Full original-variable vector from the solver buffer ``values``."""
         full_state = np.empty(self._raw_total)
         if self._raw_passthrough_dst.size:
-            improved_vec = np.asarray(values[: self.n_v])
-            full_state[self._raw_passthrough_dst] = improved_vec[self._raw_passthrough_src]
+            full_state[self._raw_passthrough_dst] = values[self._raw_passthrough_src]
         if self._raw_sub_dst.size:
             if getattr(self, "_raw_sub_groups", None) is not None:
                 sub_vals = self._eval_raw_subs(values)
@@ -4817,14 +5001,56 @@ class Model:
             full_state[self._raw_sub_dst] = sub_vals
         return full_state
 
+    def _record_slots(self):
+        """Solver-buffer slots the raw-variable reconstruction reads (all of
+        them without grouped sub-expressions).  Cached per instantiate."""
+        groups = getattr(self, "_raw_sub_groups", None)
+        key = (id(groups), id(self._raw_passthrough_src), self.values.size)
+        cached = getattr(self, "_record_slots_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if groups is None and self._raw_sub_dst.size:
+            slots = np.arange(self.values.size)
+        else:
+            parts = [np.asarray(self._raw_passthrough_src, dtype=np.int64).reshape(-1)]
+            for _fn, n, _pos, idx in (groups or ()):
+                if n:
+                    parts.append(np.asarray(idx, dtype=np.int64).reshape(-1))
+            slots = np.unique(np.concatenate(parts)) if parts else np.zeros(0, np.int64)
+        self._record_slots_cache = (key, slots)
+        return slots
+
+    def _raw_from_slots(self, item):
+        slots, compact = item
+        buf = np.zeros(self.values.size)
+        buf[slots] = compact
+        return self._raw_from_values(buf)
+
     def record_state(self, step_wall_time=np.nan, step_error=np.nan):
+        """Record the current state.  Stores the solver-buffer slots the
+        raw-variable reconstruction needs; the full row is built when
+        ``record['state']`` is read (`_StateRecord`)."""
         self.record['time'].append(self.get_t_value())
-        full_state = self.lambdified_raw_vars(*self.values)
-        self.record['state'].append(full_state)
+        st = self.record['state']
+        if not isinstance(st, _StateRecord):
+            st = self.record['state'] = _StateRecord(self, st)
+        if getattr(self, "_ext_blocks_list", ()):
+            # external blocks (FEM): outputs are reconstructed from the
+            # block's own field state, which moves on -- build the row now
+            st.append(self._raw_from_values(self.values))
+        else:
+            slots = self._record_slots()
+            st.append_slots((slots, self.values[slots]))
         self.record['step_wall_time'].append(float(step_wall_time))
         self.record['step_error'].append(float(step_error))
 
     def next_step(self, step_wall_time=np.nan, step_error=np.nan):
+        # distributed 1-D step: inside a step each rank keeps only its own
+        # variables and a halo current; every rank gets the whole accepted
+        # state here (one gather per step)
+        ext = getattr(self, "_ext_newton", None)
+        if ext is not None and hasattr(ext, "sync_state"):
+            ext.sync_state()
         self.set_prev_vars_values(self.get_vars_values())
         self.set_t_prev(self.get_t_value())
         # Note: `solve_dae_step` already advanced `t` by `dt`. Advancing here too would
@@ -5409,6 +5635,25 @@ class Model:
 
     def _drop_kept_lu(self):
         self._lu_keep = None
+        ext = getattr(self, "_ext_newton", None)
+        if ext is not None and hasattr(ext, "drop_kept"):
+            ext.drop_kept()
+
+    def _kept_jacobian_usable(self, h0):
+        """Adaptive policy: may a Jacobian factored at effective step ``h0``
+        serve the current iteration?  (No refresh requested, reuse not
+        switched off for this solve, ``a*dt`` within `_JAC_H_RATIO`.)"""
+        if (self.jacobian_policy != "adaptive" or getattr(self, "_jac_refresh", False)
+                or getattr(self, "_jac_reuse_off", False)):
+            return False
+        h = self._jac_step_h()
+        if h != h0:
+            if h <= 0.0 or h0 <= 0.0:
+                return False
+            q = h / h0
+            if q > self._JAC_H_RATIO or q * self._JAC_H_RATIO < 1.0:
+                return False
+        return True
 
     def _delta_with_kept_lu(self):
         """Newton step from the kept factorisation, if the policy allows it
@@ -5416,17 +5661,9 @@ class Model:
         if self.jacobian_policy != "adaptive":
             return False
         keep = getattr(self, "_lu_keep", None)
-        if (keep is None or getattr(self, "_jac_refresh", False)
-                or getattr(self, "_jac_reuse_off", False)
-                or keep["pattern"] is not self._jac_csc_perm):
+        if (keep is None or keep["pattern"] is not self._jac_csc_perm
+                or not self._kept_jacobian_usable(keep["h"])):
             return False
-        h, h0 = self._jac_step_h(), keep["h"]
-        if h != h0:
-            if h <= 0.0 or h0 <= 0.0:
-                return False
-            q = h / h0
-            if q > self._JAC_H_RATIO or q * self._JAC_H_RATIO < 1.0:
-                return False
         r = self._residual_only_values()
         self.delta_values[:] = keep["solve"](r)
         self._jac_fresh = False
@@ -5548,9 +5785,17 @@ class Model:
             inv_scales = self._var_inv_scales
             buf = self._scaled_delta_buf
         bounded = getattr(self, "_var_bounds", None) is not None
+        # Distributed 1-D step: each rank updates only its own variables
+        # (`own`, an index array; the halo follows in `apply_step`), so no
+        # rank touches the whole vector.  Serial: the whole vector.
+        _dist = getattr(self, "_ext_newton", None)
+        distributed = hasattr(_dist, "own_vars")
+        own = _dist.own_vars if distributed else slice(None)
+        own_bounds = _dist.own_bounds if distributed else None
         # Jacobian reuse: contraction of the previous step (None = unknown)
+        _ext = getattr(self, "_ext_newton", None)
         reuse = (self.jacobian_policy == "adaptive"
-                 and getattr(self, "_ext_newton", None) is None)
+                 and (_ext is None or getattr(_ext, "supports_reuse", False)))
         prev_step_norm = None
         x_before_stale = None
         self._jac_reuse_off = False
@@ -5601,14 +5846,21 @@ class Model:
             delta = self.delta_values
             # (Scaled) norm of the FULL Newton step, computed before any
             # damping; the actual step taken is `lam * delta`.
-            if is_scaled:
+            if distributed:
+                d_own = delta[own]
+                full_step_norm = fast_error_norm(d_own * inv_scales[own] if is_scaled
+                                                 else d_own)
+            elif is_scaled:
                 np.multiply(delta, inv_scales, out=buf)
                 full_step_norm = fast_error_norm(buf)
             else:
                 full_step_norm = fast_error_norm(delta)
             ext = getattr(self, "_ext_newton", None)
             if ext is not None:
-                full_step_norm = max(full_step_norm, ext.step_norm())
+                if hasattr(ext, "global_norm"):        # distributed 1-D step
+                    full_step_norm = ext.global_norm(full_step_norm)
+                else:
+                    full_step_norm = max(full_step_norm, ext.step_norm())
             # Kept (lagged) Jacobian: the chord iteration must contract fast.
             # theta = ||delta_k|| / ||delta_k-1|| measures how well the last
             # step worked.  When it exceeds _JAC_THETA_MAX (or the step is not
@@ -5631,14 +5883,16 @@ class Model:
                         self._jac_refresh = True
                         self._jac_reuse_off = True   # plain Newton to the end
                         if x_before_stale is not None:
-                            guess[:] = x_before_stale
+                            guess[own] = x_before_stale
+                            if ext is not None:
+                                ext.apply_step(0.0)
                         x_before_stale = None
                         prev_step_norm = None
                         i += 1
                         continue
                     if theta is None and full_step_norm > 0.0:
                         conv_scale = np.inf
-                    x_before_stale = guess.copy()
+                    x_before_stale = guess[own].copy()
                 else:
                     x_before_stale = None
                 prev_step_norm = full_step_norm
@@ -5646,9 +5900,12 @@ class Model:
             # bounded variable crosses its bound.  Inactive near a solution
             # (the bounds hold there with room to spare), so the converged
             # result and the local Newton convergence are unchanged.
-            alpha = self._bounded_step_fraction(guess, delta) if bounded else 1.0
+            alpha = (self._bounded_step_fraction(guess, delta, own_bounds)
+                     if bounded else 1.0)
+            if bounded and ext is not None and hasattr(ext, "global_min"):
+                alpha = ext.global_min(alpha)
             if line_search:
-                x0 = guess.copy()
+                x0 = guess[own].copy()
                 f0 = self._safe_residual_norm()
                 # By default (`ls_grow=inf`) the only thing that triggers a
                 # backtrack is INFEASIBILITY: an overshoot into e.g. negative
@@ -5664,8 +5921,7 @@ class Model:
                     f_cap = ls_grow * f0
                 lam = relaxation * alpha
                 for _ls in range(ls_max_backtracks):
-                    guess[:] = x0
-                    guess -= lam * delta
+                    guess[own] = x0 - lam * delta[own]
                     if ext is not None:
                         ext.apply_step(lam)
                     f_try = self._safe_residual_norm()
@@ -5679,10 +5935,16 @@ class Model:
                 error_norm *= conv_scale
             else:
                 lam = relaxation * alpha
-                delta *= lam
+                if not distributed:
+                    delta *= lam
+                else:
+                    delta[own] *= lam
                 error_norm = (relaxation * full_step_norm if alpha >= 1.0
                               else full_step_norm) * conv_scale
-                guess -= delta
+                if not distributed:
+                    guess -= delta
+                else:
+                    guess[own] -= delta[own]
                 if ext is not None:
                     ext.apply_step(lam)
             i += 1
@@ -5827,12 +6089,13 @@ class Model:
         self._var_bounds = (np.flatnonzero(has_lo), lo[has_lo],
                             np.flatnonzero(has_hi), hi[has_hi])
 
-    def _bounded_step_fraction(self, x, delta):
+    def _bounded_step_fraction(self, x, delta, bounds=None):
         """Largest ``alpha <= 1`` such that ``x - alpha*delta`` covers at most
         `_BOUND_FRACTION` of the distance from ``x`` to every bound it moves
         towards.  Variables already on or past a bound do not restrict the
-        step."""
-        b = getattr(self, "_var_bounds", None)
+        step.  ``bounds``: a subset of `_var_bounds` (a distributed step's own
+        variables)."""
+        b = bounds if bounds is not None else getattr(self, "_var_bounds", None)
         if b is None:
             return 1.0
         ilo, lo, ihi, hi = b
@@ -5856,12 +6119,22 @@ class Model:
         """Per-variable absolute tolerance vector aligned with `active_vars_references`.
         Falls back to `fallback_atol` (the strategy's global value) for any
         variable that didn't override it via `Variable(..., atol=...)`."""
+        # Cached per (instantiate, fallback): the per-variable loop costs
+        # ~0.5 us/variable and the step controller asks every step.
+        refs = self.active_vars_references
+        key = (id(refs), len(refs), float(fallback_atol),
+               id(getattr(self, "_merged_atols", None)))
+        cached = getattr(self, "_var_atols_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1].copy()
         merged = getattr(self, "_merged_atols", {})
-        return np.array(
+        out = np.array(
             [v.atol if v.atol is not None else merged.get(v.symbol, fallback_atol)
-             for v in self.active_vars_references],
+             for v in refs],
             dtype=float,
         )
+        self._var_atols_cache = (key, out)
+        return out.copy()
 
     # --- solver diagnostics --------------------------------------------------
     #
@@ -7062,7 +7335,7 @@ def _strategy_derivative_limit(model, *, dt_target, dt_min, dt_max, grow, shrink
         x_new = model.get_vars_values()
         x_pre = snap["values"]
         scale = _adaptive_scale(x_pre, x_new, atols)
-        metric = float(np.max(np.abs(x_new - x_pre) / scale))
+        metric = model._err_max(np.abs(x_new - x_pre) / scale)
         if metric <= rel_tol:
             # Accept; suggest a slightly larger dt next time if we're well below
             # the limit.  The hint lives on the model so the next call picks it up.
@@ -7129,7 +7402,7 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
         x_new_diff = x_new_full[state_idx]
         x_pred = x_pre + dt * der_pre
         scale = _adaptive_scale(x_pre, x_new_diff, atols_diff)
-        metric = float(np.max(np.abs(x_new_diff - x_pred) / scale)) if state_idx.size else 0.0
+        metric = model._err_max(np.abs(x_new_diff - x_pred) / scale, state_idx)
         # External blocks (FEM fields): same explicit-Euler predictor on the
         # hidden field DOFs.
         for blk in ext_blocks:
@@ -7214,7 +7487,7 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
         x_half_half = model.get_vars_values().copy()
         # Error estimate
         scale = _adaptive_scale(x_full, x_half_half, atols)
-        err = float(np.max(np.abs(x_full - x_half_half) / scale))
+        err = model._err_max(np.abs(x_full - x_half_half) / scale)
         # Standard Richardson controller for an order-p method
         if err > 0:
             ratio = (tol_local / err) ** (1.0 / (p + 1))
@@ -7291,7 +7564,7 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
             x_pre = snap["values"][est_idx]
             x_new = model.get_vars_values()[est_idx]
             scale = _adaptive_scale(x_pre, x_new, atols[est_idx])
-            err = float(np.max(np.abs(est) / scale)) if est.size else 0.0
+            err = model._err_max(np.abs(est) / scale, est_idx)
             # External blocks (FEM fields) contribute their own embedded
             # TR-BDF2 estimate on the hidden field DOFs.
             for blk in ext_blocks:

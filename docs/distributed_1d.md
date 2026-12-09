@@ -1,0 +1,213 @@
+# Distributed 1-D Newton step (`Model.distribute`)
+
+A pure 1-D model (no FEM block) can split its time stepping over MPI ranks:
+
+```python
+from mpi4py import MPI
+m.instantiate(...)
+m.initialise(...)
+m.distribute(MPI.COMM_WORLD)        # solver="schur" (default) | "root"
+m.run(...)                          # every rank, in lock step
+```
+
+From the UI or the host: *Settings → Simulation host → MPI, N ranks*, with
+the *1-D model split* mode (`distribute_1d` instantiate option of the host:
+`"auto"` = Schur from 5000 unknowns, `"schur"`, `"root"`, `"off"`).
+
+Benchmark on any saved editor project (its own instantiate / initialise /
+simulate settings; `--segments` scales every pipe to N cells of the same
+size):
+
+```bash
+mpirun -n 4 python -m benchmarks.bench_distributed_1d system_temp_front.json --segments 4000
+```
+
+## How the work is split
+
+**Partition.** Rows and unknowns are paired by a maximum matching (a
+*position* = a row and its matched unknown). Connected components go whole
+to the least-loaded rank; a component too large for one rank (a long pipe, a
+tree) is cut by METIS k-way on the graph of the symbolic Jacobian, every row
+weighted by its *measured* evaluation cost (a property row costs ~100x a
+balance row). METIS minimises the cut, so few unknowns couple the ranks.
+
+**Owner computes.** Inside a time step each rank keeps up to date only
+
+* its own unknowns, and
+* a *halo*: the unknowns of other ranks that its rows read (current or
+  previous value) and the partner of each own state/derivative pair. On the
+  front this is 4–10 values per rank.
+
+Per Newton iteration a rank:
+
+1. evaluates the residual (and Jacobian, when fresh) of its own rows only
+   (`Model.make_row_evaluator(..., local=True)`);
+2. takes part in the linear solve (below), which yields the step of its own
+   unknowns;
+3. updates its own unknowns and exchanges the halo with its neighbour ranks
+   (point to point, `apply_step`);
+4. joins one reduction of a few scalars. Every rank then takes the same
+   decision with no full vector:
+   * step norm (sum of squares);
+   * step bounding (min of the allowed fraction over the own bounded
+     variables);
+   * line-search residual norm;
+   * the step controller's error metric (max over own variables, for every
+     strategy).
+
+At each **accepted step** (`next_step`) one `Allgatherv` gives every rank the
+whole state. Recording, the host, events and user code therefore see a
+complete state at step boundaries.
+
+**Linear solve** (`solver=`):
+
+* `"schur"` (default): Schur-complement substructuring, see below. Every rank
+  factors its own interior. Only the interface, meaning the unknowns that
+  another rank's rows read (tens to a few hundred), is solved on rank 0.
+* `"root"`: the own rows' residual and Jacobian entries are gathered to rank
+  0, which factors with the serial sparse LU and broadcasts the step. This is
+  the simple reference; the serial factorisation caps its speed-up.
+
+**Jacobian reuse** (`jacobian="adaptive"`) works as in the serial path: the
+local interior factors and S are kept while the iteration contracts. Kept
+iterations evaluate only the residual of the own rows.
+
+**Extendable property tables**: each rank probes its own rows, and the media
+get the communicator, so table growth is collective (same tiles on every
+rank).
+
+**Failures** (a property call out of range on one rank, a singular block) are
+agreed collectively and raise `ExternalSolveError`, which every rank treats as
+non-convergence at this `dt`.
+
+## Schur substructuring
+
+Ordering positions interior-by-rank, with the interface Γ last, gives a
+bordered block-diagonal matrix:
+
+    [A_11            A_1Γ]
+    [      ...       ... ]
+    [           A_PP A_PΓ]
+    [A_Γ1  ...  A_ΓP A_ΓΓ]
+
+Every block that rank q needs lies in rows it owns. Each step goes like this:
+
+1. Each rank factors A_qq (equilibrated SuperLU, pivoting).
+2. Each rank forms its rows of S = A_ΓΓ − Σ A_Γq A_qq⁻¹ A_qΓ.
+3. Rank 0 gathers S (dense, a few hundred unknowns at most), equilibrates and
+   factors it, solves for x_Γ and broadcasts it.
+4. Every rank back-substitutes its interior.
+
+Two details make the step match the serial direct solve (to ~1e-14):
+
+* **The interface is the column ends only.** A cross-rank entry puts only its
+  *unknown* on Γ. A flow referenced by a whole subtree is one interface
+  unknown, not one per referencing row.
+* **Iterative refinement.** Interior blocks can be far worse conditioned than
+  the whole system. After each solve, every rank computes the residual of its
+  own rows locally (they read only own positions and the interface, which
+  every rank has) and refines with the kept factors, until the scaled
+  residual is below 1e-11 of the rhs (at most 3 sweeps).
+
+**Singular interior blocks.** A piece of the network can be singular on
+its own while the whole Jacobian is fine. Example: a pipe piece whose
+pressure level is set only through an interface unknown, at a
+uniform-pressure initial guess (the MPI host distributes at instantiate, so
+`initialise` runs split), or some cuts of a pipe at `dt > 0`. Any
+partition can produce such a piece, so the guard does not depend on how the
+pieces were chosen:
+
+1. After factoring A_qq, each rank estimates its smallest singular value
+   (4 sweeps of inverse iteration with the kept LU, on the equilibrated
+   block). Below 1e-11, or when SuperLU refuses the block, the piece counts
+   as singular. Healthy pieces of the front and the trees were at 1e-9 or
+   above; the singular ones at 1e-21. The sweeps use numba forward and
+   transposed substitutions on the kept factors: about 2 % of a 4-rank run.
+2. The rank names the position where the left and right null vectors are
+   both largest. All ranks exchange their choices, move those positions onto
+   Γ and factor again (at most 32 rounds; Γ only grows).
+3. Only if that fails does the iteration fall back to a rank-0 solve of the
+   whole Jacobian (`stats["fallbacks"]`, with a warning).
+
+`stats["interface_moves"]` counts the moved positions. On the small front,
+an `initialise` split over 4 ranks moves 10 positions (Γ 31 → 43); normal
+stepping of the 72k front moves none.
+
+## Pipe levels for gas networks
+
+`dynamic="advective"` (no mass storage, flow adjusts instantly) is meant for
+nearly incompressible media. On a pressure-driven gas network it is
+ill-posed: the enthalpy rates grow at +1.2 /s at `dt` = 0.05 s and faster at
+smaller steps, until the Jacobian is singular at 0.01 s. Use `compressible`
+(or `static`) pipes for gas.
+
+## Scaling
+
+Advected temperature front: `system_temp_front.json`, which is water,
+tabulated with numba templates, adaptive TR-BDF2 over 150 s, 113 steps. The
+segments are scaled up, and every configuration reaches the same outlet
+temperature. Timings are for `run()` only (instantiate excluded), warm
+caches, `OMP_NUM_THREADS=1`.
+
+### Local, 6-core laptop (SMT; 8 ranks oversubscribe)
+
+72,008 unknowns (4000 segments), Schur, 2026-12-09 (powersave governor,
+balanced profile; consecutive runs vary by about 1 s):
+
+| ranks | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| run | 22.7 s | 18.8 s | 16.7 s | 17.3 s |
+| rank 0: evaluation / solve / interface collectives | | 7.8 / 2.7 / 0.2 s | 5.4 / 2.3 / 1.1 s | 3.8 / 2.1 / 2.8 s |
+| rank 0: halo / reductions / step sync | | 0.03 / 0.14 / 0.04 s | 0.06 / 0.29 / 0.09 s | 0.11 / 0.61 / 0.20 s |
+| instantiate (every rank) | 20.8 s | 22.7 s | 26.4 s | 51.1 s |
+
+Before owner-computes, the same 4-rank run took 21.8 s. Of that, about 9 s
+was repeated by every rank on the full vector:
+* derived parameters re-evaluated at every solve: 1.3 s;
+* full raw-state reconstruction at every recorded step: 2.1 s;
+* step bounding: 0.9 s;
+* full-length Newton vectors: about 0.7 s;
+* the per-iteration gather of the whole step: about 2.7 s.
+
+Each of these is gone or local now. The derived-parameter and recording fixes
+also speed up serial runs.
+
+### Cluster (40 cores, at most 30 ranks)
+
+72,008 unknowns (4000 segments), Schur. The rows marked "before" are the
+same runs with every rank still holding and processing the full state.
+
+| ranks | 1 | 2 | 4 | 8 | 16 | 30 |
+|---|---|---|---|---|---|---|
+| run, owner computes | 34.6 s | 28.3 s | 17.3 s | 11.7 s | **8.4 s** (4.1x) | 8.3 s |
+| run, before | 37.7 s | 33.2 s | 24.2 s | 18.3 s | 15.4 s | 19.1 s |
+| rank 0: evaluation | | 11.5 s | 6.1 s | 3.5 s | 2.1 s | 1.9 s |
+| rank 0: linear solve | | 3.7 s | 2.1 s | 1.2 s | 0.63 s | 0.69 s |
+| rank 0: interface gather / broadcast | | 0.20 s | 0.23 s | 0.71 s | 1.08 s | 1.17 s |
+| rank 0: halo + reductions + step sync | | 0.21 s | 0.25 s | 0.44 s | 0.53 s | 0.48 s |
+| interface size | | 11 | 32 | 73 | 156 | 298 |
+
+Up to 16 ranks, evaluation and solve scale close to linearly. The halo,
+the reductions and the step sync stay around 0.5 s. At 30 ranks each rank
+has only about 2,400 unknowns, so the interface solve on rank 0 and the
+per-iteration latency take over; this size does not need more than 16 ranks.
+
+288,008 unknowns (16000 segments), Schur:
+
+| ranks | 1 | 2 | 4 | 8 | 16 | 30 |
+|---|---|---|---|---|---|---|
+| run, owner computes | 147.3 s | 120.0 s | 70.0 s | 42.2 s | 28.0 s | **23.3 s** (6.3x) |
+| run, before | 158.3 s | 132.6 s | 91.5 s | 68.7 s | 56.7 s | — |
+| rank 0: evaluation | | 43.9 s | 19.9 s | 9.5 s | 7.0 s | 5.2 s |
+| rank 0: linear solve | | 15.6 s | 8.3 s | 3.9 s | 3.3 s | 2.4 s |
+| rank 0: interface gather / broadcast | | 4.7 s | 4.8 s | 4.8 s | 1.6 s | 1.5 s |
+| rank 0: halo + reductions + step sync | | 1.7 s | 2.3 s | 2.5 s | 0.9 s | 1.1 s |
+| interface size | | 11 | 31 | 71 | 151 | 305 |
+
+At this size the split keeps paying off up to the 30-rank cap.
+
+Instantiate is not split yet: every rank runs it in full, slower with more
+ranks from memory contention. The cluster numbers above were measured with
+42 s at 72k and 379 s at 288k; three passes that grew with the square of the
+size are fixed since (laptop, serial: 72k 41.7 -> 25.8 s, 288k 390 -> 104 s,
+see `docs/performance_plan.md`).

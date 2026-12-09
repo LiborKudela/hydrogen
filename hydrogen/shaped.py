@@ -588,6 +588,16 @@ def remove_linear_block(model, store, eqs, var_symbols, allow_param_coeffs=False
     print(f"Linear-block: {len(cands)} candidate equation(s) (>=3 surviving vars)")
 
     state = {idx: eqs[idx] for idx in cands}
+    # candidate equations by the variables they contain, so a pivot visits
+    # only the equations it occurs in (scanning every candidate per pivot
+    # made this pass quadratic in the model size).  Entries may go stale
+    # (a substitution removed the symbol); the membership test below skips
+    # them.  Substitutions add the solution's symbols to the map.
+    occ = {}
+    for idx in cands:
+        for s in state[idx][1]:
+            if s in var_set:
+                occ.setdefault(s, set()).add(idx)
     subs = {}
     drop = set()
     removed = set()
@@ -624,12 +634,16 @@ def remove_linear_block(model, store, eqs, var_symbols, allow_param_coeffs=False
             subs[pp] = _mirror(store, sol, current_to_prev)
             removed.add(pp)
         psub = {pivot: sol}
-        for other in cands:
+        # ascending, the order of the former scan over `cands`
+        for other in sorted(occ.pop(pivot, ())):
             if other in drop or other == idx:
                 continue
             e = state[other]
             if pivot in e[1]:
-                state[other] = store.apply(e[0], e[1], psub)
+                state[other] = e = store.apply(e[0], e[1], psub)
+                for s in e[1]:
+                    if s in var_set:
+                        occ.setdefault(s, set()).add(other)
     if not subs:
         print("No linear-block pivots picked")
         return eqs, var_symbols, {}

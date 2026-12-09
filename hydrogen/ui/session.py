@@ -66,8 +66,13 @@ class SimulationSession:
     :meth:`shutdown` tears the host down (e.g. on app exit).
     """
 
-    def __init__(self):
+    def __init__(self, host_workers: int = 1, distribute_1d="auto"):
         self._service = None             # hd.HostService
+        # Host type: 1 = serial host process, > 1 = MPI host under mpirun with
+        # that many ranks; `distribute_1d` how an MPI host splits a pure 1-D
+        # model (see `hydrogen.service.host._apply_distribution`).
+        self._host_workers = max(1, int(host_workers))
+        self._distribute_1d = distribute_1d
         self._sysp = None                # hd.SystemProxy (the live model)
         # The proxy of a build that is currently compiling on the host.  It is
         # exposed (separately from `_sysp`, which is only set once the build
@@ -433,7 +438,10 @@ class SimulationSession:
             self._inflight = sysp
         try:
             log(f"instantiating model with {inst_kw} … (compiling DAE)", "status")
-            sysp.instantiate(**inst_kw)    # blocking; abort() kills the host -> raises
+            host_kw = dict(inst_kw)
+            if self._host_workers > 1:
+                host_kw["distribute_1d"] = self._distribute_1d
+            sysp.instantiate(**host_kw)    # blocking; abort() kills the host -> raises
 
             # Commit only if we weren't aborted/reset while compiling; otherwise
             # the host is gone and this proxy is dead, so discard it.
@@ -456,8 +464,37 @@ class SimulationSession:
 
     def _ensure_service(self, log: LogFn):
         if self._service is None:
-            log("starting hydrogen host …", "status")
-            self._service = hd.start_host(workers=1)
+            n = self._host_workers
+            log("starting hydrogen host …" if n == 1
+                else f"starting MPI hydrogen host ({n} ranks) …", "status")
+            self._service = hd.start_host(workers=n)
+
+    # --- host type ---------------------------------------------------------- #
+    @property
+    def host_workers(self) -> int:
+        return self._host_workers
+
+    @property
+    def distribute_1d(self):
+        return self._distribute_1d
+
+    def set_host_config(self, workers: int, distribute_1d="auto") -> bool:
+        """Change the host type.  A different rank count stops the running host
+        (its model and any run with it); the next build starts the new one.  A
+        different 1-D distribution mode only forces the next build to
+        re-instantiate.  Returns True when anything changed."""
+        workers = max(1, int(workers))
+        changed = False
+        if workers != self._host_workers:
+            self._host_workers = workers
+            self.shutdown()
+            changed = True
+        if distribute_1d != self._distribute_1d:
+            self._distribute_1d = distribute_1d
+            with self._lock:
+                self._sig = None             # rebuild on next ensure_built
+            changed = True
+        return changed
 
     # --- run --------------------------------------------------------------- #
     def start_run(self, init_kw: dict, run_kw: dict, log: LogFn):

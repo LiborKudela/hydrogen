@@ -169,8 +169,58 @@ def _lu_kernel():
             x[i] = y[pc[i]]
         return x
 
+    @_nb.njit(cache=True)
+    def lu_solve_t(Lp, Li, Lx, Up, Ui, Ux, pr, pc, b):
+        # A^T x = b with Pr A Pc = L U:  U^T L^T (Pr x) = Pc^T b
+        n = b.size
+        y = np.empty(n)
+        for i in range(n):
+            y[pc[i]] = b[i]
+        for j in range(n):                    # U^T: lower, column j of U = row j
+            s = y[j]
+            d = 0.0
+            for k in range(Up[j], Up[j + 1]):
+                i = Ui[k]
+                if i < j:
+                    s -= Ux[k] * y[i]
+                elif i == j:
+                    d = Ux[k]
+            y[j] = s / d
+        for j in range(n - 1, -1, -1):        # L^T: unit upper, column j of L = row j
+            s = y[j]
+            for k in range(Lp[j], Lp[j + 1]):
+                i = Li[k]
+                if i > j:
+                    s -= Lx[k] * y[i]
+            y[j] = s
+        x = np.empty(n)
+        for i in range(n):
+            x[i] = y[pr[i]]
+        return x
+
     _LU_KERNEL = lu_solve
+    _LU_KERNEL_T[0] = lu_solve_t
     return lu_solve
+
+
+_LU_KERNEL_T = [None]
+
+
+def lu_solver_t(lu):
+    """``solve(b) -> x`` of the *transposed* system ``A^T x = b`` for a
+    ``scipy.sparse.linalg.SuperLU`` factorisation of ``A`` (numba
+    substitution, else ``lu.solve(b, trans="T")``)."""
+    if _lu_kernel() is None or _LU_KERNEL_T[0] is None:
+        return lambda b: lu.solve(np.asarray(b, dtype=float), trans="T")
+    kern = _LU_KERNEL_T[0]
+    L, U = lu.L, lu.U
+    args = (L.indptr.astype(np.int64), L.indices.astype(np.int64), L.data,
+            U.indptr.astype(np.int64), U.indices.astype(np.int64), U.data,
+            lu.perm_r.astype(np.int64), lu.perm_c.astype(np.int64))
+
+    def solve(b):
+        return kern(*args, np.ascontiguousarray(b, dtype=float).reshape(-1))
+    return solve
 
 
 def lu_solver(lu):
