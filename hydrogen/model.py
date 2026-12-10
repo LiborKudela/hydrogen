@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import gc
 import itertools
 import math
@@ -426,6 +426,52 @@ def _sharing_pattern(model, names):
 
 def _free_of(eq):
     return set(eq[1]) if isinstance(eq, tuple) else eq.free_symbols
+
+
+def _dvar_rows(var, eq_cache, store):
+    """The closure rows of `DifferentialVariable` ``var``.  Inside
+    `instantiate` (``eq_cache`` set) the row is built once on placeholders and
+    renamed per variable -- one SymPy build instead of one per state."""
+    if (eq_cache is None
+            or type(var).declare_equations is not DifferentialVariable.declare_equations):
+        run = var.declare_equations()
+        return run if store is None else [store.shape(eq) for eq in run]
+    key = ("__dvar__", var.dt, var.sch_p0, var.sch_p1, var.sch_a, var.sch_b)
+    hit = eq_cache.get(key)
+    if hit is None:
+        from .shaped import CellTemplate      # picks up the active shape store
+        ph = sp.symbols("__dvar_x__ __dvar_xp__ __dvar_d__ __dvar_dp__", real=True)
+        eq = ph[0] - (var.sch_p0 * ph[1] + var.dt * var.sch_a * ph[2]
+                      + (var.sch_p1 + var.dt * var.sch_b) * ph[3])
+        hit = eq_cache[key] = (CellTemplate([eq]), ph)
+    tpl, ph = hit
+    der = var.der_variable
+    rows = tpl.rename({ph[0]: var.symbol, ph[1]: var.prev_symbol,
+                       ph[2]: der.symbol, ph[3]: der.prev_symbol})
+    return rows if store is None else [store.shape(r) for r in rows]
+
+
+class _LazyRawSubs:
+    """The raw-variable reconstruction expressions (substitution, or the
+    variable itself) of ``symbols``, built from ``subs`` on access."""
+
+    def __init__(self, subs, symbols):
+        self._subs = subs
+        self._syms = symbols
+
+    def __len__(self):
+        return len(self._syms)
+
+    def __bool__(self):
+        return bool(self._syms)
+
+    def __getitem__(self, i):
+        s = self._syms[i]
+        return self._subs.get(s, s)
+
+    def __iter__(self):
+        get = self._subs.get
+        return (get(s, s) for s in self._syms)
 
 
 def _injective(mapping):
@@ -1411,8 +1457,7 @@ class Model:
             if c.is_composite():
                 eqs.extend(c.collect_equations(store))
             elif isinstance(c, DifferentialVariable):
-                run = c.declare_equations()
-                eqs.extend(run if store is None else map(store.shape, run))
+                eqs.extend(_dvar_rows(c, eq_cache, store))
         return eqs
 
     def _validate_replayed_equations(self, replayed):
@@ -1611,6 +1656,9 @@ class Model:
         Derivative companions (`der_x`) are deliberately NOT included: the
         steppers tolerate an inlined derivative definition (see
         `_get_diff_state_indices`)."""
+        memo = getattr(self, "_diff_states_memo", None)
+        if memo is not None:
+            return memo
         states = set()
 
         def _walk(node):
@@ -2830,20 +2878,24 @@ class Model:
             # consistently, so structural template invariants hold while the
             # per-`xreplace` re-canonicalisation cost collapses.
             def _full():
-                with _cheap_minmax_simplification():
-                    return self._instantiate_impl(
-                        cse=cse,
-                        aditional_modules=aditional_modules,
-                        max_remove_trival_passes=max_remove_trival_passes,
-                        lambda_cache_dir=lambda_cache_dir,
-                        max_remove_duplicate_passes=max_remove_duplicate_passes,
-                        enable_blt=enable_blt,
-                        max_remove_linear_block_passes=max_remove_linear_block_passes,
-                        eliminate_output_only=eliminate_output_only,
-                        enable_var_scaling=enable_var_scaling,
-                        eliminate_param_linear=eliminate_param_linear,
-                        numba=numba,
-                    )
+                self._diff_states_memo = None
+                try:
+                    with _cheap_minmax_simplification():
+                        return self._instantiate_impl(
+                            cse=cse,
+                            aditional_modules=aditional_modules,
+                            max_remove_trival_passes=max_remove_trival_passes,
+                            lambda_cache_dir=lambda_cache_dir,
+                            max_remove_duplicate_passes=max_remove_duplicate_passes,
+                            enable_blt=enable_blt,
+                            max_remove_linear_block_passes=max_remove_linear_block_passes,
+                            eliminate_output_only=eliminate_output_only,
+                            enable_var_scaling=enable_var_scaling,
+                            eliminate_param_linear=eliminate_param_linear,
+                            numba=numba,
+                        )
+                finally:
+                    self._diff_states_memo = None
 
             # Under MPI only rank 0 does the symbolic work; the other ranks
             # rebuild the same evaluators from a plain-data image of the
@@ -2977,6 +3029,10 @@ class Model:
             ACTIVE_STORE.reset(_store_tok)
         _t_collect = time.time() - _t0
         _timings.append(("collect_equations", _t_collect, []))
+        # the reduction passes ask for the differential states several times;
+        # the tree does not change from here on (cleared when instantiate ends)
+        self._diff_states_memo = None
+        self._diff_states_memo = frozenset(self._differential_state_symbols())
         # Connections are now resolved (`connect()` ran inside the
         # `declare_equations` walk above), so port wiring state is final:
         # warn about any port that asked to be connected but wasn't.
@@ -3978,8 +4034,8 @@ class Model:
                 store, self.improve_subs, all_sym_to_state_idx)
             # hand downstream code plain SymPy: substitutions materialised
             # once, equations on demand
-            from .shaped import LazyEquations
-            self.improve_subs = {k: store.expr(*v) for k, v in self.improve_subs.items()}
+            from .shaped import LazyEquations, LazySubs
+            self.improve_subs = LazySubs(store, self.improve_subs)
             self.improved_equations = LazyEquations(store, self.improved_equations)
             self.all_raw_equations = None
         improved_index = {s: i for i, s in enumerate(self.improved_vars)}
@@ -3987,14 +4043,21 @@ class Model:
         passthrough_src = []
         sub_dst = []
         sub_exprs = []
+        subs_now = self.improve_subs
         for dst, var in enumerate(self.raw_vars_references):
-            sub = self.improve_subs.get(var.symbol)
-            if sub is None and var.symbol in improved_index:
+            has_sub = var.symbol in subs_now
+            if not has_sub and var.symbol in improved_index:
                 passthrough_dst.append(dst)
                 passthrough_src.append(improved_index[var.symbol])
             else:
                 sub_dst.append(dst)
-                sub_exprs.append(sub if sub is not None else var.symbol)
+                sub_exprs.append(var.symbol)
+        if isinstance(subs_now, Mapping) and not isinstance(subs_now, dict):
+            # shaped: the expressions are built only if the single-lambdify
+            # fallback asks for them (`_get_lambdified_raw_subs`)
+            sub_exprs = _LazyRawSubs(subs_now, sub_exprs)
+        else:
+            sub_exprs = [subs_now.get(x, x) for x in sub_exprs]
         self._raw_passthrough_dst = np.asarray(passthrough_dst, dtype=np.int64)
         self._raw_passthrough_src = np.asarray(passthrough_src, dtype=np.int64)
         self._raw_sub_dst = np.asarray(sub_dst, dtype=np.int64)
@@ -4466,7 +4529,8 @@ class Model:
         derived = None
         d = getattr(self, "_derived", None)
         if d is not None:
-            derived = (d[0], *self._function_source(d[2]))
+            derived = (d[0], *self._function_source(d[2]),
+                       d[3] if len(d) > 3 else None)
         init_values, init_params = self._initial_vectors()
         img["runtime"] = {
             "init_values": init_values, "init_params": init_params,
@@ -4549,10 +4613,16 @@ class Model:
             if bad:
                 raise ValueError(f"ParameterExpression {s}: depends on non-parameters "
                                  f"{sorted(str(b) for b in bad)}")
-        fn = lambdify_compat(base, sp.Matrix([exprs[p.symbol] for _, p in derived]),
+        # arguments: only the parameters the expressions read (a lambdify
+        # over the whole parameter block cost ~1.4 s at 72k unknowns, all of
+        # it printing the argument list); evaluated on ``pv[used]``
+        pos = {sym: i for i, sym in enumerate(base)}
+        used = sorted({pos[f] for e in exprs.values() for f in e.free_symbols})
+        fn = lambdify_compat([base[i] for i in used],
+                             sp.Matrix([exprs[p.symbol] for _, p in derived]),
                              modules=modules, cse=True, docstring_limit=-1)
         self._derived = (np.array([i for i, _ in derived], dtype=np.int64),
-                         [p for _, p in derived], fn)
+                         [p for _, p in derived], fn, np.asarray(used, dtype=np.int64))
         # the parameter block is filled at `initialise`; until then evaluate
         # from the parameters' own values (the block may still be zeros)
         base = 2 * self.n_v
@@ -4568,7 +4638,8 @@ class Model:
         d = getattr(self, "_derived", None)
         if d is None:
             return
-        slots, params, fn = d
+        slots, params, fn = d[:3]
+        used = d[3] if len(d) > 3 else None
         base = 2 * self.n_v
         pv = self.values[base:base + self.n_p]
         last = getattr(self, "_derived_base", None)
@@ -4579,7 +4650,8 @@ class Model:
         else:
             keep = np.ones(self.n_p, dtype=bool)
             keep[slots] = False
-        vals = np.asarray(fn(*pv), dtype=float).reshape(-1)
+        vals = np.asarray(fn(*(pv if used is None else pv[used])),
+                          dtype=float).reshape(-1)
         pv[slots] = vals
         for p, v in zip(params, vals):
             p.value = float(v)
@@ -5195,7 +5267,7 @@ class Model:
         """
         if self._lambdified_raw_subs is not None or len(self._raw_sub_exprs) == 0:
             return self._lambdified_raw_subs
-        sub_matrix = sp.Matrix(self._raw_sub_exprs)
+        sub_matrix = sp.Matrix(list(self._raw_sub_exprs))
         self._lambdified_raw_subs = lambdify_compat(
             self._raw_symbols_matrix, sub_matrix,
             modules=self._raw_modules, cse=self._raw_cse, docstring_limit=-1,

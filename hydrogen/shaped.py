@@ -26,6 +26,7 @@ with ``HYDROGEN_SHAPED=0``).
 from __future__ import annotations
 
 import contextvars
+from collections.abc import Mapping
 
 import sympy as sp
 
@@ -262,6 +263,38 @@ class ShapeStore:
         return res
 
 
+class LazySubs(Mapping):
+    """``symbol -> SymPy expression`` view of shaped substitutions
+    (``symbol -> (sid, symbols)``): each expression is materialised on first
+    access.  Holds only the shape templates (not the whole store), so the
+    store's caches can be released after instantiate."""
+
+    def __init__(self, store, shaped):
+        self._d = dict(shaped)
+        self._T = store.T
+
+    def __getitem__(self, k):
+        v = self._d[k]
+        if type(v) is tuple:
+            sid, tup = v
+            T = self._T[sid]
+            v = T.xreplace({ph(i): s for i, s in enumerate(tup)}) if tup else T
+            self._d[k] = v
+        return v
+
+    def __iter__(self):
+        return iter(self._d)
+
+    def __len__(self):
+        return len(self._d)
+
+    def __contains__(self, k):
+        return k in self._d
+
+    def __reduce__(self):
+        return (dict, (dict(self.items()),))
+
+
 class LazyEquations:
     """Read-only sequence view that materialises instances on access."""
 
@@ -459,6 +492,100 @@ def _dup_signature(store, sid, k, ranks, split):
     return res
 
 
+def _dup_candidates(store, eqs, eligible):
+    """``{equation index: [(pivot symbol, signature), ...]}`` for
+    `remove_duplicates`, pivots in slot order.  A pivot is an eligible symbol
+    whose equation shares its other symbols with at least one more
+    (equation, eligible symbol) pair and whose shape splits linearly in it;
+    the signature is the sign-canonical ``(coeff, rest)`` over the other
+    symbols ranked by name, plus those symbols (as integer ids) in name order.
+
+    Computed per shape with arrays: symbols are numbered, the "other
+    symbols" set of a pair is keyed by a 64-bit hash sum (a collision can
+    only add a candidate; candidates still match on their exact signature),
+    and name ranks come from one global sort."""
+    import numpy as np
+    sym_id = {}
+    syms = []
+    groups = {}
+    for idx, (sid, tup) in enumerate(eqs):
+        ids = []
+        for x in tup:
+            i = sym_id.get(x)
+            if i is None:
+                i = sym_id[x] = len(syms)
+                syms.append(x)
+            ids.append(i)
+        g = groups.get(sid)
+        if g is None:
+            g = groups[sid] = ([], [])
+        g[0].append(idx)
+        g[1].append(ids)
+    if not syms:
+        return {}
+    n_sym = len(syms)
+    elig = np.fromiter((x in eligible for x in syms), dtype=bool, count=n_sym)
+    rnd = np.random.default_rng(0x5EED).integers(
+        0, np.iinfo(np.uint64).max, size=n_sym, dtype=np.uint64, endpoint=True)
+    nrank = np.empty(n_sym, dtype=np.int64)
+    nrank[sorted(range(n_sym), key=lambda i: syms[i].name)] = np.arange(n_sym)
+
+    mats = {}
+    all_keys = []
+    for sid, (rows, ids) in groups.items():
+        n = store.n[sid]
+        if n == 0:
+            continue
+        M = np.asarray(ids, dtype=np.int64).reshape(len(rows), n)
+        H = rnd[M]
+        with np.errstate(over="ignore"):
+            K = H.sum(axis=1, dtype=np.uint64)[:, None] - H
+        E = elig[M]
+        mats[sid] = (np.asarray(rows, dtype=np.int64), M, K, E)
+        all_keys.append(K[E])
+    if not all_keys:
+        return {}
+    uk, uc = np.unique(np.concatenate(all_keys), return_counts=True)
+
+    out = {}
+    for sid, (rows, M, K, E) in mats.items():
+        n = M.shape[1]
+        for k in range(n):
+            sel = E[:, k]
+            if not sel.any():
+                continue
+            kk = K[sel, k]
+            pos = np.searchsorted(uk, kk)
+            sel_idx = np.flatnonzero(sel)[uc[np.minimum(pos, uk.size - 1)] >= 2]
+            if sel_idx.size == 0:
+                continue
+            sp_ = _split(store, sid, k)
+            if sp_ is None:
+                continue
+            others = np.array([j for j in range(n) if j != k], dtype=np.int64)
+            Mk = M[sel_idx]
+            if others.size:
+                order = np.argsort(nrank[Mk[:, others]], axis=1, kind="stable")
+                inv = np.argsort(order, axis=1, kind="stable")
+                urank, which = np.unique(inv, axis=0, return_inverse=True)
+                which = which.reshape(-1)
+                dsigs = [_dup_signature(store, sid, k, tuple(r.tolist()), sp_)
+                         for r in urank]
+                sorted_ids = np.take_along_axis(Mk[:, others], order, axis=1).tolist()
+            else:
+                which = np.zeros(sel_idx.size, dtype=np.int64)
+                dsigs = [_dup_signature(store, sid, k, (), sp_)]
+                sorted_ids = [[] for _ in range(sel_idx.size)]
+            pivots = Mk[:, k].tolist()
+            for r, eq_i in enumerate(rows[sel_idx].tolist()):
+                lst = out.get(eq_i)
+                if lst is None:
+                    lst = out[eq_i] = []
+                lst.append((syms[pivots[r]],
+                            (dsigs[which[r]], tuple(sorted_ids[r]))))
+    return out
+
+
 def remove_duplicates(model, store, eqs, var_symbols):
     raw_var_set = set(model.raw_var_symbols)
     var_set = set(var_symbols)
@@ -469,36 +596,11 @@ def remove_duplicates(model, store, eqs, var_symbols):
     drop = set()
     removed = set()
     eligible = raw_var_set & var_set
-    bucket = {}
-    for _, tup in eqs:
-        fs = frozenset(tup)
-        for s in tup:
-            if s in eligible:
-                kk = fs - {s}
-                bucket[kk] = bucket.get(kk, 0) + 1
-
-    def decompose(sid, tup):
-        out = []
-        fs = frozenset(tup)
-        for k, s in enumerate(tup):
-            if s not in raw_var_set or s not in var_set or s in removed:
-                continue
-            if bucket.get(fs - {s}, 0) < 2:
-                continue
-            sp_ = _split(store, sid, k)
-            if sp_ is None:
-                continue
-            others = [j for j in range(len(tup)) if j != k]
-            order = sorted(others, key=lambda j: tup[j].name)
-            rank = {j: r for r, j in enumerate(order)}
-            sig = (_dup_signature(store, sid, k, tuple(rank[j] for j in others), sp_),
-                   tuple(tup[j] for j in order))
-            out.append((s, sig))
-        return out
 
     print("Identifying duplicate equations (structural, shaped)")
-    for idx, (sid, tup) in enumerate(eqs):
-        cands = decompose(sid, tup)
+    cands_of = _dup_candidates(store, eqs, eligible)
+    for idx in sorted(cands_of):
+        cands = [(var, sig) for var, sig in cands_of[idx] if var not in removed]
         if not cands:
             continue
         matched = False

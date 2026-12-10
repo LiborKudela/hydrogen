@@ -1679,9 +1679,34 @@ class SegmentedChannel(Model):
         rhs[0] = 1.0
         return np.linalg.solve(V, rhs)
 
-    def _face_h_recon(self, j, hc):
+    def _face_h_cells(self, j):
+        """``(cells, key)`` of the reconstruction at face ``j``: the cells it
+        reads (ascending) and its stencil relative to the face -- the kept
+        cell offsets of each direction (or the first-order fallback cell).
+        Faces with the same key have the same reconstruction up to renaming."""
+        N = self.N
+        n_up, n_down = self._n_up, self._n_down
+        cells = set()
+        key = []
+        for forward in (True, False):
+            if forward:
+                offs = [j - 1 - k for k in range(n_up)] + [j + k for k in range(n_down)]
+            else:
+                offs = [j + k for k in range(n_up)] + [j - 1 - k for k in range(n_down)]
+            keep = [o for o in offs if 0 <= o <= N - 1]
+            if keep:
+                key.append(tuple(o - j for o in keep))
+            else:
+                keep = [min(max(j - 1, 0), N - 1)]
+                key.append(("nearest", keep[0] - j))
+            cells.update(keep)
+        return sorted(cells), tuple(key)
+
+    def _face_h_recon(self, j, hc, M_j=None):
         """Sign-aware reconstructed enthalpy at interior/outlet face ``j`` from
-        the cell-centre enthalpies ``hc`` (a list of cell symbols, ``len == N``).
+        the cell-centre enthalpies ``hc`` (a list of cell symbols, ``len == N``;
+        only the entries `_face_h_cells` names are read).  ``M_j``: the face
+        mass flow symbol (default: this face's ``M_j``).
 
         Face ``j`` sits between cell ``j-1`` (left) and cell ``j`` (right).  The
         upwind side is chosen by the sign of the face mass flow ``M_j`` via a
@@ -1713,7 +1738,8 @@ class SegmentedChannel(Model):
 
         h_fwd = one_sided(True)
         h_bwd = one_sided(False)
-        M_j = self[f'M_{j}'].symbol
+        if M_j is None:
+            M_j = self[f'M_{j}'].symbol
         theta = (1 + M_j / sp.sqrt(M_j ** 2 + 1e-12)) / 2  # ~1 forward, ~0 reverse
         return theta * h_fwd + (1 - theta) * h_bwd
 
@@ -2266,17 +2292,19 @@ class SegmentedChannel(Model):
         kappa_eff = rho_f * cp * D_eff
         return Fd + count * A * kappa_eff * (Tc_R - Tc_L) / L_seg
 
-    def _primitive_mom_interior_real_syms(self, j, z):
-        """Leaf symbols for interior face momentum ``j`` (1 <= j < N)."""
+    def _primitive_mom_interior_real_syms(self, j, z, midpoints=True):
+        """Leaf symbols for interior face momentum ``j`` (1 <= j < N);
+        ``midpoints=False`` leaves out the cell-centre heights ``zL``/``zR``."""
         d = {
             'w': self[f'w_{j}'].symbol,
             'rho': self[f'rho_{j}'].symbol,
             'mu': self[f'mu_{j}'].symbol,
             'pL': self[f'pc_{j - 1}'].symbol,
             'pR': self[f'pc_{j}'].symbol,
-            'zL': (z[j - 1] + z[j]) / 2,
-            'zR': (z[j] + z[j + 1]) / 2,
         }
+        if midpoints:
+            d['zL'] = (z[j - 1] + z[j]) / 2
+            d['zR'] = (z[j] + z[j + 1]) / 2
         if self._face_inertia:
             d['der_w'] = self[f'der_w_{j}'].symbol
             if self.unsteady_friction:
@@ -2519,14 +2547,41 @@ class SegmentedChannel(Model):
             return (z[i] + z[i + 1]) / 2
 
         # Face enthalpy reconstruction (interior + outlet); `h_0` stays the free
-        # inlet port input.
+        # inlet port input.  Faces with the same stencil (cell offsets relative
+        # to the face; they differ only near the channel ends) share one
+        # template, renamed per face.
+        recon_tpl = {}
         for j in range(1, N + 1):
-            eqs.append(self[f'h_{j}'].symbol - self._face_h_recon(j, hc))
+            h_j = self[f'h_{j}'].symbol
+            M_j = self[f'M_{j}'].symbol
+            if N == 1:
+                eqs.append(h_j - self._face_h_recon(j, hc))
+                continue
+            offs, key = self._face_h_cells(j)
+            tpl = recon_tpl.get(key)
+            if tpl is None:
+                ref_cells = {o: sp.Symbol(f'__recon_hc_{o - j}__', real=True)
+                             for o in offs}
+                ref_h = sp.Symbol('__recon_h__', real=True)
+                ref_M = sp.Symbol('__recon_M__', real=True)
+                local = [ref_cells.get(i) for i in range(N)]
+                expr = ref_h - self._face_h_recon(j, local, M_j=ref_M)
+                tpl = recon_tpl[key] = (CellTemplate([expr]), ref_h, ref_M,
+                                        [ref_cells[o] for o in offs])
+            ctpl, ref_h, ref_M, ref_list = tpl
+            mapping = {ref_h: h_j, ref_M: M_j}
+            for o, r in zip(offs, ref_list):
+                mapping[r] = hc[o]
+            eqs.extend(ctpl.rename(mapping))
 
         # Interior face pressure = mean of the two adjacent cell pressures.
         # (`p_0` / `p_N` are the inlet / outlet port pressures.)
-        for j in range(1, N):
-            eqs.append(self[f'p_{j}'].symbol - (pc[j - 1] + pc[j]) / 2)
+        if N > 1:
+            pf = [sp.Symbol(f'__pface_{k}__', real=True) for k in range(3)]
+            p_tpl = CellTemplate([pf[0] - (pf[1] + pf[2]) / 2])
+            for j in range(1, N):
+                eqs.extend(p_tpl.rename({pf[0]: self[f'p_{j}'].symbol,
+                                         pf[1]: pc[j - 1], pf[2]: pc[j]}))
 
         # Axial diffusion fluxes: compact cell-temperature Laplacian (ends
         # insulated).
@@ -2631,13 +2686,22 @@ class SegmentedChannel(Model):
                     L_mom=L_seg, Dh=face_Dh[j], c_ref=c_ref, j=j, N=N, **real))
         elif N > 1:
             # One template, rename leaves per face.
+            # The cell-centre heights enter as (z_a + z_b)/2, (z_b + z_c)/2 of
+            # three face-height placeholders, so each face renames symbols
+            # only (no per-face SymPy midpoint).
             mom_ref = self._primitive_mom_interior_placeholder_syms()
+            zph = [sp.Symbol(f'__prim_mom_z{k}__', real=True) for k in range(3)]
+            mom_kw = {k: v for k, v in mom_ref.items() if k not in ('zL', 'zR')}
             mom_tpl = CellTemplate([self._primitive_mom_residual(
-                L_mom=L_seg, Dh=Dh, c_ref=c_ref, **mom_ref)])
+                L_mom=L_seg, Dh=Dh, c_ref=c_ref, zL=(zph[0] + zph[1]) / 2,
+                zR=(zph[1] + zph[2]) / 2, **mom_kw)])
             for j in range(1, N):
-                real = self._primitive_mom_interior_real_syms(j, z)
-                mapping = {ph: real[k] for k, ph in mom_ref.items()
+                real = self._primitive_mom_interior_real_syms(j, z, midpoints=False)
+                mapping = {ph: real[k] for k, ph in mom_kw.items()
                            if real.get(k) is not None}
+                mapping[zph[0]] = z[j - 1]
+                mapping[zph[1]] = z[j]
+                mapping[zph[2]] = z[j + 1]
                 eqs.extend(mom_tpl.rename(mapping))
 
         return eqs
@@ -2664,23 +2728,34 @@ class SegmentedChannel(Model):
         eqs = []
 
         # --- per-face closures (ONE set per shared face) --------------------
-        for j in range(N + 1):
-            p = self[f'p_{j}'].symbol
-            h = self[f'h_{j}'].symbol
-            M = self[f'M_{j}'].symbol
-            w = self[f'w_{j}'].symbol
-            T = self[f'T_{j}'].symbol
-            rho = self[f'rho_{j}'].symbol
-            mu = self[f'mu_{j}'].symbol
-            k = self[f'k_{j}'].symbol
+        # Built once on placeholders and renamed per face (N > 1): building
+        # the property calls per face was a large part of `collect_equations`
+        # for long pipes.
+        face_keys = ('p', 'h', 'M', 'w', 'T', 'rho', 'mu', 'k')
+
+        def face_closures(p, h, M, w, T, rho, mu, k, A_j):
             # Face EoS lookups get the same (cavitation-only) smooth pressure
             # floor as the cells (`_p_eos_cav`; identity otherwise).
             pe = self._p_eos_cav(p)
-            eqs.append(M - count * rho * A_face[j] * w)
-            eqs.append(T - T_ph(pe, h))
-            eqs.append(rho - rho_ph(pe, h))
-            eqs.append(mu - mu_ph(pe, h))
-            eqs.append(k - k_ph(pe, h))
+            return [M - count * rho * A_j * w,
+                    T - T_ph(pe, h),
+                    rho - rho_ph(pe, h),
+                    mu - mu_ph(pe, h),
+                    k - k_ph(pe, h)]
+
+        if N > 1:
+            face_ref = {f: sp.Symbol(f'__face_{f}__', real=True) for f in face_keys}
+            face_ref['A_j'] = sp.Symbol('__face_A__', real=True)
+            face_tpl = CellTemplate(face_closures(**face_ref))
+            for j in range(N + 1):
+                mapping = {face_ref[f]: self[f'{f}_{j}'].symbol for f in face_keys}
+                mapping[face_ref['A_j']] = A_face[j]
+                eqs.extend(face_tpl.rename(mapping))
+        else:
+            for j in range(N + 1):
+                eqs.extend(face_closures(
+                    **{f: self[f'{f}_{j}'].symbol for f in face_keys},
+                    A_j=A_face[j]))
 
         # Boundary into-me flows (inlet/outlet port channels).
         eqs.append(self['m_dot_in'].symbol - self['M_0'].symbol)

@@ -253,7 +253,12 @@ from memory contention). Since then:
   `docs/performance_plan.md`);
 * rank 0 instantiates alone, so instantiate on any number of ranks costs a
   serial instantiate (see Memory for the 2026-12-10 cluster sweep: run
-  times unchanged, instantiate 117 s instead of 696 s at 288k on 30 ranks).
+  times unchanged, instantiate 117 s instead of 696 s at 288k on 30 ranks);
+* `collect_equations` builds the channel's per-face rows and the
+  differential-variable rows once and renames them, and the duplicate pass,
+  raw substitutions and derived parameters no longer work per instance
+  (laptop, serial: 288k 102 -> 41.5 s, 72k 26.9 -> 10.8 s; see
+  `docs/performance_plan.md`).
 
 ## Memory per rank
 

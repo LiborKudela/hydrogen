@@ -118,10 +118,13 @@ class ModelRuntime(Model):
         self._event_times = list(rt["events"])
         self._derived = None
         if rt["derived"] is not None:
-            slots, name, src = rt["derived"]
+            slots, name, src = rt["derived"][:3]
+            used = rt["derived"][3] if len(rt["derived"]) > 3 else None
             fn = self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
             self._derived = (np.asarray(slots, dtype=np.int64),
                              [types.SimpleNamespace(value=0.0) for _ in slots], fn)
+            if used is not None:
+                self._derived += (np.asarray(used, dtype=np.int64),)
         self._update_derived_params()
         _release_heap()
 
