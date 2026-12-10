@@ -49,6 +49,7 @@ import numpy as np
 
 from ..model import Model, match_name_index, match_name_indices
 from .protocol import ProtocolError, recv_msg, send_msg
+from ..runtime import quiet_bcast as _quiet_bcast
 
 # --- optional MPI ----------------------------------------------------------
 try:  # pragma: no cover - exercised only under mpirun
@@ -780,7 +781,9 @@ class _Engine:
                                   lambda: rt.model):
             if lean:
                 from ..runtime import lead_instantiate
-                lead_instantiate(rt.model, _COMM, **opts)
+                # split models: the other ranks get only their own rows
+                lead_instantiate(rt.model, _COMM, own_rows=lambda m: (
+                    _distribution_solver(m, dist) is not None), **opts)
             else:
                 rt.model.instantiate(comm=_instantiate_comm(dist), **opts)
             _apply_distribution(rt.model, dist)
@@ -1400,11 +1403,11 @@ class _Engine:
 
     def _broadcast(self, op):
         if _COMM is not None and _SIZE > 1:
-            _COMM.bcast(op, root=0)
+            _quiet_bcast(_COMM, op)
 
     def _broadcast_control(self, go: bool) -> bool:
         if _COMM is not None and _SIZE > 1:
-            return bool(_COMM.bcast({"op": "run_step", "go": go}, root=0)["go"])
+            return bool(_quiet_bcast(_COMM, {"op": "run_step", "go": go})["go"])
         return go
 
 
@@ -1418,6 +1421,23 @@ class _Engine:
 DIST_1D_MIN_NV = 5000
 
 
+def _external_blocks(model):
+    from ..model import _find_external_blocks
+    return _find_external_blocks(model)
+
+
+def _distribution_solver(model, mode="auto"):
+    """The linear solver `_apply_distribution` splits the instantiated
+    ``model`` with, or None when it stays whole on every rank."""
+    if _SIZE <= 1 or mode in (False, None, "off"):
+        return None
+    if any(True for _ in _external_blocks(model)):
+        return None
+    if mode == "auto" and int(getattr(model, "n_v", 0)) < DIST_1D_MIN_NV:
+        return None
+    return mode if mode in ("schur", "root") else "schur"
+
+
 def _apply_distribution(model, mode="auto"):
     """Under an MPI host (all ranks, right after `instantiate`): split the
     Newton step of a pure 1-D model over the ranks (`Model.distribute`).
@@ -1428,19 +1448,16 @@ def _apply_distribution(model, mode="auto"):
     the full system).  Models with a FEM block are left alone: their
     monolithic coupler distributes the 1-D rows itself (``distribute_1d`` of
     the FEM block)."""
-    if _SIZE <= 1 or mode in (False, None, "off"):
-        return
-    from ..model import _find_external_blocks
-    if any(True for _ in _find_external_blocks(model)):
-        return
-    n_v = int(getattr(model, "n_v", 0))
-    if mode == "auto" and n_v < DIST_1D_MIN_NV:
-        if _RANK == 0:
+    solver = _distribution_solver(model, mode)
+    if solver is None:
+        n_v = int(getattr(model, "n_v", 0))
+        if (_SIZE > 1 and mode == "auto" and n_v < DIST_1D_MIN_NV and _RANK == 0
+                and not any(True for _ in _external_blocks(model))):
             logging.getLogger("hydrogen").info(
                 "1-D model with %d unknowns: not distributed (auto threshold %d); "
                 "every rank solves the full system", n_v, DIST_1D_MIN_NV)
         return
-    solver = mode if mode in ("schur", "root") else "schur"
+    n_v = int(getattr(model, "n_v", 0))
     model.distribute(_COMM, solver=solver)
     if _RANK == 0:
         logging.getLogger("hydrogen").info(
@@ -1550,7 +1567,7 @@ def _follower_run(systems, start):
     alive = True
     try:
         while True:
-            op = _COMM.bcast(None, root=0)
+            op = _quiet_bcast(_COMM)
             if op.get("op") == "run_step":
                 if not op.get("go"):
                     return True
@@ -1578,7 +1595,7 @@ def _run_follower():  # pragma: no cover - requires mpirun -n >1
     lock step is what keeps the ranks' solves matched."""
     systems = {}
     while True:
-        op = _COMM.bcast(None, root=0)
+        op = _quiet_bcast(_COMM)
         if not _follower_op(op, systems):
             return
 
@@ -1615,7 +1632,7 @@ def _serve_lead(host: str, port: int):
     finally:
         # Tell followers to exit if the client vanished without a clean shutdown.
         if _COMM is not None and _SIZE > 1 and not engine.should_shutdown:
-            _COMM.bcast({"op": "shutdown"}, root=0)
+            _quiet_bcast(_COMM, {"op": "shutdown"})
         bus.close()
         try:
             conn.close()

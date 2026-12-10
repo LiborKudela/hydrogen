@@ -137,9 +137,11 @@ def test_mpi_distribute_before_initialise():
 
 def test_mpi_lean_ranks_match_serial():
     """`instantiate_distributed`: rank 0 instantiates, the other ranks run a
-    `ModelRuntime` with no component tree and no model symbols.  The run --
-    distributed after or before `initialise`, with the `Step` input and a
-    live parameter change by slot -- matches serial."""
+    `ModelRuntime` with no component tree and no model symbols -- split
+    before `initialise`, also without the whole-system index arrays (each
+    holds its own rows' part only).  The run -- distributed after or before
+    `initialise`, with the `Step` input and a live parameter change by slot
+    -- matches serial."""
     pytest.importorskip("mpi4py")
     configs = ["lean:schur", "leanearly:schur", "leanparam:schur"]
     ser = _run(1, "adaptive:schur", "leanparam:schur")
@@ -152,8 +154,10 @@ def test_mpi_lean_ranks_match_serial():
         np.testing.assert_allclose(got["T"], ref["T"], rtol=0, atol=1e-9, err_msg=c)
         lead, *others = got["kinds"]
         assert lead[0] != "ModelRuntime" and lead[1] > 100, lead
-        for kind, n_models, n_symbols in others:
+        assert not lead[3]                     # rank 0 keeps the whole plan
+        for kind, n_models, n_symbols, own_rows in others:
             assert kind == "ModelRuntime"
+            assert own_rows == (c != "lean:schur"), c
             # one tree node: the shipped copy of the Step behind the input
             assert n_models <= 1, n_models
             assert n_symbols < lead[2] // 10, (n_symbols, lead[2])

@@ -194,27 +194,32 @@ class Distributed1DNewton:
         self.root, self.comm, self.solver = root, comm, solver
         n = root.n_v
         self.n = n
-        rows = np.asarray(root._jac_sparse_rows, dtype=np.int64)
-        cols = np.asarray(root._jac_sparse_cols, dtype=np.int64)
         t0 = time.perf_counter()
-        w = _row_weights(root, comm)
-        shares = None
-        if solver == "root" and comm.size > 1:
-            shares = self._root_shares(rows, cols, w)
+        # Rank 0 holds the whole plan: it times the rows, partitions, and
+        # builds every rank's evaluation plan.  Each rank receives only its
+        # own part (its rows' plan, value slots and Jacobian entries), so the
+        # other ranks need no global index array (`ModelRuntime` without one).
+        part = self._make_parts() if comm.rank == 0 else None
+        part = comm.scatter(part, root=0)
+        shares = part.pop("shares")
         self._shares = shares
-        (self._eqpos, self._varpos, self._lo, self._hi,
-         self._counts) = partition_rows(rows, cols, n, comm.size, comm.rank,
-                                        weights=w, shares=shares)
+        self.stats_solve_estimate = part.pop("solve_estimate")
+        self._eqpos, self._varpos = part.pop("eqpos"), part.pop("varpos")
+        self._counts = part.pop("counts")
+        starts = np.concatenate([[0], np.cumsum(self._counts)])
+        self._lo, self._hi = int(starts[comm.rank]), int(starts[comm.rank + 1])
         own = (self._eqpos >= self._lo) & (self._eqpos < self._hi)
         self._own_eqs = np.flatnonzero(own)
-        self._own_nnz = np.flatnonzero(own[rows])
+        self._jrows, self._jcols = part.pop("jrows"), part.pop("jcols")
+        self._own_nnz_count = int(self._jrows.size)
         nl = self._hi - self._lo
         self._nl = nl
-        self._row_eval = root.make_row_evaluator(self._own_eqs, local=True)
-        self._res_eval = root.make_row_evaluator(self._own_eqs, residual_only=True,
-                                                 local=True)
-        self._probe_eval = root.make_row_evaluator(self._own_eqs, residual_only=True,
-                                                   numpy_only=True, local=True)
+        slots = part.pop("slots")
+        self._row_eval = root.make_row_evaluator(None, plan=part)
+        self._res_eval = root.make_row_evaluator(None, residual_only=True, plan=part)
+        self._probe_eval = root.make_row_evaluator(None, residual_only=True,
+                                                   numpy_only=True, plan=part)
+        del part
         # owned variables (the unknowns of this rank's positions); `_pos_var`
         # maps a position to its variable
         self._pos_var = np.empty(n, dtype=np.int64)
@@ -230,7 +235,7 @@ class Distributed1DNewton:
             mlo, mhi = self._own_mask[ilo], self._own_mask[ihi]
             self.own_bounds = (ilo[mlo], lo_b[mlo], ihi[mhi], hi_b[mhi])
         self._full_buf = np.empty(n)
-        self._setup_halo()
+        self._setup_halo(slots)
         root.delta_values[:] = 0.0          # only own entries are written
         # extendable property tables: each rank probes its own rows, so the
         # growth must be collective (`TabulatedMedium.grow_to` reduces the
@@ -245,20 +250,40 @@ class Distributed1DNewton:
                       "t_halo": 0.0, "t_reduce": 0.0, "t_sync": 0.0,
                       "t_setup": 0.0, "rows_local": nl, "halo": int(self._recv_idx.size),
                       "factorisations": 0, "reuses": 0,
-                      "solve_estimate": getattr(self, "stats_solve_estimate", 0.0),
+                      "solve_estimate": self.stats_solve_estimate,
                       "rank0_share": (float(shares[0]) if shares is not None
                                       else 1.0 / comm.size)}
-        self._jac_pattern = (rows, cols)
         self._root_active = False       # kept factorisation is the rank-0 LU
         self._schur_singular = False
         # positions moved onto Γ because their interior piece was (near)
         # singular; Γ only grows, so a split that worked keeps working
         self._extra_g = np.zeros(0, dtype=np.int64)
         if solver == "root":
-            self._setup_root(rows, cols)
+            self._setup_root()
         else:
-            self._setup_schur(rows, cols)
+            self._setup_schur()
         self.stats["t_setup"] = time.perf_counter() - t0
+
+    def _make_parts(self):
+        """Rank 0: row weights, partition and every rank's part (see
+        `__init__`); one dict per rank for ``comm.scatter``."""
+        root, comm, n = self.root, self.comm, self.n
+        if getattr(root, "_jac_sparse_rows", None) is None:
+            raise RuntimeError("rank 0 needs the full model to distribute")
+        rows = np.asarray(root._jac_sparse_rows, dtype=np.int64)
+        cols = np.asarray(root._jac_sparse_cols, dtype=np.int64)
+        w = _row_weights(root)
+        shares, S = None, 0.0
+        if self.solver == "root" and comm.size > 1:
+            shares, S = self._root_shares(rows, cols, w)
+        eqpos, varpos, _lo, _hi, counts = partition_rows(
+            rows, cols, n, comm.size, 0, weights=w, shares=shares)
+        owner = np.searchsorted(np.cumsum(counts), eqpos, side="right")
+        parts = root.row_plans(owner, comm.size)
+        for p in parts:
+            p.update(eqpos=eqpos, varpos=varpos, counts=counts, shares=shares,
+                     solve_estimate=S)
+        return parts
 
     # -- set-up ---------------------------------------------------------------
     def _csc_pattern(self, rows, cols):
@@ -279,56 +304,60 @@ class Distributed1DNewton:
         ``S`` is measured (one factorisation and one solve of the Jacobian at
         the current state; adaptive policy: a factorisation every ~20
         iterations) and every rank gets ``(W + S) / P`` of work, rank 0's
-        evaluation share being what is left after ``S`` (possibly none)."""
+        evaluation share being what is left after ``S`` (possibly none).
+        Rank 0 only; returns ``(shares, S)``."""
         comm, root = self.comm, self.root
         S = 0.0
-        if comm.rank == 0:
-            from .numerics import equilibrated_splu
-            try:
-                ev = root.make_row_evaluator(np.arange(self.n))
-                with np.errstate(all="ignore"):
-                    r, jv = ev(np.asarray(root.values, dtype=float))
-                perm, indices, indptr = self._csc_pattern(rows, cols)
-                A = sps.csc_matrix((jv[perm], indices, indptr), shape=(self.n, self.n))
-                t = time.perf_counter()
-                solve = equilibrated_splu(A)
-                t_fact = time.perf_counter() - t
-                solve(r)
-                t = time.perf_counter()
-                solve(r)
-                t_solve = time.perf_counter() - t
-                adaptive = root.jacobian_policy == "adaptive"
-                S = t_solve + (0.05 * t_fact if adaptive else t_fact)
-                if not np.isfinite(S):
-                    S = 0.0
-            except Exception:                    # noqa: BLE001 - estimate only
+        from .numerics import equilibrated_splu
+        try:
+            ev = root.make_row_evaluator(np.arange(self.n))
+            with np.errstate(all="ignore"):
+                r, jv = ev(np.asarray(root.values, dtype=float))
+            perm, indices, indptr = self._csc_pattern(rows, cols)
+            A = sps.csc_matrix((jv[perm], indices, indptr), shape=(self.n, self.n))
+            t = time.perf_counter()
+            solve = equilibrated_splu(A)
+            t_fact = time.perf_counter() - t
+            solve(r)
+            t = time.perf_counter()
+            solve(r)
+            t_solve = time.perf_counter() - t
+            adaptive = root.jacobian_policy == "adaptive"
+            S = t_solve + (0.05 * t_fact if adaptive else t_fact)
+            if not np.isfinite(S):
                 S = 0.0
-        S = comm.bcast(S, root=0)
+        except Exception:                        # noqa: BLE001 - estimate only
+            S = 0.0
         P = comm.size
         W = float(np.sum(w))
         L = (W + S) / P
         w0 = max(0.0, L - S)
         shares = np.full(P, (W - w0) / (P - 1))
         shares[0] = w0
-        self.stats_solve_estimate = S
-        return shares / shares.sum()
+        return shares / shares.sum(), S
 
-    def _setup_root(self, rows, cols):
+    def _setup_root(self):
+        """Gather layout of the rank-0 solve; the global Jacobian pattern is
+        needed (and held) on rank 0 only."""
         n = self.n
-        owner = np.searchsorted(np.cumsum(self._counts), self._eqpos, side="right")
-        # gather order: rank by rank, each rank's own rows / entries ascending
-        self._eq_gather = np.argsort(owner, kind="stable")
-        nnz_owner = owner[rows]
-        self._nnz_gather = np.argsort(nnz_owner, kind="stable")
-        self._nnz_counts = np.bincount(nnz_owner, minlength=self.comm.size)
         self._delta = np.empty(n)
+        self._root_ready = True
         if self.comm.rank == 0:
+            root = self.root
+            rows = np.asarray(root._jac_sparse_rows, dtype=np.int64)
+            cols = np.asarray(root._jac_sparse_cols, dtype=np.int64)
+            owner = np.searchsorted(np.cumsum(self._counts), self._eqpos, side="right")
+            # gather order: rank by rank, each rank's own rows / entries ascending
+            self._eq_gather = np.argsort(owner, kind="stable")
+            nnz_owner = owner[rows]
+            self._nnz_gather = np.argsort(nnz_owner, kind="stable")
+            self._nnz_counts = np.bincount(nnz_owner, minlength=self.comm.size)
             self._csc = self._csc_pattern(rows, cols)
             self._r_full = np.empty(n)
             self._jv_full = np.empty(rows.size)
         self._root_lu = None
 
-    def _setup_halo(self):
+    def _setup_halo(self, slots):
         """Halo of this rank: the variables its rows read (current or
         previous value) that another rank owns, plus the partner of every
         own differential state / derivative pair (the step controller's
@@ -336,7 +365,7 @@ class Distributed1DNewton:
         needs (`_halo_exchange`); lists are built once here."""
         from mpi4py import MPI
         root, comm, n = self.root, self.comm, self.n
-        idx = root.row_value_indices(self._own_eqs)
+        idx = np.asarray(slots, dtype=np.int64)      # value slots of the own rows
         idx = idx[idx < 2 * n]
         need = [np.where(idx >= n, idx - n, idx)]
         pairs = root._get_diff_var_index_pairs()
@@ -452,7 +481,7 @@ class Distributed1DNewton:
         except Exception:                             # noqa: BLE001 - agreed below
             ok = False
             r = np.full(self._own_eqs.size, np.nan)
-            jv = None if kept else np.full(self._own_nnz.size, np.nan)
+            jv = None if kept else np.full(self._own_nnz_count, np.nan)
         self.stats["t_eval"] += time.perf_counter() - t0
         if kept:
             root._jac_fresh = False
@@ -474,8 +503,8 @@ class Distributed1DNewton:
                 # itself is singular.  Solve this Jacobian whole on rank 0
                 # (slow; it fails too if the Jacobian is singular); the next
                 # fresh Jacobian tries Schur again.
-                if not hasattr(self, "_eq_gather"):
-                    self._setup_root(*self._jac_pattern)
+                if not getattr(self, "_root_ready", False):
+                    self._setup_root()
                 if not self.stats.get("fallbacks") and self.comm.rank == 0:
                     import warnings
                     warnings.warn("distributed 1-D Newton: Schur split failed "
@@ -539,7 +568,7 @@ class Distributed1DNewton:
         return True
 
     # -- back end: Schur complement substructuring -------------------------------
-    def _setup_schur(self, rows, cols):
+    def _setup_schur(self):
         """Bordered block-diagonal split of the position-numbered Jacobian.
 
         A position (row + matched unknown) is on the *interface* Γ when an
@@ -568,19 +597,21 @@ class Distributed1DNewton:
         comm = self.comm
         n = self.n
         bounds = np.cumsum(self._counts)
-        pr = self._eqpos[rows]
-        pc = self._varpos[cols]
-        own_r = np.searchsorted(bounds, pr, side="right")
-        own_c = np.searchsorted(bounds, pc, side="right")
-        cross = own_r != own_c
+        lo, hi = self._lo, self._hi
+        # own entries (ascending global entry order), in positions
+        r_ = self._eqpos[self._jrows]
+        c_ = self._varpos[self._jcols]
+        # Γ: every position whose unknown a row of another rank references;
+        # each rank finds the cross entries of its own rows, the union is Γ
+        own_c = (c_ >= lo) & (c_ < hi)
         is_g = np.zeros(n, dtype=bool)
-        is_g[pc[cross]] = True
+        for part in comm.allgather(np.unique(c_[~own_c])):
+            is_g[part] = True
         is_g[self._extra_g] = True                  # moved null-mode positions
         gpos = np.flatnonzero(is_g)                 # Γ positions, ascending
         ng = gpos.size
         gid = np.full(n, -1, dtype=np.int64)
         gid[gpos] = np.arange(ng)
-        lo, hi = self._lo, self._hi
         mine = np.arange(lo, hi)
         I = mine[~is_g[mine]]                       # own interior positions
         G = mine[is_g[mine]]                        # own Γ positions
@@ -588,8 +619,6 @@ class Distributed1DNewton:
         iloc[I] = np.arange(I.size)
         gloc = np.full(n, -1, dtype=np.int64)
         gloc[G] = np.arange(G.size)
-        k = self._own_nnz                            # own entries (global nnz index)
-        r_, c_ = pr[k], pc[k]
         rI, cI = ~is_g[r_], ~is_g[c_]
         sc = {"ng": ng, "I": I, "G": G, "gid_G": gid[G],
               "II": (np.flatnonzero(rI & cI), iloc[r_[rI & cI]], iloc[c_[rI & cI]]),
@@ -605,7 +634,6 @@ class Distributed1DNewton:
         sc["row_of"] = r_ - lo
         # columns of the own rows: own positions first, then the interface
         # unknowns of other ranks (a row reads another rank's unknown only on Γ)
-        own_c = (c_ >= lo) & (c_ < hi)
         sc["col_ext"] = np.where(own_c, c_ - lo, self._nl + gid[c_])
         assert (gid[c_[~own_c]] >= 0).all()
         scales = np.asarray(getattr(self.root, "var_scales", np.ones(n)), dtype=float)
@@ -777,7 +805,7 @@ class Distributed1DNewton:
             # mode lives on (and its row) onto Γ and factor again
             self._extra_g = np.union1d(self._extra_g, moves)
             self.stats["interface_moves"] = int(self._extra_g.size)
-            self._setup_schur(*self._jac_pattern)
+            self._setup_schur()
         else:
             return False
         sigma = self._sc.get("sigma_min", np.inf)

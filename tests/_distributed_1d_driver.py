@@ -66,14 +66,15 @@ def _tree_count():
 def run(jacobian, solver, comm, early=False, lean=False, param_at=None):
     """``early``: distribute before `initialise` (the MPI host's order), so
     the steady initialisation already runs split, from the uniform-pressure
-    guess.  ``lean``: `instantiate_distributed` (tree-less other ranks).
+    guess.  ``lean``: `instantiate_distributed` (tree-less other ranks;
+    with ``early`` they hold only their own rows' part of the plan).
     ``param_at``: lower the inlet flow to 50 kg/s after that many steps
     (a live parameter change, by slot on the tree-less ranks)."""
     from hydrogen.runtime import ModelRuntime, instantiate_distributed, param_slots
     with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if lean:
-            m = instantiate_distributed(spec(), comm)
+            m = instantiate_distributed(spec(), comm, own_rows=early)
         else:
             m = _model(comm)
         d = None
@@ -105,7 +106,8 @@ def run(jacobian, solver, comm, early=False, lean=False, param_at=None):
             s = {"steps": n, "stop_reason": "stop_time"}
     rows = comm.allgather(int(d.stats["rows_local"])) if d is not None else None
     if comm is not None and lean:
-        kinds = comm.gather((type(m).__name__, *_tree_count()), root=0)
+        kinds = comm.gather((type(m).__name__, *_tree_count(),
+                             getattr(m, "_jac_sparse_rows", None) is None), root=0)
     if isinstance(m, ModelRuntime):
         return None
     names = list(m.record["vars_names"])
@@ -178,7 +180,7 @@ def main():
         elif jac == "leanearly":
             res[c] = run("adaptive", solver, par, early=True, lean=True)
         elif jac == "leanparam":
-            res[c] = run("adaptive", solver, par, lean=True, param_at=6)
+            res[c] = run("adaptive", solver, par, early=True, lean=True, param_at=6)
         else:
             res[c] = run(jac, solver, par)
     if comm.rank == 0:

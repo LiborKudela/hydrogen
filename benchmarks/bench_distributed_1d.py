@@ -79,31 +79,37 @@ def project_spec(project: dict, segments: int | None = None) -> dict:
             "connections": list(project["canvas"]["connections"])}
 
 
-def _mem_mb():
-    """(current, peak) resident memory of this process in MB (Linux)."""
-    cur = peak = float("nan")
-    try:
-        with open("/proc/self/status") as fh:
-            for line in fh:
-                if line.startswith("VmRSS:"):
-                    cur = int(line.split()[1]) / 1024
-                elif line.startswith("VmHWM:"):
-                    peak = int(line.split()[1]) / 1024
-    except OSError:
-        pass
-    return cur, peak
-
-
 def _mem_report(comm, out, tag):
-    """Memory of rank 0 and the largest of the other ranks, after ``tag``."""
+    """Memory of rank 0, the largest of the other ranks, and the node totals
+    after ``tag``: ``rss`` counts shared pages in every rank, ``pss`` splits
+    them (``pss_*_total`` is the real use of all ranks together)."""
     import gc
+    from hydrogen.memstat import memory_mb
     gc.collect()
-    mem = comm.allgather(_mem_mb())
-    out[f"rss_{tag}_rank0"] = mem[0][0]
-    out[f"peak_{tag}_rank0"] = mem[0][1]
+    mem = comm.allgather(memory_mb())
+    out[f"rss_{tag}_rank0"] = mem[0]["rss"]
+    out[f"peak_{tag}_rank0"] = mem[0]["peak"]
+    out[f"pss_{tag}_rank0"] = mem[0]["pss"]
     if len(mem) > 1:
-        out[f"rss_{tag}_others"] = max(m[0] for m in mem[1:])
-        out[f"peak_{tag}_others"] = max(m[1] for m in mem[1:])
+        out[f"rss_{tag}_others"] = max(m["rss"] for m in mem[1:])
+        out[f"peak_{tag}_others"] = max(m["peak"] for m in mem[1:])
+        out[f"pss_{tag}_others"] = max(m["pss"] for m in mem[1:])
+    out[f"pss_{tag}_total"] = sum(m["pss"] for m in mem)
+
+
+def _table_mb(model):
+    """Size of the extendable property tables after the run (the arrays a
+    numba template reads: grid axes and bicubic coefficients)."""
+    tot = 0
+    for med in model._extendable_media():
+        for prop in getattr(med, "_numba_props", None) or ("rho", "T", "mu", "k", "s"):
+            try:
+                tab = med.numba_table(prop)
+            except Exception:                    # noqa: BLE001 - report only
+                tab = None
+            if tab is not None:
+                tot += sum(int(getattr(x, "nbytes", 0)) for x in tab)
+    return tot / 2**20
 
 
 def main(argv=None):
@@ -144,12 +150,16 @@ def main(argv=None):
         m = instantiate_distributed(project_spec(project, a.segments), comm, **inst)
         out["t_instantiate"] = comm.allreduce(time.perf_counter() - t0, op=MPI.MAX)
         _mem_report(comm, out, "instantiate")
+        # split before initialise (the MPI host's order): the other ranks
+        # hold only their own rows' part of the plan
+        t1 = time.perf_counter()
+        d = m.distribute(comm, solver=a.solver) if comm.size > 1 else None
+        out["t_distribute"] = time.perf_counter() - t1
+        _mem_report(comm, out, "distribute")
         t1 = time.perf_counter()
         m.initialise(**init)
         out["t_initialise"] = time.perf_counter() - t1
         _mem_report(comm, out, "initialise")
-        d = m.distribute(comm, solver=a.solver) if comm.size > 1 else None
-        _mem_report(comm, out, "distribute")
         prof = None
         if a.profile and comm.rank == 0:
             import cProfile
@@ -162,6 +172,7 @@ def main(argv=None):
             prof.disable()
             prof.dump_stats(a.profile)
     _mem_report(comm, out, "run")
+    out["media_tables_mb"] = _table_mb(m)
     out.update(n_v=int(m.n_v), steps=s["steps"], stop=s["stop_reason"],
                t_end=float(m.get_t_value()))
     if d is not None:

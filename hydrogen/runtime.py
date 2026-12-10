@@ -27,8 +27,30 @@ import numpy as np
 
 from .model import Model, _release_heap
 
-__all__ = ["ModelRuntime", "instantiate_distributed", "lead_instantiate",
+__all__ = ["ModelRuntime", "quiet_bcast", "instantiate_distributed", "lead_instantiate",
            "follow_instantiate", "lean_ranks_enabled"]
+
+
+def quiet_bcast(comm, obj=None, root=0, max_sleep=0.05):
+    """``comm.bcast(obj, root)`` whose non-root ranks wait sleeping.
+
+    MPI implementations (MPICH here) wait in a blocking collective by
+    spinning: while rank 0 instantiates or the host is idle, every other
+    rank keeps a core at 100 %.  On the cluster that slowed rank 0's own
+    instantiate by about 28 % at 30 ranks (busy cores lower the clock of the
+    others and share cache and memory bandwidth).  Here the non-root ranks
+    first poll an ``Ibarrier`` with a growing sleep (0.5 ms up to
+    ``max_sleep``), then take the broadcast.  Every rank must call this --
+    not a plain ``bcast`` -- for the same message."""
+    req = comm.Ibarrier()
+    if comm.rank == root:
+        req.Wait()
+    else:
+        nap = 0.0005
+        while not req.Test():
+            time.sleep(nap)
+            nap = min(nap * 2.0, max_sleep)
+    return comm.bcast(obj, root=root)
 
 
 def lean_ranks_enabled() -> bool:
@@ -80,6 +102,12 @@ class ModelRuntime(Model):
         self._media = list(media)
         rt = image["runtime"]
         all_modules = self._import_plan(image, modules, raw=False)
+        # a split-only runtime holds no whole-system index arrays; its rows'
+        # part comes from rank 0 in `distribute`
+        self._own_rows = bool(rt.get("own_rows"))
+        if self._own_rows:
+            for k in Model._GLOBAL_PLAN_ATTRS:
+                setattr(self, k, None)
         self._init_values = np.asarray(rt["init_values"], dtype=float).copy()
         self._init_params = np.asarray(rt["init_params"], dtype=float).copy()
         self._atol_over = np.asarray(rt["atol_over"], dtype=float)
@@ -118,11 +146,22 @@ class ModelRuntime(Model):
     def distribute(self, comm=None, solver="schur"):
         """As `Model.distribute`; once split, the serial block (BLT) plan is
         released -- this rank solves only its piece from then on (undoing the
-        split falls back to the whole-system sparse LU)."""
+        split falls back to the whole-system sparse LU).  A split-only
+        runtime (``own_rows``) cannot be undone."""
+        if self._own_rows and (comm is False or (comm is not None and comm.size == 1)):
+            raise RuntimeError("this rank holds only its own rows of the model; "
+                               "it cannot solve the whole system")
         d = super().distribute(comm, solver=solver)
         if d is not None:
             self._blt_plan = None
         return d
+
+    def update_delta(self):
+        if self._own_rows and getattr(self, "_ext_newton", None) is None:
+            raise RuntimeError("this rank holds only its own rows of the model: "
+                               "call distribute(comm) before initialise / run "
+                               "(the MPI host's order)")
+        return super().update_delta()
 
     def set_param_slots(self, slots):
         """Live parameter change ``{parameter slot: value}`` (rank 0
@@ -165,24 +204,32 @@ def param_slots(model, assignments):
 
 # --- collective instantiate --------------------------------------------------
 
-def lead_instantiate(model, comm, aditional_modules=None, **opts):
+def lead_instantiate(model, comm, aditional_modules=None, own_rows=True, **opts):
     """Rank 0: instantiate ``model`` and send the runtime image to the
     other ranks (`follow_instantiate`).  A failure here is raised on every
     rank; a model that needs its tree makes the other ranks instantiate
-    their own copy."""
+    their own copy.
+
+    ``own_rows`` (bool, or a callable of the instantiated model): the
+    model will be split (`distribute`) before it is initialised, so the
+    other ranks get no whole-system index arrays -- each receives only its
+    own rows' part in `distribute`.  ``False``: they get the whole plan and
+    can also solve unsplit."""
     if aditional_modules is None:
         from .service.host import _gather_modules
         aditional_modules = _gather_modules(model)
     try:
         model.instantiate(aditional_modules=aditional_modules, **opts)
     except BaseException as exc:
-        comm.bcast({"error": f"{type(exc).__name__}: {exc}"}, root=0)
+        quiet_bcast(comm, {"error": f"{type(exc).__name__}: {exc}"})
         raise
+    if callable(own_rows):
+        own_rows = own_rows(model)
     try:
-        img = model._export_runtime(list(aditional_modules or []))
+        img = model._export_runtime(list(aditional_modules or []), own_rows=bool(own_rows))
     except Exception as exc:                     # noqa: BLE001 - fall back
         img = {"fallback": str(exc)}
-    comm.bcast(img, root=0)
+    quiet_bcast(comm, img)
     return model
 
 
@@ -190,7 +237,7 @@ def follow_instantiate(spec, comm, **opts):
     """Other ranks: a `ModelRuntime` from rank 0's image (`lead_instantiate`),
     or -- when the model needs its tree -- a model built and instantiated
     here from ``spec``."""
-    img = comm.bcast(None, root=0)
+    img = quiet_bcast(comm)
     if "error" in img:
         raise RuntimeError(f"instantiate failed on rank 0: {img['error']}")
     reason = img.get("fallback")
@@ -221,12 +268,14 @@ def follow_instantiate(spec, comm, **opts):
     return m
 
 
-def instantiate_distributed(spec, comm=None, **opts):
+def instantiate_distributed(spec, comm=None, own_rows=True, **opts):
     """Build and instantiate the model of ``spec`` for a distributed 1-D
     run, called on every rank of ``comm`` (default ``COMM_WORLD``): the full
     model on rank 0, a tree-less `ModelRuntime` on the others (see the
     module docstring).  ``opts`` go to `Model.instantiate`.  Follow with
-    ``m.distribute(comm)`` and run in lock step on all ranks."""
+    ``m.distribute(comm)`` -- before ``initialise``: with ``own_rows``
+    (default) the other ranks hold only their own rows' part of the model --
+    and run in lock step on all ranks."""
     from .serialization import from_dict
     if comm is None:
         from mpi4py import MPI
@@ -242,8 +291,8 @@ def instantiate_distributed(spec, comm=None, **opts):
         try:
             m = from_dict(spec)
         except BaseException as exc:
-            comm.bcast({"error": f"{type(exc).__name__}: {exc}"}, root=0)
+            quiet_bcast(comm, {"error": f"{type(exc).__name__}: {exc}"})
             raise
-        return lead_instantiate(m, comm, **opts)
+        return lead_instantiate(m, comm, own_rows=own_rows, **opts)
     opts.pop("aditional_modules", None)
     return follow_instantiate(spec, comm, **opts)

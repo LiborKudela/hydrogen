@@ -113,8 +113,14 @@ class _Child:
             from mpi4py import MPI
             self.values["peak_rss_mb"] = self.comm.allreduce(rss, op=MPI.MAX)
             self.values["peak_rss_total_mb"] = self.comm.allreduce(rss, op=MPI.SUM)
+            from hydrogen.memstat import memory_mb
+            pss = memory_mb()["pss"]
+            self.values["pss_mb"] = self.comm.allreduce(pss, op=MPI.MAX)
+            self.values["pss_total_mb"] = self.comm.allreduce(pss, op=MPI.SUM)
         else:
             self.values["peak_rss_mb"] = rss
+            from hydrogen.memstat import memory_mb
+            self.values["pss_mb"] = memory_mb()["pss"]
         if self._tm is not None:
             _cur, peak = self._tm.get_traced_memory()
             self._tm.stop()

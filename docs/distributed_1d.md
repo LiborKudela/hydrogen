@@ -6,8 +6,8 @@ A pure 1-D model (no FEM block) can split its time stepping over MPI ranks:
 from mpi4py import MPI
 from hydrogen.runtime import instantiate_distributed
 m = instantiate_distributed(spec, MPI.COMM_WORLD, **instantiate_options)
-m.initialise(...)
 m.distribute(MPI.COMM_WORLD)        # solver="schur" (default) | "root"
+m.initialise(...)                   # split already (the MPI host's order)
 m.run(...)                          # every rank, in lock step
 ```
 
@@ -23,6 +23,18 @@ the plan:
 * the derived-parameter source and the event times.
 
 The media are rebuilt from the spec's `media` table. Only rank 0 records.
+
+**Own rows only.** By default (`own_rows=True`) the other ranks do not even
+receive the whole-system index arrays (Jacobian pattern, template index
+matrices, the serial block plan). `distribute` runs on rank 0: it times the
+rows, partitions, and builds every rank's evaluation plan in one pass
+(`Model.row_plans`); each rank receives only its part -- its rows' plan, the
+value slots they read and their Jacobian entries. The Schur interface is the
+union of the cross entries every rank finds in its own rows. Such a rank
+must be split before `initialise` and cannot undo the split; with
+`own_rows=False` it gets the whole plan (initialise first, or unsplit runs).
+The MPI host sends own rows whenever it will split the model
+(`distribute_1d`).
 A live parameter change goes to the other ranks as (slot, value) pairs
 (`ModelRuntime.set_param_slots`).
 
@@ -240,31 +252,84 @@ from memory contention). Since then:
   serial: 72k 41.7 -> 25.8 s, 288k 390 -> 104 s, see
   `docs/performance_plan.md`);
 * rank 0 instantiates alone, so instantiate on any number of ranks costs a
-  serial instantiate (see Memory).
+  serial instantiate (see Memory for the 2026-12-10 cluster sweep: run
+  times unchanged, instantiate 117 s instead of 696 s at 288k on 30 ranks).
 
 ## Memory per rank
 
-Resident memory (`VmRSS`) per rank from `bench_distributed_1d.py` (the
-`rss_*` / `peak_*` fields). Measured 2026-12-09 on the laptop: 72k
-unknowns, Schur, after instantiate / after the run:
+`bench_distributed_1d.py` reports per rank `rss_*` (resident memory),
+`peak_*` and `pss_*` (proportional set size: shared library pages divided
+among the processes mapping them; `pss_*_total` is the real use of all
+ranks together; `hydrogen.memstat`). RSS overstates a node's use: every rank
+counts the shared libraries in full.
 
-| | 1 rank | 2 ranks | 4 ranks | instantiate |
-|---|---|---|---|---|
-| before: full model on every rank | 990 / 1027 MB | 1000 / 1108 MB each | 1001 / 1063 MB each | 29-32 s |
-| rank 0 | 903 / 961 MB | 923 / 1060 MB | 921 / 1008 MB | 29 s |
-| other ranks (`ModelRuntime`) | | 467 / 619 MB | 469 / 561 MB | |
+Measured 2026-12-09 on the laptop: 72k unknowns, Schur, PSS of the other
+ranks (largest) after the split / after the run, and the total at the end:
 
-Of an other rank's 470 MB:
-* Python, NumPy / SciPy / SymPy, CoolProp, numba and hydrogen imports:
-  about 215 MB;
-* the media: 30 MB;
-* the numba templates: 70 MB;
-* the numeric plan (Jacobian pattern, template index matrices) plus the
-  values: about 120 MB.
+| | 2 ranks | 4 ranks |
+|---|---|---|
+| whole plan on every rank | 459 / 555 MB, total 1563 MB | 422 / 471 MB, total 2294 MB |
+| own rows, one numba compile per template | 355 / 431 MB, total 1380 MB | 320 / 380 MB, total 1985 MB |
+| run time | 24.3 -> 22.9 s | 17.0 -> 15.8 s |
 
-The plan is still the whole model's. Sending each rank only its own rows'
-part is the next step; it would cut most of those 120 MB, which grow with
-the model size.
+Peak RSS of the other ranks: 648 -> 512 MB (2 ranks), 567 -> 485 MB (4).
+Rank 0 and serial are unchanged (about 900 / 950 MB). Results: same steps
+(113) as serial and the full-plan run.
+
+Cluster, 2026-12-10, lean ranks with own rows (front project, Schur, 113
+steps in every run; "others" is the largest PSS of the other ranks at the
+end of the run, "total" the PSS of all ranks; before, every rank held about
+the serial memory: 1.0 GB at 72k, 3.0 GB at 288k):
+
+| 72k | 1 | 2 | 4 | 8 | 16 | 30 |
+|---|---|---|---|---|---|---|
+| instantiate (12-05 -> now) | 42 -> 27 s | 43 -> 29 s | 42 -> 29 s | 46 -> 30 s | 50 -> 32 s | 62 -> 38 s |
+| run | 34.5 s | 27.9 s | 17.9 s | 11.5 s | 8.7 s | 9.1 s |
+| PSS rank 0 / others | 935 MB | 951 / 396 MB | 845 / 352 MB | 824 / 304 MB | 801 / 286 MB | 795 / 277 MB |
+| PSS total | 0.9 GB | 1.3 GB | 1.9 GB | 2.9 GB | 5.0 GB | 8.8 GB |
+
+| 288k | 1 | 2 | 4 | 8 | 16 | 30 |
+|---|---|---|---|---|---|---|
+| instantiate (12-05 -> lean -> quiet wait) | 379 -> 115 -> 114 s | 424 -> 117 -> 115 s | 424 -> 118 -> 114 s | 467 -> 118 -> 115 s | 510 -> 121 -> 115 s | 696 -> 145 -> 117 s |
+| run | 147.8 s | 117.6 s | 69.6 s | 41.7 s | 25.6 s | 23.3 s |
+| PSS rank 0 / others | 2563 MB | 2541 / 661 MB | 2445 / 517 MB | 2405 / 460 MB | 2397 / 410 MB | 2389 / 370 MB |
+| PSS total | 2.6 GB | 3.2 GB | 4.0 GB | 5.5 GB | 8.3 GB | 12.9 GB |
+
+At 288k on 30 ranks the job needs 12.9 GB instead of about 90 GB. Run
+times are unchanged from the 12-05 sweep within noise.
+
+Instantiate first still grew with the ranks (115 -> 145 s at 288k, 27 -> 38 s
+at 72k): rank 0's own instantiate got slower, while the other ranks waited in
+`bcast`. MPICH waits by spinning, so 29 busy cores lowered rank 0's clock and
+shared its cache and memory bandwidth (72k, 30 ranks: rank 0 instantiate
+32.9 s with spinning ranks, 25.6 s with sleeping ones). The waiting ranks now
+sleep (`hydrogen.runtime.quiet_bcast`: an `Ibarrier` polled with a growing
+sleep up to 50 ms, then the broadcast), in instantiate and in the MPI host's
+op loop, where the idle worker ranks used to keep a core each at 100 %.
+Instantiate now costs a serial instantiate on any number of ranks
+(288k: 114-117 s on 1-30 ranks; the "quiet wait" values above).
+
+The numba templates used to compile twice on the split ranks: a rank's index
+matrices were column slices (strided), so each template got a second,
+strided signature. The plans are C-contiguous now (one compile, ~25 MB and
+some compile time less per rank).
+
+Private memory of an other rank at 72k, 2 ranks, as it builds up (PSS is
+private plus a share of the libraries):
+* imports: about 180 MB, of which CoolProp 65 (its fluid library is parsed
+  into the heap at import), SymPy 20, hydrogen 20, SciPy 18, numba 10,
+  Python with mpi4py 38;
+* media: 17 MB (CoolProp source objects; the extendable tables themselves
+  are 4 MB, 6 MB after the run -- too small to be worth sharing between
+  ranks with MPI shared windows);
+* templates (exec and numba load): 62 MB, plus 61 MB of numba code generated
+  at the first call;
+* the own part of the plan: about 30 MB at 2 ranks; it shrinks with the
+  ranks and is the only part that grows with the model.
+
+What is left is a fixed cost per rank. Dropping CoolProp and SymPy from the
+other ranks (a slim worker) would need media built without SymPy and the
+`h(p, T)` boundary delegation tabulated.
 
 Rank 0 drops what instantiate no longer needs and returns the freed heap to
 the OS (`malloc_trim`), which saves about 90 MB, serial runs included. The

@@ -691,6 +691,17 @@ class _StateRecord(Sequence):
         return (list, ([self._row(k) for k in range(len(self))],))
 
 
+def _local_index(owner, size):
+    """Position of every element among the elements of the same owner, in
+    ascending element order (the local numbering of a rank's rows)."""
+    owner = np.asarray(owner, dtype=np.int64)
+    order = np.argsort(owner, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(np.bincount(owner, minlength=size))])
+    out = np.empty(owner.size, dtype=np.int64)
+    out[order] = np.arange(owner.size) - starts[owner[order]]
+    return out
+
+
 def _release_heap():
     """Return the free heap left by the symbolic passes to the OS (glibc
     keeps it otherwise: ~100 MB at 72k unknowns).  No-op elsewhere."""
@@ -4416,19 +4427,35 @@ class Model:
             setattr(self, attr, None)
         return all_modules
 
-    def _export_runtime(self, modules):
+    #: whole-system index arrays a rank of a split model does not need: it
+    #: receives its own rows' part from rank 0 in `distribute`
+    _GLOBAL_PLAN_ATTRS = (
+        "_inst_template", "_inst_eq_idx", "_jac_sparse_rows", "_jac_sparse_cols",
+        "_jac_inst", "_jac_out", "_jac_csc_indices", "_jac_csc_indptr", "_jac_csc_perm",
+        "_vec_template_eq_rows", "_vec_template_input_idx", "_vec_template_jac_col",
+        "_vec_template_jac_g", "_vec_template_jac_out", "_blt_plan",
+    )
+
+    def _export_runtime(self, modules, own_rows=False):
         """Image for a rank without the component tree (`ModelRuntime`):
         the numeric plan plus what the time loop otherwise reads from the
         tree -- start vectors, tolerances, differential-state indices, the
         `Input` signals, derived parameters, events.  ``modules``: the
         lambdify modules of instantiate (their function names are checked
         on the receiving rank).  Raises when the model cannot run without
-        its tree (external blocks, an `Input` signal that does not pickle)."""
+        its tree (external blocks, an `Input` signal that does not pickle).
+
+        ``own_rows``: leave out the whole-system index arrays
+        (`_GLOBAL_PLAN_ATTRS`); the receiving rank can then only run split
+        (`distribute` before `initialise`), with its rows' part from rank 0."""
         if getattr(self, "_ext_blocks_list", ()):
             raise RuntimeError("external (FEM) blocks need the component tree")
         img = self._export_instantiated([])
         img.pop("raw_sub"), img.pop("raw_groups"), img.pop("improved")
         img["record"] = {}
+        if own_rows:
+            for k in self._GLOBAL_PLAN_ATTRS:
+                img["plain"].pop(k, None)
         merged = getattr(self, "_merged_atols", {})
         inputs = []
         for inp, i_cur, i_prev in getattr(self, "_input_refs", None) or ():
@@ -4450,6 +4477,7 @@ class Model:
             "diff_states": np.asarray(self._get_diff_state_indices()),
             "inputs": inputs, "derived": derived,
             "events": list(self._event_times),
+            "own_rows": bool(own_rows),
             "module_names": sorted({k for mod in modules if isinstance(mod, dict)
                                     for k, v in mod.items() if callable(v)}),
         }
@@ -4911,7 +4939,7 @@ class Model:
         return self.lambdified_eqs(*self.values)
 
     def make_row_evaluator(self, rows, residual_only=False, numpy_only=False,
-                           local=False):
+                           local=False, plan=None):
         """Evaluator of a SUBSET of equation rows: ``f(values) -> (r, jvals)``
         with ``r`` (n_eq,) and ``jvals`` (nnz,) filled only for ``rows`` (and
         the Jacobian entries of those rows); everything else is zero.
@@ -4929,7 +4957,21 @@ class Model:
         ``local``: return only the entries of ``rows`` -- ``r`` in ascending
         row order and ``jvals`` in ascending Jacobian-entry order of those
         rows -- instead of full-length arrays (a distributed step evaluates
-        a few rows of a large system every iteration)."""
+        a few rows of a large system every iteration).
+
+        ``plan``: a `row_plan` built elsewhere (rank 0 builds the plans of
+        the other ranks, which hold no global index arrays); ``rows`` and
+        ``local`` are then ignored."""
+        rp = plan if plan is not None else self.row_plan(rows, local=local)
+        plan, n_eq, nnz = rp["plan"], rp["n_eq"], rp["nnz"]
+        return self._row_evaluator(plan, n_eq, nnz, residual_only, numpy_only)
+
+    def row_plan(self, rows, local=False):
+        """Plain-data evaluation plan of the equation ``rows`` (see
+        `make_row_evaluator`): ``{"plan": [(template, eq rows, value-slot
+        matrix, Jacobian slots, output rows, instance columns)], "n_eq",
+        "nnz"}`` -- with ``local`` the eq rows and Jacobian slots are
+        renumbered to the rows' own (ascending) order."""
         n_eq = self.delta_values.size          # square system
         mask = np.zeros(n_eq, dtype=bool)
         mask[np.asarray(rows, dtype=np.int64)] = True
@@ -4942,7 +4984,10 @@ class Model:
             colmap[sel] = np.arange(sel.size)
             jcol = self._vec_template_jac_col[tid]
             jsel = colmap[jcol] >= 0 if jcol.size else np.zeros(0, dtype=bool)
-            plan.append((tid, eqr[sel], self._vec_template_input_idx[tid][:, sel],
+            # C order: the numba templates are compiled for contiguous rows
+            # (a strided slice would compile a second signature per template)
+            plan.append((tid, eqr[sel],
+                         np.ascontiguousarray(self._vec_template_input_idx[tid][:, sel]),
                          self._vec_template_jac_g[tid][jsel],
                          self._vec_template_jac_out[tid][jsel],
                          colmap[jcol[jsel]] if jcol.size else jcol))
@@ -4957,7 +5002,62 @@ class Model:
             plan = [(tid, eqmap[eqr], idx, nnzmap[jg], jout, jcol)
                     for tid, eqr, idx, jg, jout, jcol in plan]
             n_eq, nnz = sel_rows.size, own_nnz.size
+        return {"plan": plan, "n_eq": int(n_eq), "nnz": int(nnz)}
 
+    def row_plans(self, owner, size):
+        """`row_plan(rows_q, local=True)` of every rank ``q`` at once, for
+        the row owners ``owner`` (rank per equation), in one pass over the
+        templates (rank 0 builds the plans of all ranks).  Each plan also
+        carries ``"slots"``: the value slots its rows read (`row_value_indices`)
+        and ``"jrows"`` / ``"jcols"``: the global row / column of each of its
+        Jacobian entries (ascending entry order)."""
+        owner = np.asarray(owner, dtype=np.int64)
+        rows = np.asarray(self._jac_sparse_rows, dtype=np.int64)
+        cols = np.asarray(self._jac_sparse_cols, dtype=np.int64)
+        eq_local = _local_index(owner, size)
+        nnz_owner = owner[rows]
+        nnz_local = _local_index(nnz_owner, size)
+        plans = [[] for _ in range(size)]
+        slots = [[np.zeros(0, dtype=np.int64)] for _ in range(size)]
+        for tid, eqr in enumerate(self._vec_template_eq_rows):
+            if not eqr.size:
+                continue
+            col_owner = owner[eqr]
+            col_local = _local_index(col_owner, size)
+            idx = self._vec_template_input_idx[tid]
+            jcol = self._vec_template_jac_col[tid]
+            jg = self._vec_template_jac_g[tid]
+            jout = self._vec_template_jac_out[tid]
+            j_owner = col_owner[jcol] if jcol.size else np.zeros(0, dtype=np.int64)
+            c_ord = np.argsort(col_owner, kind="stable")
+            c_cnt = np.bincount(col_owner, minlength=size)
+            j_ord = np.argsort(j_owner, kind="stable")
+            j_cnt = np.bincount(j_owner, minlength=size)
+            c_at = j_at = 0
+            for q in range(size):
+                sel = c_ord[c_at:c_at + c_cnt[q]]
+                js = j_ord[j_at:j_at + j_cnt[q]]
+                c_at += c_cnt[q]
+                j_at += j_cnt[q]
+                if not sel.size:
+                    continue
+                m = np.ascontiguousarray(idx[:, sel])      # C order, see `row_plan`
+                plans[q].append((tid, eq_local[eqr[sel]], m, nnz_local[jg[js]], jout[js],
+                                 col_local[jcol[js]] if jcol.size else jcol))
+                slots[q].append(np.unique(np.asarray(m, dtype=np.int64)))
+        eq_cnt = np.bincount(owner, minlength=size)
+        nnz_ord = np.argsort(nnz_owner, kind="stable")
+        nnz_cnt = np.bincount(nnz_owner, minlength=size)
+        out, at = [], 0
+        for q in range(size):
+            k = nnz_ord[at:at + nnz_cnt[q]]
+            at += nnz_cnt[q]
+            out.append({"plan": plans[q], "n_eq": int(eq_cnt[q]), "nnz": int(nnz_cnt[q]),
+                        "slots": np.unique(np.concatenate(slots[q])),
+                        "jrows": rows[k], "jcols": cols[k]})
+        return out
+
+    def _row_evaluator(self, plan, n_eq, nnz, residual_only=False, numpy_only=False):
         if residual_only:
             compiled = self._template_lambdas
             numpy_lambdas = getattr(self, "_template_lambdas_numpy", None) or compiled
