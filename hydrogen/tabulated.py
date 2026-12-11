@@ -1430,6 +1430,18 @@ class TabulatedMedium:
         box, self._probe_box = self._probe_box, None
         return box
 
+    def note_probe_box(self, box):
+        """Add a ``(p_min, p_max, h_min, h_max)`` box of property calls to an
+        open probe (the fused kernels report their table calls this way;
+        same filtering as `_probe_note`, applied by the kernel)."""
+        b = self._probe_box
+        if b is None or not getattr(self, "_probing", False):
+            return
+        b[0] = min(b[0], float(box[0]))
+        b[1] = max(b[1], float(box[1]))
+        b[2] = min(b[2], float(box[2]))
+        b[3] = max(b[3], float(box[3]))
+
     def _probe_note(self, p, h):
         b = self._probe_box
         p = np.asarray(p, dtype=float)

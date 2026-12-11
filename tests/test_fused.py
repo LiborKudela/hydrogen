@@ -1,0 +1,181 @@
+"""Fused template kernels (`hydrogen.fused`): one numba loop per template,
+residual-only twins and one table evaluation per point.  They must give
+bit-identical residuals, Jacobians and runs to the array templates."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import hydrogen as hd
+from hydrogen import fused
+from hydrogen.medium import CoolPropMedium
+from hydrogen.tabulated import TabulatedMedium, numba_table_kernel
+
+numba = pytest.importorskip("numba")
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = json.loads((ROOT / "tests" / "data" / "valve_fill_system.json").read_text())
+
+
+@pytest.fixture(scope="module")
+def cache_dir(tmp_path_factory):
+    mp = pytest.MonkeyPatch()
+    d = tmp_path_factory.mktemp("cache")
+    mp.setenv("HYDROGEN_LAMBDA_CACHE", str(d))
+    yield d
+    mp.undo()
+
+
+def test_table_point_matches_array_kernel_bitwise(cache_dir):
+    co2 = CoolPropMedium("CO2", backend="HEOS", disable_warnings=True)
+    lo, hi = float(co2.eval_h_pT(2e5, 260)), float(co2.eval_h_pT(0.5e5, 330))
+    tab = TabulatedMedium(co2, (0.5e5, 2e5), (lo, hi), n_p=41, n_h=41)
+    rng = np.random.default_rng(7)
+    # inside the window and outside it (clamped + extended, both branches)
+    p = np.concatenate([rng.uniform(0.6e5, 1.9e5, 60), [0.3e5, 3e5, 5e5, 1e5]])
+    h = np.concatenate([rng.uniform(lo + 2e3, hi - 2e3, 60), [hi + 5e3, lo - 5e3, hi, lo - 1e4]])
+    kern = numba_table_kernel()
+    point = fused.helpers()["_tab_point"]
+    for prop in ("rho", "T", "mu"):
+        args = tab.numba_table(prop)
+        got = np.array([point(pk, hk, *args) for pk, hk in zip(p, h)])
+        for comp in range(6):
+            np.testing.assert_array_equal(got[:, comp], kern(p, h, *args, comp),
+                                          err_msg=f"{prop} comp {comp}")
+
+
+def test_generator_groups_table_points_and_drops_jacobian_code():
+    src = ("def f(_jac_ph_0, _jac_ph_1, _jac_ph_2, _tab0_x, _tab0_y, _tab0_A, _tab0_lim):\n"
+           "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"
+           "    x1 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 2)\n"
+           "    x2 = where(x0 > 0, _jac_ph_2, -_jac_ph_2)\n"
+           "    x3 = 2*x2\n"
+           "    return (x0 + x1, x3, 1)\n")
+    full, res, probe, free = fused.kernel_sources(4, src, {"K"})
+    # rho and drho/dh at the same (p, h): ONE table evaluation
+    assert full.count("_tab_point(") == 1 and res.count("_tab_point(") == 1
+    # the probe records the (p, h) box of that point without evaluating it
+    assert "_tab_point(" not in probe and probe.count("_box[0, 0] = _pp") == 1
+    assert "_where(" not in probe and "def fused_probe_4(" in probe
+    assert "_where(" in full and "x3" not in res and "_G" not in res
+    assert "def fused_full_4(" in full and "def fused_res_4(" in res
+    assert "K" not in free and "where" not in free
+    with pytest.raises(ValueError):
+        fused.kernel_sources(0, "def f(a):\n    if a:\n        return (a,)\n    return (a,)\n",
+                             set())
+
+
+def _fill_model(monkeypatch, on):
+    """The UI fill system in CO2 on a table that must grow during the run."""
+    monkeypatch.setenv("HYDROGEN_FUSED", "1" if on else "0")
+    spec = copy.deepcopy(DATA["spec"])
+    spec.pop("_note", None)
+    spec["media"] = {"Hydrogen": {
+        "fluid": "CO2", "disable_warnings": True, "backend": "HEOS",
+        "tabulated": {"p_range": [0.95e5, 1.05e5], "T_range": [285, 300], "n": 41}}}
+    so = DATA["sim_options"]
+    m = hd.from_dict(spec)
+    with contextlib.redirect_stdout(io.StringIO()):
+        m.instantiate(aditional_modules=m["pipe_1"].medium.modules, numba=True,
+                      **so["instantiate"])
+        m.initialise(**so["initialise"])
+    return m, so
+
+
+def _evaluations(m):
+    v = np.asarray(m.values, dtype=float)
+    m._eval_cache["key"] = None
+    r = np.asarray(m.lambdified_eqs(*v)).ravel().copy()
+    j = np.asarray(m._lambdified_jac_values(*v)).ravel().copy()
+    m._eval_cache["key"] = None
+    rr = np.asarray(m._residual_only_values()).ravel().copy()
+    rows = np.arange(0, m.delta_values.size, 2)
+    rp, jp = m.make_row_evaluator(rows)(v)
+    rl, jl = m.make_row_evaluator(rows, local=True)(v)
+    rpr = m.make_row_evaluator(rows, residual_only=True)(v)
+    return {"r": r, "j": j, "rr": rr, "rp": rp, "jp": jp, "rl": rl, "jl": jl, "rpr": rpr}
+
+
+def _run(m, so, stop=2.0):
+    sim = dict(so["simulate"])
+    strat = {"name": sim.pop("strategy"), "tol_local": sim.pop("tol_local"),
+             "atol": sim.pop("atol")}
+    sim.update(stop_time=stop, dt_max=0.02)
+    with contextlib.redirect_stdout(io.StringIO()):
+        s = m.run(strategy=strat, raise_on_no_convergence=False, **sim)
+    assert s["stop_reason"] == "stop_time", s
+    return s, np.asarray(m.values, dtype=float).copy()
+
+
+def test_fused_model_is_bit_identical_to_array_templates(cache_dir, monkeypatch):
+    m_f, so = _fill_model(monkeypatch, True)
+    assert m_f._fused and set(m_f._fused) == set(m_f._numba_export)
+    assert not m_f._fused_refused
+    m_a, _ = _fill_model(monkeypatch, False)
+    assert not m_a._fused
+    ev_f, ev_a = _evaluations(m_f), _evaluations(m_a)
+    for k in ev_a:
+        np.testing.assert_array_equal(ev_f[k], ev_a[k], err_msg=k)
+    # a run whose table grows (the kernels read the CURRENT table arrays)
+    s_f, v_f = _run(m_f, so)
+    s_a, v_a = _run(m_a, so)
+    assert m_f["pipe_1"].medium.n_extensions >= 1
+    assert s_f["steps"] == s_a["steps"]
+    np.testing.assert_array_equal(v_f, v_a)
+
+
+def test_fused_kernels_load_from_the_disk_cache(cache_dir, monkeypatch):
+    m1, _ = _fill_model(monkeypatch, True)
+    m2, _ = _fill_model(monkeypatch, True)
+    stats = m2._numba_template_stats
+    assert len(m2._fused) == stats["jitted"] and stats["cached"] == stats["jitted"]
+    assert list((cache_dir / "fused").glob("fz_*.py"))
+
+
+def test_fused_probe_records_the_numpy_probe_box(cache_dir, monkeypatch):
+    m, so = _fill_model(monkeypatch, True)
+    med = m["pipe_1"].medium
+    boxes = []
+    for mode in ("numpy", "fused"):
+        med.begin_probe()
+        if mode == "numpy":
+            m._residual_only_values(numpy_only=True)
+        else:
+            m._residual_only_values(numpy_only=True, skip=m._fused)
+            m._fused_probe(np.asarray(m.values, dtype=float))
+        boxes.append(med.end_probe())
+    assert boxes[0] == boxes[1] and np.isfinite(boxes[0]).all()
+
+
+def test_fused_probe_run_matches_numpy_probe_run(cache_dir, monkeypatch):
+    """The table grows during the run: growth decided by the fused probe
+    kernels gives the identical run to the numpy probe."""
+    monkeypatch.setenv("HYDROGEN_FUSED_PROBE", "0")
+    m_n, so = _fill_model(monkeypatch, True)
+    s_n, v_n = _run(m_n, so)
+    monkeypatch.setenv("HYDROGEN_FUSED_PROBE", "1")
+    m_f, _ = _fill_model(monkeypatch, True)
+    s_f, v_f = _run(m_f, so)
+    assert m_f["pipe_1"].medium.n_extensions == m_n["pipe_1"].medium.n_extensions >= 1
+    assert s_f["steps"] == s_n["steps"]
+    np.testing.assert_array_equal(v_f, v_n)
+
+
+def test_evaluators_take_the_value_array_or_scalars(cache_dir, monkeypatch):
+    m, _ = _fill_model(monkeypatch, True)
+    v = np.asarray(m.values, dtype=float)
+    m._eval_cache["key"] = None
+    r1 = np.asarray(m.lambdified_eqs(v)).copy()
+    j1 = np.asarray(m._lambdified_jac_values(v)).copy()
+    m._eval_cache["key"] = None
+    r2 = np.asarray(m.lambdified_eqs(*v)).copy()
+    j2 = np.asarray(m._lambdified_jac_values(*v)).copy()
+    np.testing.assert_array_equal(r1, r2)
+    np.testing.assert_array_equal(j1, j2)

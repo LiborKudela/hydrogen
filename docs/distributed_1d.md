@@ -211,6 +211,18 @@ was repeated by every rank on the full vector:
 Each of these is gone or local now. The derived-parameter and recording fixes
 also speed up serial runs.
 
+Fused template kernels (`hydrogen.fused`, 2026-12-10) made the evaluation 2-3x
+cheaper on every rank. 72k front, laptop, pinned partition for the comparison:
+
+| ranks | 1 | 2 | 4 |
+|---|---|---|---|
+| run, array templates | 30.3 s | 24.0 s | 16.3 s |
+| run, fused kernels | 18.9 s | 17.5 s | 12.5 s |
+
+The final states are bit-identical with and without fusing at each rank count.
+The run on 2 ranks now gains little over serial: the evaluation is no longer
+the larger part, and the solve and the interface collectives remain.
+
 ### Cluster (40 cores, at most 30 ranks)
 
 72,008 unknowns (4000 segments), Schur. The rows marked "before" are the

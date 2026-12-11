@@ -279,11 +279,31 @@ def _equilibrated_splu_solve(A, b):
     return dc * y
 
 
-def equilibrated_splu(A):
+def _refactor_lu_class():
+    """`hydrogen.sparse_lu.RefactorLU`, or None (no numba, or switched off
+    with ``HYDROGEN_REFACTOR_LU=0``)."""
+    import os
+    if os.environ.get("HYDROGEN_REFACTOR_LU", "1") == "0":
+        return None
+    try:
+        from .sparse_lu import RefactorLU
+    except Exception:                                   # noqa: BLE001
+        return None
+    return RefactorLU
+
+
+def equilibrated_splu(A, reuse=None):
     """Factor ``A`` (CSC) once, after the same equilibration as
     `_equilibrated_splu_solve`; returns ``solve(b) -> x``.  Used by the
     Jacobian-reuse Newton path, which solves many right-hand sides against one
-    factorisation."""
+    factorisation.
+
+    ``reuse``: a ``solve`` an earlier call returned for a matrix of the same
+    sparsity pattern.  Its pivots and fill pattern are then reused
+    (`hydrogen.sparse_lu.RefactorLU`, ~15x cheaper than SuperLU) unless a
+    pivot is rejected, when SuperLU factors afresh.  The earlier ``solve`` is
+    invalid afterwards (its factors are overwritten).  ``solve.factor`` is
+    the refactorable LU (None when SuperLU's own factors are used)."""
     n = A.shape[0]
     row_idx = A.indices
     col_idx = np.repeat(np.arange(n, dtype=np.intp), np.diff(A.indptr))
@@ -298,12 +318,36 @@ def equilibrated_splu(A):
     c_max[c_max == 0.0] = 1.0
     dc = 1.0 / c_max
     data = data * dc[col_idx]
-    lu = lu_solver(_spla.splu(_sp.csc_matrix((data, A.indices, A.indptr),
-                                             shape=A.shape, copy=False)))
+    A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
+    factor = None
+    prev = getattr(reuse, "factor", None) if reuse is not None else None
+    if prev is not None and prev.same_pattern(A_s) and prev.refactor(A_s.data):
+        factor = prev
+        _LU_STATS["refactored"] += 1
+    else:
+        cls = _refactor_lu_class()
+        if cls is not None:
+            try:
+                factor = cls(A_s)
+            except Exception:                           # noqa: BLE001
+                factor = None
+            if factor is not None and not factor.ok:
+                factor = None
+        _LU_STATS["superlu"] += 1
+    if factor is not None:
+        lu = factor.solve
+    else:
+        lu = lu_solver(_spla.splu(A_s))
 
     def solve(b):
         return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
+    solve.factor = factor
     return solve
+
+
+#: Counts of `equilibrated_splu` factorisations: fresh SuperLU ones and
+#: refactorisations with reused pivots (diagnostics; process-wide).
+_LU_STATS = {"superlu": 0, "refactored": 0}
 
 
 def fast_sparse_solve(values, rows, cols, shape, b):

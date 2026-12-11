@@ -391,7 +391,7 @@ class MonolithicCoupler:
             # distributed: this rank's rows (+ the rows calling FEM outputs)
             r, jac_vals = self._row_eval(vals)
         else:
-            jac_vals = np.asarray(root._lambdified_jac_values(*vals)).reshape(-1)
+            jac_vals = np.asarray(root._lambdified_jac_values(np.asarray(vals, dtype=float))).reshape(-1)
             r = np.asarray(root.eval_residuals(root.get_vars_values())).reshape(-1)
         # hydrogen's evaluation calls the FEM outputs: book those separately
         _o1 = sum(b.stats["t_outputs"] for b in self.blocks)
@@ -524,7 +524,7 @@ class MonolithicCoupler:
             if self._row_eval is not None:
                 # the decoupled solve needs the whole 1-D system: evaluate it
                 # on every rank (collective-safe: all ranks do the same)
-                jac_vals = np.asarray(root._lambdified_jac_values(*vals)).reshape(-1)
+                jac_vals = np.asarray(root._lambdified_jac_values(np.asarray(vals, dtype=float))).reshape(-1)
                 r = np.asarray(root.eval_residuals(root.get_vars_values())).reshape(-1)
             self._decoupled_init(root, jac_vals, r, parts)
             self.stats["init_decoupled"] = self.stats.get("init_decoupled", 0) + 1

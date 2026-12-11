@@ -620,6 +620,7 @@ def _table_fetcher(groups):
         for med, prop in pairs:
             out += med.numba_table(prop)
         return out
+    fetch.media = [med for med, _prop in pairs]      # per table group
     return fetch
 
 
@@ -629,7 +630,32 @@ def _with_tables(jit, fetch):
     def template(*args):
         return jit(*args, *fetch())
     template._hydrogen_numba_jit = jit
+    template._hydrogen_fetch = fetch
     return template
+
+
+def _value_vector(args):
+    """The value vector of an evaluator call: ``f(values)`` with the 1-D
+    array itself (no copy when it is already float), or the legacy
+    ``f(*values)`` with one scalar per slot."""
+    if len(args) == 1 and isinstance(args[0], np.ndarray) and args[0].ndim == 1:
+        return np.asarray(args[0], dtype=float)
+    return np.asarray(args, dtype=float)
+
+
+def _no_tables():
+    return ()
+
+
+_no_tables.media = []
+
+
+def _numba_warm(jit, fetch, n_ph):
+    """Eager compile (or disk-cache load) of an array template: one call on
+    2-element dummy arrays."""
+    dummy = [np.full(2, 1.05) for _ in range(n_ph)]
+    with np.errstate(all="ignore"):
+        jit(*dummy, *fetch())
 
 
 def _numba_compile_cached(fn, kernel, nb):
@@ -3762,6 +3788,7 @@ class Model:
         self._jac_nnz = len(plan_jac_rows)
         self._template_lambdas = template_lambdas
         self._template_lambdas_numpy = None     # set by the numba JIT
+        self._fused = {}                        # set by `_setup_fused`
 
         # Structural pattern caching for the per-Newton-iter sparse solve.
         # `precompute_csc_pattern` returns the COO->CSC permutation +
@@ -4263,6 +4290,9 @@ class Model:
         self._numba_export = {}
         n_ok = n_cached = 0
         skipped = []
+        from . import fused as _fused
+        use_fused = _fused.enabled()
+        deferred = {}
         for tid, use_vec in enumerate(self._vec_template_use):
             if not use_vec:
                 continue
@@ -4273,11 +4303,12 @@ class Model:
                 try:
                     jit = _numba_compile_cached(fn, kernel, _nb)
                     fetch = _table_fetcher(groups)
-                    dummy = [np.full(2, 1.05) for _ in range(prep["n_ph"])]
-                    with np.errstate(all="ignore"):
-                        jit(*dummy, *fetch())
-                    from_disk = sum(getattr(getattr(jit, "stats", None),
-                                            "cache_hits", {}).values()) > 0
+                    if use_fused:
+                        deferred[tid] = (jit, fetch, prep["n_ph"])
+                        from_disk = False
+                    else:
+                        _numba_warm(jit, fetch, prep["n_ph"])
+                        from_disk = _fused.cache_hits(jit)
                     self._template_lambdas[tid] = (_with_tables(jit, fetch)
                                                    if groups else jit)
                     self._numba_export[tid] = (*self._function_source(fn),
@@ -4330,11 +4361,12 @@ class Model:
                     cse=cse, docstring_limit=-1, printer=printer)
                 jit = _numba_compile_cached(fn, kernel, _nb)
                 fetch = _table_fetcher(groups)
-                dummy = [np.full(2, 1.05) for _ in range(prep["n_ph"])]
-                with np.errstate(all="ignore"):
-                    jit(*dummy, *fetch())             # eager compile / cache load
-                from_disk = sum(getattr(getattr(jit, "stats", None),
-                                        "cache_hits", {}).values()) > 0
+                if use_fused:                         # compiled with the fused kernels
+                    deferred[tid] = (jit, fetch, prep["n_ph"])
+                    from_disk = False
+                else:
+                    _numba_warm(jit, fetch, prep["n_ph"])  # eager compile / cache load
+                    from_disk = _fused.cache_hits(jit)
             except Exception as exc:                  # typing/lowering error
                 skipped.append((prep["label"], f"{type(exc).__name__}: {exc}"))
                 continue
@@ -4349,9 +4381,13 @@ class Model:
             call_names = sorted({type(c).__name__ for c in calls})
             self._save_numba_source(prep, fn, group_names, call_names)
             self._numba_export[tid] = (*self._function_source(fn), group_names, call_names)
+        n_fused, n_fcached = self._setup_fused(deferred, skipped)
+        n_ok = len(self._numba_export)
+        n_cached += n_fcached
         n_vec = sum(self._vec_template_use)
-        print(f"  [numba: {n_ok}/{n_vec} vectorised templates jitted in "
-              f"{time.time() - t0:.1f} s ({n_cached} from the disk cache)"
+        print(f"  [numba: {n_ok}/{n_vec} vectorised templates jitted"
+              + (f" ({n_fused} fused)" if use_fused else "")
+              + f" in {time.time() - t0:.1f} s ({n_cached} from the disk cache)"
               + (f"; {len(skipped)} kept numpy path" if skipped else "")
               + "]")
         for label, why in skipped:
@@ -4452,6 +4488,7 @@ class Model:
         if before_exec is not None:
             before_exec()
         all_modules = ["numpy"] + aditional_modules
+        self._fused = {}
         self._template_lambdas = [
             self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
             for name, src in img["templates"]]
@@ -4563,6 +4600,9 @@ class Model:
                 medium_fns.update({k: v for k, v in mod.items() if callable(v)})
         self._template_lambdas_numpy = list(self._template_lambdas)
         self._numba_export = {}
+        from . import fused as _fused
+        use_fused = _fused.enabled()
+        deferred = {}
         for tid, (name, src, group_names, call_names) in exported.items():
             try:
                 groups = []
@@ -4575,15 +4615,136 @@ class Model:
                 fn = self._exec_source(name, src, ns)
                 jit = _numba_compile_cached(fn, kernel, _nb)
                 fetch = _table_fetcher(groups)
-                dummy = [np.full(2, 1.05) for _ in range(fn.__code__.co_argcount
-                                                          - 4 * len(groups))]
-                with np.errstate(all="ignore"):
-                    jit(*dummy, *fetch())
+                n_ph = fn.__code__.co_argcount - 4 * len(groups)
+                if use_fused:
+                    deferred[tid] = (jit, fetch, n_ph)
+                else:
+                    _numba_warm(jit, fetch, n_ph)
             except Exception as exc:                  # noqa: BLE001 - numpy twin
                 print(f"  [numba template {tid} kept numpy path: {exc}]")
                 continue
             self._template_lambdas[tid] = _with_tables(jit, fetch) if groups else jit
             self._numba_export[tid] = (name, src, group_names, call_names)
+        skipped = []
+        self._setup_fused(deferred, skipped)
+        for label, why in skipped:
+            print(f"  [numba template {label} kept numpy path: {str(why)[:160]}]")
+
+    def _setup_fused(self, deferred, skipped):
+        """Build the fused kernels (`hydrogen.fused`) of every numba template
+        in `_numba_export` into one generated module and compile them now,
+        with representative argument types.  ``deferred``: ``{tid: (jit,
+        fetch, n_ph)}`` of array templates whose warm-up compile was left for
+        here -- a template whose fused kernels fail is warmed (compiled) as an
+        array template instead, and one that fails that too goes back to its
+        numpy lambda (appended to ``skipped``).  Returns ``(n_fused,
+        n_from_disk)``."""
+        from . import fused as _fused
+        self._fused = {}
+        self._fused_serial = None
+        parts = {}
+        why = {}
+        if deferred:
+            for tid, (name, src, _groups, calls) in self._numba_export.items():
+                if tid not in deferred:
+                    continue
+                try:
+                    parts[tid] = _fused.kernel_sources(tid, src, calls)
+                except Exception as exc:              # noqa: BLE001 - array template
+                    why[tid] = f"fused: {type(exc).__name__}: {exc}"
+        mod = None
+        if parts:
+            base = lambda_cache_default_dir()
+            try:
+                mod = _fused.build_module(parts, base) if base is not None else None
+            except Exception as exc:                  # noqa: BLE001 - array templates
+                why.update({tid: f"fused module: {exc}" for tid in parts})
+        n_cached = 0
+        for tid in parts:
+            if mod is None:
+                break
+            try:
+                full = getattr(mod, f"fused_full_{tid}")
+                res = getattr(mod, f"fused_res_{tid}")
+                probe = getattr(mod, f"fused_probe_{tid}")
+                fetch = getattr(self._template_lambdas[tid], "_hydrogen_fetch", None)
+                fetch = fetch if fetch is not None else _no_tables
+                # representative argument types only (a lean rank holds no
+                # global index arrays): one instance reading slot 0
+                n_ph = deferred[tid][2]
+                n_out = int(self._vec_template_n_out[tid])
+                vals = np.full(1, 1.05)
+                sub = np.zeros((n_ph, 1), dtype=np.int64)
+                eqr = np.zeros(1, dtype=np.int64)
+                r = np.zeros(1)
+                G = np.full((n_out, 1), -1, dtype=np.int64)
+                warm = bool(full.signatures)          # compiled earlier in this process
+                box = np.empty((len(fetch.media), 4))
+                with np.errstate(all="ignore"):
+                    full(vals, sub, eqr, r, G, np.zeros(1), *fetch())
+                    res(vals, sub, eqr, r, *fetch())
+                    probe(vals, sub, box, *fetch())
+                n_cached += bool(warm or _fused.cache_hits(full))
+            except Exception as exc:                  # noqa: BLE001 - array template
+                why[tid] = f"fused: {type(exc).__name__}: {str(exc)[:200]}"
+                continue
+            self._fused[tid] = (full, res, fetch, probe)
+        self._fused_refused = {tid: w for tid, w in why.items() if tid not in self._fused}
+        for tid, w in sorted(self._fused_refused.items()):
+            print(f"    - template {tid} not fused (array template kept): {w[:200]}")
+        for tid, (jit, fetch, n_ph) in deferred.items():
+            if tid in self._fused:
+                continue
+            try:
+                _numba_warm(jit, fetch, n_ph)
+                n_cached += bool(_fused.cache_hits(jit))
+            except Exception as exc:                  # noqa: BLE001 - numpy path
+                self._template_lambdas[tid] = self._template_lambdas_numpy[tid]
+                self._numba_export.pop(tid, None)
+                skipped.append((f"template {tid}", why.get(tid) or
+                                f"{type(exc).__name__}: {exc}"))
+        return len(self._fused), n_cached
+
+    def _fused_probe(self, vals_arr, plan=None):
+        """Run the fused probe kernels (`hydrogen.fused`, mode ``probe``) at
+        ``vals_arr`` and add each table group's (p, h) box to its medium's
+        open probe.  ``plan``: ``{tid: idx}`` (default: every instance)."""
+        if plan is None:
+            plan = {tid: v[0] for tid, v in self._fused_plan_serial().items()}
+        for tid, idx in plan.items():
+            fz = self._fused.get(tid)
+            if fz is None:
+                continue
+            fetch = fz[2]
+            media = fetch.media
+            if not media:
+                continue
+            box = np.empty((len(media), 4))
+            box[:, 0::2] = np.inf
+            box[:, 1::2] = -np.inf
+            with np.errstate(all="ignore"):
+                fz[3](vals_arr, idx, box, *fetch())
+            for med, b in zip(media, box):
+                if b[0] <= b[1] and hasattr(med, "note_probe_box"):
+                    med.note_probe_box(b)
+
+    def _fused_plan_serial(self):
+        """``{tid: (idx, eqr, G)}`` of the fused templates over all their
+        instances (the serial evaluators), built on first use."""
+        plan = getattr(self, "_fused_serial", None)
+        if plan is None:
+            from .fused import jac_map
+            plan = {}
+            for tid in self._fused:
+                idx = np.ascontiguousarray(self._vec_template_input_idx[tid], dtype=np.int64)
+                plan[tid] = (idx,
+                             np.asarray(self._vec_template_eq_rows[tid], dtype=np.int64),
+                             jac_map(self._vec_template_n_out[tid], idx.shape[1],
+                                     self._vec_template_jac_out[tid],
+                                     self._vec_template_jac_col[tid],
+                                     self._vec_template_jac_g[tid]))
+            self._fused_serial = plan
+        return plan
 
     def _setup_derived_params(self, modules):
         """Compile the `ParameterExpression`s of the tree into one evaluator
@@ -4714,25 +4875,32 @@ class Model:
             so we share the scatter code via a pre-allocated
             `(n_outputs, n_inst_t)` work buffer.
             """
-            vals_arr = np.asarray(args, dtype=float)
-            r = np.zeros((n_eq_local, 1))
-            jvals = np.zeros((self._jac_nnz, 1))
+            vals_arr = _value_vector(args)
+            r = np.zeros(n_eq_local)
+            jvals = np.zeros(self._jac_nnz)
             templates = self._template_lambdas
+            fused = getattr(self, "_fused", None)
+            fplan = self._fused_plan_serial() if fused else None
             for tid in range(len(templates)):
                 eqr = self._vec_template_eq_rows[tid]
                 if eqr.size == 0:
                     continue
+                fz = fused.get(tid) if fused else None
+                if fz is not None:
+                    idx, eqr64, G = fplan[tid]
+                    fz[0](vals_arr, idx, eqr64, r, G, jvals, *fz[2]())
+                    continue
                 rows = _template_rows(templates[tid], self._vec_template_use[tid],
                                       self._vec_template_input_idx[tid], vals_arr,
                                       self._vec_template_n_out[tid])
-                r[eqr, 0] = rows[0]
+                r[eqr] = rows[0]
                 jac_g = self._vec_template_jac_g[tid]
                 if jac_g.size:
-                    jvals[jac_g, 0] = rows[
+                    jvals[jac_g] = rows[
                         self._vec_template_jac_out[tid],
                         self._vec_template_jac_col[tid],
                     ]
-            return r, jvals
+            return r.reshape(-1, 1), jvals.reshape(-1, 1)
 
         # Cache the last-computed (residual, jac_values) keyed by `vals_arr`'s
         # bytes so a Newton iteration that asks for residual then Jacobian only
@@ -4740,10 +4908,11 @@ class Model:
         self._eval_cache = {"key": None, "r": None, "j": None}
 
         def _eval_with_cache(*args):
-            key = bytes(np.asarray(args, dtype=float).tobytes())
+            vals_arr = _value_vector(args)
+            key = vals_arr.tobytes()
             if self._eval_cache["key"] == key:
                 return self._eval_cache["r"], self._eval_cache["j"]
-            r, j = _eval_per_template(*args)
+            r, j = _eval_per_template(vals_arr)
             self._eval_cache.update(key=key, r=r, j=j)
             return r, j
 
@@ -4997,6 +5166,13 @@ class Model:
         try:
             if ext is not None and hasattr(ext, "probe"):
                 ext.probe(self)        # distributed: own rows; growth is collective
+            elif (getattr(self, "_fused", None)
+                  and os.environ.get("HYDROGEN_FUSED_PROBE", "1") != "0"):
+                # fused templates report their table-call boxes directly; the
+                # others are probed through their numpy templates
+                fused = self._fused
+                self._residual_only_values(numpy_only=True, skip=fused)
+                self._fused_probe(np.asarray(self.values, dtype=float))
             else:
                 self._residual_only_values(numpy_only=True)
         except Exception:                      # noqa: BLE001 - probing only
@@ -5008,7 +5184,7 @@ class Model:
 
     def eval_residuals(self, vars):
         self.set_vars_values(vars)
-        return self.lambdified_eqs(*self.values)
+        return self.lambdified_eqs(self.values)
 
     def make_row_evaluator(self, rows, residual_only=False, numpy_only=False,
                            local=False, plan=None):
@@ -5130,6 +5306,18 @@ class Model:
         return out
 
     def _row_evaluator(self, plan, n_eq, nnz, residual_only=False, numpy_only=False):
+        fused = getattr(self, "_fused", None) if not numpy_only else None
+        fz_plan = {}
+        if fused:
+            from .fused import jac_map
+            for k, (tid, eqr, idx_mat, jg, jout, jcol) in enumerate(plan):
+                fz = fused.get(tid)
+                if fz is None:
+                    continue
+                idx = np.ascontiguousarray(idx_mat, dtype=np.int64)
+                G = None if residual_only else jac_map(
+                    self._vec_template_n_out[tid], idx.shape[1], jout, jcol, jg)
+                fz_plan[k] = (fz, idx, np.asarray(eqr, dtype=np.int64), G)
         if residual_only:
             compiled = self._template_lambdas
             numpy_lambdas = getattr(self, "_template_lambdas_numpy", None) or compiled
@@ -5142,7 +5330,11 @@ class Model:
             def evaluate_r(values):
                 vals_arr = np.asarray(values, dtype=float)
                 r = np.zeros(n_eq)
-                for tid, eqr, idx_mat, _jg, _jout, _jcol in plan:
+                for k, (tid, eqr, idx_mat, _jg, _jout, _jcol) in enumerate(plan):
+                    f = fz_plan.get(k)
+                    if f is not None:
+                        f[0][1](vals_arr, f[1], f[2], r, *f[0][2]())
+                        continue
                     twin = self._res_only[tid]
                     if twin is None or compiled[tid] is not numpy_lambdas[tid]:
                         r[eqr] = _template_rows(compiled[tid], self._vec_template_use[tid],
@@ -5162,7 +5354,11 @@ class Model:
             r = np.zeros(n_eq)
             jvals = np.zeros(nnz)
             templates = self._template_lambdas
-            for tid, eqr, idx_mat, jg, jout, jcol in plan:
+            for k, (tid, eqr, idx_mat, jg, jout, jcol) in enumerate(plan):
+                f = fz_plan.get(k)
+                if f is not None:
+                    f[0][0](vals_arr, f[1], f[2], r, f[3], jvals, *f[0][2]())
+                    continue
                 out = _template_rows(templates[tid], self._vec_template_use[tid], idx_mat,
                                      vals_arr, self._vec_template_n_out[tid])
                 r[eqr] = out[0]
@@ -5805,7 +6001,7 @@ class Model:
             self.set_vars_values(self.get_vars_values())  # no-op write to refresh `values`
             if self._delta_with_kept_lu():
                 return
-            jac_vals = np.asarray(self._lambdified_jac_values(*self.values)).reshape(-1)
+            jac_vals = np.asarray(self._lambdified_jac_values(self.values)).reshape(-1)
             r = np.asarray(self.eval_residuals(self.get_vars_values())).reshape(-1)
             if self._delta_with_new_lu(jac_vals, r):
                 return
@@ -5855,7 +6051,7 @@ class Model:
         if mode == 'monolithic' and self._delta_with_kept_lu():
             return
         jac_vals = np.asarray(
-            self._lambdified_jac_values(*self.values)
+            self._lambdified_jac_values(self.values)
         ).reshape(-1)
         r = np.asarray(self.eval_residuals(self.get_vars_values())).reshape(-1)
         self._jac_fresh = True
@@ -6033,8 +6229,13 @@ class Model:
         from scipy.sparse import csc_matrix
         A = csc_matrix((jac_vals[self._jac_csc_perm], self._jac_csc_indices,
                         self._jac_csc_indptr), shape=(n, n), copy=False)
+        prev = getattr(self, "_lu_last", None)
+        if prev is not None and prev[0] is not self._jac_csc_perm:
+            prev = None
         self._lu_keep = None
-        solve = equilibrated_splu(A)
+        solve = equilibrated_splu(A, reuse=prev[1] if prev is not None else None)
+        # pivots and fill pattern carried to the next factorisation
+        self._lu_last = (self._jac_csc_perm, solve)
         self._lu_keep = {"solve": solve, "h": self._jac_step_h(),
                          "pattern": self._jac_csc_perm}
         self._jac_refresh = False
@@ -6043,7 +6244,7 @@ class Model:
         self.delta_values[:] = solve(r)
         return True
 
-    def _residual_only_values(self, numpy_only=False):
+    def _residual_only_values(self, numpy_only=False, skip=None):
         """Residual at the current `values` without the Jacobian entries
         (the kept-Jacobian iterations need only F).  Uses the residual-only
         twins of the numpy templates (`_residual_only_template`), built on
@@ -6065,9 +6266,16 @@ class Model:
             self._res_only_for = numpy_lambdas
         vals_arr = np.asarray(vals, dtype=float)
         r = np.zeros(self.delta_values.size)
+        fused = getattr(self, "_fused", None) if not numpy_only else None
+        fplan = self._fused_plan_serial() if fused else None
         for tid, twin in enumerate(self._res_only):
             eqr = self._vec_template_eq_rows[tid]
-            if eqr.size == 0:
+            if eqr.size == 0 or (skip is not None and tid in skip):
+                continue
+            fz = fused.get(tid) if fused else None
+            if fz is not None:
+                idx, eqr64, _G = fplan[tid]
+                fz[1](vals_arr, idx, eqr64, r, *fz[2]())
                 continue
             idx_mat = self._vec_template_input_idx[tid]
             full = compiled[tid] if not numpy_only else numpy_lambdas[tid]
@@ -6710,7 +6918,7 @@ class Model:
         jac_vals = None
         try:
             jac_vals = np.asarray(
-                self._lambdified_jac_values(*self.values), dtype=float
+                self._lambdified_jac_values(self.values), dtype=float
             ).reshape(-1)
         except Exception as exc:  # noqa: BLE001
             report["jacobian_error"] = f"{type(exc).__name__}: {exc}"
@@ -6789,7 +6997,7 @@ class Model:
             try:
                 self.set_scheme_coeffs(*_CN_COEFFS)
                 self.set_dt(dt_rep)
-                jv2 = np.asarray(self._lambdified_jac_values(*self.values),
+                jv2 = np.asarray(self._lambdified_jac_values(self.values),
                                  dtype=float).reshape(-1)
             except Exception:  # noqa: BLE001
                 jv2 = None

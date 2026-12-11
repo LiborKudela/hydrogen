@@ -1,0 +1,442 @@
+"""Fused template kernels: one numba loop over a template's instances.
+
+The numba templates of `Model._jit_vectorised_templates` are written in
+NumPy style -- each CSE line is a whole-array operation over the template's
+instances, so a template of a few hundred lines allocates a few hundred
+temporaries, and its outputs are then copied out and scattered into the
+residual and the Jacobian values by fancy indexing.  A *fused* kernel is the
+same straight-line code turned inside out:
+
+    for c in range(n_inst):
+        <placeholders read from the value vector by index>
+        <the CSE lines on scalars>
+        r[eqr[c]] = <residual>
+        jv[G[k, c]] = <Jacobian entry k>          (k = 1 .. n_out-1)
+
+so everything of one instance stays in registers, nothing is allocated and
+the results land in place.  Two more savings come with it:
+
+* a *residual-only* twin (dead code after the residual dropped) for the
+  kept-Jacobian Newton iterations, which so far ran the full numba template
+  and threw the Jacobian entries away;
+* the property-table calls of one point -- ``rho(p, h)``, ``drho/dp(p, h)``,
+  ``drho/dh(p, h)`` ... -- become one `_KS6` call returning all six
+  components, so the table search and the patch are done once per point.
+
+The kernels evaluate the identical floating-point expressions in the
+identical order, so the residual and Jacobian values are bit-identical to
+the array templates (`tests/test_fused.py`).  All fused kernels of a model
+are written to ONE generated module in ``<lambda cache>/fused/`` (named by
+the hash of its text and of this file), compiled with numba's disk cache.
+
+``HYDROGEN_FUSED=0`` keeps the array templates.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib.util
+import inspect
+import math
+import os
+import sys
+
+import numpy as np
+
+__all__ = ["enabled", "kernel_sources", "build_module", "jac_map"]
+
+
+def enabled() -> bool:
+    return os.environ.get("HYDROGEN_FUSED", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+# --------------------------------------------------------------------------- #
+# scalar helpers the generated kernels import (inlined by numba)
+# --------------------------------------------------------------------------- #
+def _where_py(c, a, b):
+    return a if c else b
+
+
+def _tab_point_py(pk, hk, x, y, A, lim):
+    """All six components ``(f, f_p, f_h, f_pp, f_ph, f_hh)`` of a table
+    surface at one point -- the per-element body of
+    `tabulated._tab_kernel_py`, operation for operation (same rounding)."""
+    p_min, p_max, h_min, h_max = lim[0], lim[1], lim[2], lim[3]
+    positive = lim[4] != 0.0
+    log_p = lim[5] != 0.0
+    nx2 = x.shape[0] - 2
+    ny2 = y.shape[0] - 2
+    pc = min(max(pk, p_min), p_max)
+    hc = min(max(hk, h_min), h_max)
+    xc = math.log(pc) if log_p else pc
+    i = np.searchsorted(x, xc) - 1
+    if i < 0:
+        i = 0
+    elif i > nx2:
+        i = nx2
+    j = np.searchsorted(y, hc) - 1
+    if j < 0:
+        j = 0
+    elif j > ny2:
+        j = ny2
+    hx = x[i + 1] - x[i]
+    hy = y[j + 1] - y[j]
+    u = (xc - x[i]) / hx
+    v = (hc - y[j]) / hy
+    s0 = s1 = s2 = s3 = 0.0
+    d0 = d1 = d2 = d3 = 0.0
+    e0 = e1 = e2 = e3 = 0.0
+    for m in range(4):
+        a0 = A[i, j, m, 0]
+        a1 = A[i, j, m, 1]
+        a2 = A[i, j, m, 2]
+        a3 = A[i, j, m, 3]
+        sv = ((a3 * v + a2) * v + a1) * v + a0
+        sdv = (3.0 * a3 * v + 2.0 * a2) * v + a1
+        sddv = 6.0 * a3 * v + 2.0 * a2
+        if m == 0:
+            s0, d0, e0 = sv, sdv, sddv
+        elif m == 1:
+            s1, d1, e1 = sv, sdv, sddv
+        elif m == 2:
+            s2, d2, e2 = sv, sdv, sddv
+        else:
+            s3, d3, e3 = sv, sdv, sddv
+    f = ((s3 * u + s2) * u + s1) * u + s0
+    fx = ((3.0 * s3 * u + 2.0 * s2) * u + s1) / hx
+    fxx = (6.0 * s3 * u + 2.0 * s2) / (hx * hx)
+    fy = (((d3 * u + d2) * u + d1) * u + d0) / hy
+    fxy = ((3.0 * d3 * u + 2.0 * d2) * u + d1) / (hx * hy)
+    fyy = (((e3 * u + e2) * u + e1) * u + e0) / (hy * hy)
+    if log_p:
+        ip = 1.0 / pc
+        fpp = (fxx - fx) * ip * ip
+        fp = fx * ip
+        fph = fxy * ip
+    else:
+        fp, fpp, fph = fx, fxx, fxy
+    dp = pk - pc
+    dh = hk - hc
+    if dp != 0.0 or dh != 0.0:
+        if positive:
+            uarg = (fp * dp + fy * dh) / f
+            if uarg > 40.0:
+                uarg = 40.0
+            elif uarg < -40.0:
+                uarg = -40.0
+            g = math.exp(uarg)
+            f *= g
+            fp *= g
+            fy *= g
+            fpp *= g
+            fph *= g
+            fyy *= g
+        else:
+            f = f + fp * dp + fy * dh
+    return f, fp, fy, fpp, fph, fyy
+
+
+_HELPERS = None
+
+
+def helpers():
+    """``{"_where": ..., "_tab_point": ...}``: the numba-compiled helpers
+    (built on first use; the generated modules import them from here)."""
+    global _HELPERS
+    if _HELPERS is None:
+        from numba import njit
+        _HELPERS = {
+            "_where": njit(cache=True, nogil=True, inline="always")(_where_py),
+            "_tab_point": njit(cache=True, nogil=True, inline="always")(_tab_point_py),
+        }
+    return _HELPERS
+
+
+def __getattr__(name):            # `from hydrogen.fused import _where, _tab_point`
+    if name in ("_where", "_tab_point"):
+        return helpers()[name]
+    raise AttributeError(name)
+
+
+# --------------------------------------------------------------------------- #
+# source generation
+# --------------------------------------------------------------------------- #
+def _loads(node):
+    return {n.id for n in ast.walk(node)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+
+
+class _Unsupported(ValueError):
+    """The template source is not the straight-line shape expected."""
+
+
+def _parse(src):
+    tree = ast.parse(src)
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        raise _Unsupported("not a single function")
+    fdef = tree.body[0]
+    *assigns, ret = fdef.body
+    if (not isinstance(ret, ast.Return)
+            or not isinstance(ret.value, (ast.List, ast.Tuple))
+            or not ret.value.elts):
+        raise _Unsupported("no tuple return")
+    for a in assigns:
+        if not (isinstance(a, ast.Assign) and len(a.targets) == 1
+                and isinstance(a.targets[0], ast.Name)):
+            raise _Unsupported("not straight-line assignments")
+    return fdef, assigns, list(ret.value.elts)
+
+
+def _calls_in(node, call_names):
+    """The table calls in ``node``, outermost first."""
+    return [n for n in ast.walk(node) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id in call_names]
+
+
+def _kernel(name, src, call_names, mode):
+    """Source of one fused kernel and the free names it reads.
+
+    ``mode``:
+
+    * ``"full"`` -- ``name(_vals, _idx, _eqr, _r, _G, _jv, <tables>)``:
+      residual and Jacobian entries;
+    * ``"res"`` -- ``name(_vals, _idx, _eqr, _r, <tables>)``: the residual;
+    * ``"probe"`` -- ``name(_vals, _idx, _box, <tables>)``: the (p, h) box
+      of every table call the residual makes (``_box[g] = p_min, p_max,
+      h_min, h_max`` of table group ``g``; finite points with p > 0 only,
+      as `TabulatedMedium._probe_note`), computing only what those
+      arguments need.
+    """
+    fdef, assigns, outs = _parse(src)
+    args = [a.arg for a in fdef.args.args]
+    ph = [a for a in args if not a.startswith("_tab")]
+    tabs = [a for a in args if a.startswith("_tab")]
+    probe_only = {}                      # assign index -> statement probed, not kept
+    if mode in ("res", "probe"):
+        need = _loads(outs[0])
+        keep = []
+        for a in reversed(assigns):
+            if a.targets[0].id in need:
+                keep.append(a)
+                need |= _loads(a.value)
+        assigns = keep[::-1]
+        outs = outs[:1]
+    if mode == "probe":
+        # keep what the call arguments need; a statement whose value is not
+        # needed only has its calls probed
+        need = set()
+        for c in _calls_in(outs[0], call_names):
+            for arg in c.args[:2]:
+                need |= _loads(arg)
+        keep = []
+        for i in range(len(assigns) - 1, -1, -1):
+            a = assigns[i]
+            if a.targets[0].id in need:
+                keep.append(a)
+                need |= _loads(a.value)
+            else:
+                calls = _calls_in(a.value, call_names)
+                if calls:
+                    probe_only[len(keep)] = a
+                    keep.append(None)
+                    for c in calls:
+                        for arg in c.args[:2]:
+                            need |= _loads(arg)
+        keep = keep[::-1]
+        n = len(keep)
+        probe_only = {n - 1 - k: v for k, v in probe_only.items()}
+        assigns = keep
+
+    # names read, BEFORE the table calls are grouped (their arguments move
+    # into the `_tab_point` lines)
+    used = set()
+    for i, a in enumerate(assigns):
+        if a is not None:
+            used |= _loads(a.value)
+        else:
+            for c in _calls_in(probe_only[i].value, call_names):
+                for arg in c.args[:2]:
+                    used |= _loads(arg)
+    for o in outs:
+        if mode == "probe":
+            for c in _calls_in(o, call_names):
+                for arg in c.args[:2]:
+                    used |= _loads(arg)
+        else:
+            used |= _loads(o)
+    defined = set(args) | {a.targets[0].id for a in assigns if a is not None}
+    free = used - defined - set(call_names) - {"where"}
+    # one `_tab_point` per distinct (table, p, h); components from its tuple
+    seen: dict = {}
+    boxed: set = set()
+    pre: dict = {}
+
+    def _check(node):
+        if (len(node.args) != 7 or not isinstance(node.args[6], ast.Constant)
+                or node.keywords or not isinstance(node.args[2], ast.Name)):
+            raise _Unsupported("unexpected table call")
+
+    def _box_lines(at, node, key):
+        if mode != "probe" or key in boxed:
+            return
+        boxed.add(key)
+        g = node.args[2].id[len("_tab"):].split("_", 1)[0]
+        p, h = ast.unparse(node.args[0]), ast.unparse(node.args[1])
+        lines = pre.setdefault(at, [])
+        lines += [f"_pp = {p}", f"_hh = {h}",
+                  "if _pp > 0.0 and math.isfinite(_pp) and math.isfinite(_hh):"]
+        for q, (op, v) in enumerate((("<", "_pp"), (">", "_pp"), ("<", "_hh"), (">", "_hh"))):
+            lines += [f"    if {v} {op} _box[{g}, {q}]:", f"        _box[{g}, {q}] = {v}"]
+
+    class _Group(ast.NodeTransformer):
+        def __init__(self, at):
+            self.at = at
+
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Name) and node.func.id in call_names:
+                _check(node)
+                key = ast.unparse(ast.Tuple(node.args[:6], ast.Load()))
+                _box_lines(self.at, node, key)
+                if key not in seen:
+                    k = len(seen)
+                    seen[key] = k
+                    pre.setdefault(self.at, []).append(
+                        ", ".join(f"_t{k}_{q}" for q in range(6))
+                        + f" = _tab_point({key[1:-1]})")
+                return ast.Name(f"_t{seen[key]}_{int(node.args[6].value)}", ast.Load())
+            if isinstance(node.func, ast.Name) and node.func.id == "where":
+                node.func = ast.Name("_where", ast.Load())
+            return node
+
+    def _probe_calls(at, node):
+        """Probe the table calls of ``node`` without computing their values
+        (arguments that themselves hold table calls are evaluated)."""
+        for c in _calls_in(node, call_names):
+            _check(c)
+        top = []
+        for c in _calls_in(node, call_names):
+            if not any(c is not t and any(c is d for d in ast.walk(t)) for t in top):
+                top.append(c)
+        for c in top:
+            c.args[:2] = [_Group(at).visit(arg) for arg in c.args[:2]]
+            _box_lines(at, c, ast.unparse(ast.Tuple(c.args[:6], ast.Load())))
+
+    out_stmts = []
+    for i, a in enumerate(assigns):
+        if a is None:
+            _probe_calls(i, probe_only[i].value)
+            out_stmts.append(None)
+        else:
+            out_stmts.append(_Group(i).visit(a))
+    if mode == "probe":
+        _probe_calls(len(assigns), outs[0])
+        outs = []
+    else:
+        outs = [_Group(len(assigns)).visit(o) for o in outs]
+
+    I = "        "
+    body = [f"{I}{p} = _vals[_idx[{k}, _c]]" for k, p in enumerate(ph) if p in used]
+    for i, a in enumerate(out_stmts):
+        body += [I + line for line in pre.get(i, [])]
+        if a is not None:
+            body.append(I + ast.unparse(a))
+    body += [I + line for line in pre.get(len(out_stmts), [])]
+    if outs:
+        body.append(f"{I}_r[_eqr[_c]] = {ast.unparse(outs[0])}")
+    for k in range(1, len(outs)):
+        body.append(f"{I}_g = _G[{k}, _c]")
+        body.append(f"{I}if _g >= 0:")
+        body.append(f"{I}    _jv[_g] = {ast.unparse(outs[k])}")
+    if not body:
+        body.append(f"{I}pass")
+    sig = {"full": ["_vals", "_idx", "_eqr", "_r", "_G", "_jv"],
+           "res": ["_vals", "_idx", "_eqr", "_r"],
+           "probe": ["_vals", "_idx", "_box"]}[mode] + tabs
+    text = ("@njit(cache=True, nogil=True)\n"
+            f"def {name}({', '.join(sig)}):\n"
+            "    for _c in range(_idx.shape[1]):\n" + "\n".join(body) + "\n")
+    return text, free
+
+
+def kernel_sources(tid, src, call_names):
+    """``(full_source, residual_source, probe_source, free names)`` of
+    template ``tid``'s fused kernels, from its numba template source
+    (`Model._numba_export`).  Raises ValueError when the source does not
+    have the expected shape."""
+    call_names = set(call_names)
+    full, f1 = _kernel(f"fused_full_{tid}", src, call_names, "full")
+    res, f2 = _kernel(f"fused_res_{tid}", src, call_names, "res")
+    probe, f3 = _kernel(f"fused_probe_{tid}", src, call_names, "probe")
+    return full, res, probe, f1 | f2 | f3
+
+
+def _free_name_line(name):
+    if name in ("numpy", "math"):
+        return ""
+    if name in ("nan", "inf", "pi", "e"):
+        return f"{name} = {repr(float(getattr(np, name)))}" if name != "nan" \
+            else "nan = float('nan')"
+    if hasattr(np, name):
+        return f"from numpy import {name}"
+    raise _Unsupported(f"free name {name!r}")
+
+
+def build_module(parts, cache_dir):
+    """Write the generated kernels ``parts`` (``{tid: (full, res, probe,
+    free)}``) as one module under ``<cache_dir>/fused/`` and import it.
+    Returns the module (kernels as attributes ``fused_full_<tid>``,
+    ``fused_res_<tid>``, ``fused_probe_<tid>``)
+    or None when nothing could be written."""
+    free = set()
+    for *_srcs, names in parts.values():
+        free |= names
+    head = ["import math", "import numpy", "from numba import njit",
+            "from hydrogen.fused import _where, _tab_point"]
+    head += sorted(line for line in map(_free_name_line, free) if line)
+    text = "\n".join(head) + "\n\n\n" + "\n\n".join(
+        part for tid in sorted(parts) for part in parts[tid][:-1])
+    import numba
+    with open(__file__) as fh:
+        me = fh.read()
+    digest = hashlib.sha1((text + me + numba.__version__).encode()).hexdigest()[:20]
+    folder = os.path.join(str(cache_dir), "fused")
+    path = os.path.join(folder, f"fz_{digest}.py")
+    os.makedirs(folder, exist_ok=True)
+    if not os.path.exists(path):                  # never rewrite: numba keys on mtime
+        tmp = f"{path}.tmp{os.getpid()}"
+        with open(tmp, "w") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    modname = f"_hydrogen_fused_{digest}"
+    mod = sys.modules.get(modname)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(modname, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[modname] = mod             # numba's cache re-imports it by name
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(modname, None)
+            raise
+    return mod
+
+
+def jac_map(n_out, n_inst, jout, jcol, jg):
+    """``G[k, c]``: the Jacobian-value slot of output ``k`` of instance
+    ``c`` (-1: not stored), from a plan's ``(jout, jcol, jg)`` scatter."""
+    G = np.full((int(n_out), int(n_inst)), -1, dtype=np.int64)
+    if len(jg):
+        G[np.asarray(jout), np.asarray(jcol)] = np.asarray(jg, dtype=np.int64)
+    return G
+
+
+def cache_hits(fn):
+    """True when numba loaded ``fn``'s compiled code from the disk cache."""
+    stats = getattr(fn, "stats", None)
+    return sum(getattr(stats, "cache_hits", {}).values()) > 0
+
+
+def source_of(fn):
+    return getattr(fn, "__hydrogen_source__", None) or inspect.getsource(fn)

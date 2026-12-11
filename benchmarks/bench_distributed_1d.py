@@ -26,6 +26,8 @@ import time
 import warnings
 from pathlib import Path
 
+import numpy as np
+
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -118,6 +120,8 @@ def main(argv=None):
     ap.add_argument("--segments", type=int, default=None)
     ap.add_argument("--stop", type=float, default=None)
     ap.add_argument("--solver", default="schur")
+    ap.add_argument("--save-state", default=None,
+                    help="rank 0 writes the final value vector (.npy) here")
     ap.add_argument("--profile", default=None,
                     help="cProfile of the run on rank 0, written to this file")
     a = ap.parse_args(argv)
@@ -177,6 +181,8 @@ def main(argv=None):
                t_end=float(m.get_t_value()))
     if d is not None:
         out.update({k: v for k, v in d.stats.items() if isinstance(v, (int, float))})
+    if comm.rank == 0 and a.save_state:
+        np.save(a.save_state, np.asarray(m.values, dtype=float))
     if comm.rank == 0:
         print("JSON" + json.dumps({k: (round(v, 4) if isinstance(v, float) else v)
                                    for k, v in out.items()}), flush=True)
