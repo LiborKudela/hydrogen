@@ -109,3 +109,41 @@ def test_policy_is_validated():
     m, _ = _front("newton", stop=0.2)
     with pytest.raises(ValueError):
         next(m.iter_run(stop_time=1.0, dt=0.1, strategy="fixed", jacobian="secant"))
+
+
+def _noisy_run(monkeypatch, floor, sigma=1e-8, stop=4.0):
+    """Continue the front with rounding-like noise of RMS ``sigma`` (scaled
+    units) added to every fresh Newton step.  The step norm then stalls at
+    a few hundred x sigma on these ~1800 unknowns: 1e-8 stalls at a few
+    1e-6, above `tol` = 1e-6 in the 2-norm, below 0.1 x tol per unknown."""
+    monkeypatch.setenv("HYDROGEN_NEWTON_FLOOR", "1" if floor else "0")
+    m, _ = _front("adaptive", N=100, stop=0.5)
+    rng = np.random.default_rng(3)
+    scale = 1.0 / np.asarray(m._var_inv_scales) if m._var_scaling_active else 1.0
+    orig = m.update_delta
+
+    def noisy():
+        orig()
+        m.delta_values += sigma * rng.standard_normal(m.delta_values.size) * scale
+    m.update_delta = noisy
+    m.jac_stats = {"factorisations": 0, "reuses": 0}
+    with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        s = m.run(strategy={"name": "tr_bdf2", "tol_local": 1e-3, "atol": 1.0},
+                  stop_time=stop, dt_start=0.1, dt_max=5.0, grow=3.0, max_iter=30,
+                  max_retries=4, raise_on_no_convergence=False, jacobian="adaptive")
+    return m, s
+
+
+def test_newton_accepts_the_round_off_floor(monkeypatch):
+    """A step norm that stops shrinking under fresh Jacobians at a noise
+    level tiny per unknown is converged (`Model._FLOOR_RMS`); without the
+    test every attempt runs to `max_iter` and is rejected."""
+    m, s = _noisy_run(monkeypatch, True)
+    assert s["stop_reason"] == "stop_time" and s["rejections"] == 0, s.get("error")
+    assert m.jac_stats.get("floor_accepts", 0) > 0
+    m0, s0 = _noisy_run(monkeypatch, False)
+    assert s0["rejections"] > 0 or s0["stop_reason"] != "stop_time", s0
+    # a stall far above the per-unknown noise level is NOT accepted
+    m2, s2 = _noisy_run(monkeypatch, True, sigma=4e-8, stop=1.5)
+    assert m2.jac_stats.get("floor_accepts", 0) == 0

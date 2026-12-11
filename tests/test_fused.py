@@ -78,7 +78,7 @@ def test_generator_uses_the_value_lookup_when_no_derivative_is_read():
            "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"
            "    x1 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 1)\n"
            "    return (_jac_ph_0*x0, x0, _jac_ph_0*x1)\n")
-    full, res, probe, free = fused.kernel_sources(5, src, {"K"})
+    full, res, probe, _fpar, _rpar, free = fused.kernel_sources(5, src, {"K"})
     assert "_tab_value(" in res and "_tab_point(" not in res
     assert "_tab_point(" in full and "_tab_value(" not in full
 
@@ -90,7 +90,7 @@ def test_generator_groups_table_points_and_drops_jacobian_code():
            "    x2 = where(x0 > 0, _jac_ph_2, -_jac_ph_2)\n"
            "    x3 = 2*x2\n"
            "    return (x0 + x1, x3, 1)\n")
-    full, res, probe, free = fused.kernel_sources(4, src, {"K"})
+    full, res, probe, _fpar, _rpar, free = fused.kernel_sources(4, src, {"K"})
     # rho and drho/dh at the same (p, h): ONE table evaluation
     assert full.count("_tab_point(") == 1 and res.count("_tab_point(") == 1
     # the probe records the (p, h) box of that point without evaluating it
@@ -211,3 +211,45 @@ def test_evaluators_take_the_value_array_or_scalars(cache_dir, monkeypatch):
     j2 = np.asarray(m._lambdified_jac_values(*v)).copy()
     np.testing.assert_array_equal(r1, r2)
     np.testing.assert_array_equal(j1, j2)
+
+
+def test_threaded_kernels_are_bit_identical_to_serial(cache_dir, monkeypatch):
+    """The ``prange`` twins (`hydrogen.parallel`) give the same residual and
+    Jacobian values and the same run as the serial kernels."""
+    from hydrogen import parallel
+    monkeypatch.setattr(parallel, "PAR_MIN_INSTANCES", 1)
+    try:
+        parallel.set_threads(1)
+        m1, so = _fill_model(monkeypatch, True)
+        ev1 = _evaluations(m1)
+        parallel.set_threads(3)
+        m3, _ = _fill_model(monkeypatch, True)
+        assert all(fz[4] is not None and fz[4].signatures for fz in m3._fused.values())
+        ev3 = _evaluations(m3)
+        for k in ev1:
+            np.testing.assert_array_equal(ev3[k], ev1[k], err_msg=k)
+        s3, v3 = _run(m3, so)
+        parallel.set_threads(1)
+        s1, v1 = _run(m1, so)
+        assert s3["steps"] == s1["steps"]
+        np.testing.assert_array_equal(v3, v1)
+    finally:
+        parallel.set_threads(1)
+
+
+def test_thread_budget_resolution(monkeypatch):
+    from hydrogen import parallel
+    monkeypatch.setattr(parallel, "physical_cores", lambda: 12)
+    monkeypatch.setattr(parallel, "local_ranks", lambda: 4)
+    assert parallel.resolve(0) == parallel.resolve("auto") == 3
+    assert parallel.resolve(5) == 5
+    monkeypatch.setattr(parallel, "local_ranks", lambda: 30)
+    assert parallel.resolve(None) == 1
+    try:
+        parallel.set_threads(2)
+        assert parallel.use_parallel(parallel.PAR_MIN_INSTANCES)
+        assert not parallel.use_parallel(parallel.PAR_MIN_INSTANCES - 1)
+        parallel.set_threads(1)
+        assert not parallel.use_parallel(10 ** 6)
+    finally:
+        parallel.set_threads(1)

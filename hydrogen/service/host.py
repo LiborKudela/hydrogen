@@ -770,11 +770,17 @@ class _Engine:
         rt = self._require(args["system_id"])
         opts = {k: args[k] for k in _INSTANTIATE_OPTS if k in args}
         dist = args.get("distribute_1d", "auto")
+        threads = args.get("threads")
+        if threads is not None:
+            # per-rank thread budget of the compiled kernels (`hydrogen.parallel`);
+            # set before instantiate so their threaded twins compile now
+            from .. import parallel
+            parallel.set_threads(threads)
         # followers gather their own medium modules (they hold CoolProp
         # states, which do not pickle)
         lean = _lean_instantiate(rt.model, dist)
         self._broadcast({"op": "instantiate", "sid": rt.id, "opts": dict(opts),
-                         "distribute_1d": dist, "lean": lean})
+                         "distribute_1d": dist, "lean": lean, "threads": threads})
         opts.setdefault("aditional_modules", _gather_modules(rt.model))
         with _capture_logs(self._bus, rt.id, self._rank), \
                 _capture_warnings(self._bus, rt.id, self._rank,
@@ -1520,6 +1526,9 @@ def _follower_op(op, systems):
         fs = systems[op["sid"]]
         opts = dict(op["opts"])
         dist = op.get("distribute_1d", "auto")
+        if op.get("threads") is not None:
+            from .. import parallel
+            parallel.set_threads(op["threads"])
         if op.get("lean"):
             from ..runtime import follow_instantiate
             fs.model = None

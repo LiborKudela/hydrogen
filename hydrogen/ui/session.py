@@ -66,13 +66,15 @@ class SimulationSession:
     :meth:`shutdown` tears the host down (e.g. on app exit).
     """
 
-    def __init__(self, host_workers: int = 1, distribute_1d="auto"):
+    def __init__(self, host_workers: int = 1, distribute_1d="auto", threads=0):
         self._service = None             # hd.HostService
         # Host type: 1 = serial host process, > 1 = MPI host under mpirun with
         # that many ranks; `distribute_1d` how an MPI host splits a pure 1-D
         # model (see `hydrogen.service.host._apply_distribution`).
         self._host_workers = max(1, int(host_workers))
         self._distribute_1d = distribute_1d
+        # compiled-kernel threads per rank (`hydrogen.parallel`; 0 = auto)
+        self._threads = threads
         self._sysp = None                # hd.SystemProxy (the live model)
         # The proxy of a build that is currently compiling on the host.  It is
         # exposed (separately from `_sysp`, which is only set once the build
@@ -439,6 +441,7 @@ class SimulationSession:
         try:
             log(f"instantiating model with {inst_kw} … (compiling DAE)", "status")
             host_kw = dict(inst_kw)
+            host_kw["threads"] = self._threads
             if self._host_workers > 1:
                 host_kw["distribute_1d"] = self._distribute_1d
             sysp.instantiate(**host_kw)    # blocking; abort() kills the host -> raises
@@ -478,11 +481,16 @@ class SimulationSession:
     def distribute_1d(self):
         return self._distribute_1d
 
-    def set_host_config(self, workers: int, distribute_1d="auto") -> bool:
+    @property
+    def threads(self):
+        return self._threads
+
+    def set_host_config(self, workers: int, distribute_1d="auto", threads=None) -> bool:
         """Change the host type.  A different rank count stops the running host
         (its model and any run with it); the next build starts the new one.  A
-        different 1-D distribution mode only forces the next build to
-        re-instantiate.  Returns True when anything changed."""
+        different 1-D distribution mode or thread count (``None``: keep) only
+        forces the next build to re-instantiate.  Returns True when anything
+        changed."""
         workers = max(1, int(workers))
         changed = False
         if workers != self._host_workers:
@@ -493,6 +501,11 @@ class SimulationSession:
             self._distribute_1d = distribute_1d
             with self._lock:
                 self._sig = None             # rebuild on next ensure_built
+            changed = True
+        if threads is not None and threads != self._threads:
+            self._threads = threads
+            with self._lock:
+                self._sig = None             # applied by the next instantiate
             changed = True
         return changed
 

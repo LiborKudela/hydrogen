@@ -66,6 +66,16 @@ class _NumLib:
     Min = staticmethod(min)
 
 
+class _ArrLib:
+    """Array math namespace mirroring `_SymLib` (the run-time Peclet check
+    over all faces at once)."""
+    Abs = staticmethod(np.abs)
+    sqrt = staticmethod(np.sqrt)
+    log = staticmethod(np.log)
+    Max = staticmethod(np.maximum)
+    Min = staticmethod(np.minimum)
+
+
 def _reference_cp(medium, p=101325.0, T=293.15):
     """Reference isobaric heat capacity cp = (dh/dT)_p [J/(kg*K)] at a standard
     state, used as a *constant* in the Nusselt correlation's Prandtl number and
@@ -1801,6 +1811,8 @@ class SegmentedChannel(Model):
         cp = self._cp_std
         Dh = self.D
         dx = self.L / self.N
+        if self.dispersion_func == self.get_general_dispersion and self.N > 1:
+            return self._max_cell_peclet_vectorised(cp, Dh, dx)
         worst = None
         for j in range(1, self.N):
             try:
@@ -1822,6 +1834,41 @@ class SegmentedChannel(Model):
             pe = abs(w) * dx / D_eff
             worst = pe if worst is None else max(worst, pe)
         return worst
+
+    def _max_cell_peclet_vectorised(self, cp, Dh, dx):
+        """`_max_cell_peclet_runtime` for the built-in general dispersion: all
+        interior faces at once (the per-face loop costs ~60 ms per step at
+        10,000 cells)."""
+        refs = getattr(self, "_peclet_refs", None)
+        if refs is None:
+            try:
+                N = self.N
+                refs = ([self[f'w_{j}'] for j in range(1, N)],
+                        [self[f'rhoc_{j}'] for j in range(N)],
+                        [self[f'kc_{j}'] for j in range(N)],
+                        [self[f'mu_{j}'] for j in range(1, N)])
+            except KeyError:
+                refs = False
+            self._peclet_refs = refs
+        if refs is False:
+            return None
+        try:
+            w, rhoc, kc, mu = (np.array([v.value for v in r], dtype=float) for r in refs)
+        except (TypeError, ValueError):
+            return None
+        rho = 0.5 * (rhoc[:-1] + rhoc[1:])
+        k = 0.5 * (kc[:-1] + kc[1:])
+        ok = (rho > 0.0) & (k > 0.0)
+        if not ok.any():
+            return None
+        w, rho, k, mu = w[ok], rho[ok], k[ok], mu[ok]
+        alpha = k / (rho * cp)
+        nu = np.where(mu > 0.0, mu, self._mu_std) / rho
+        with np.errstate(all="ignore"):
+            D_eff = self._general_dispersion(w, Dh, alpha, nu, _ArrLib)
+            pe = np.abs(w) * dx / D_eff
+        pe = pe[np.isfinite(pe) & (D_eff > 0.0)]
+        return float(pe.max()) if pe.size else None
 
     def runtime_diagnostics(self):
         """Run-time cell-Peclet check against the *actual* solved velocities,

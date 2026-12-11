@@ -292,19 +292,23 @@ def _refactor_lu_class():
     return RefactorLU
 
 
-def equilibrated_splu(A, reuse=None):
-    """Factor ``A`` (CSC) once, after the same equilibration as
-    `_equilibrated_splu_solve`; returns ``solve(b) -> x``.  Used by the
-    Jacobian-reuse Newton path, which solves many right-hand sides against one
-    factorisation.
+def _equilibrate_kernel():
+    try:
+        from .sparse_lu import equilibrate_kernel
+    except Exception:                                   # noqa: BLE001 - no numba
+        return None
+    return equilibrate_kernel
 
-    ``reuse``: a ``solve`` an earlier call returned for a matrix of the same
-    sparsity pattern.  Its pivots and fill pattern are then reused
-    (`hydrogen.sparse_lu.RefactorLU`, ~15x cheaper than SuperLU) unless a
-    pivot is rejected, when SuperLU factors afresh.  The earlier ``solve`` is
-    invalid afterwards (its factors are overwritten).  ``solve.factor`` is
-    the refactorable LU (None when SuperLU's own factors are used)."""
+
+def equilibrate(A):
+    """Two-sided max-norm equilibration of ``A`` (CSC): ``(A_s, dr, dc)``
+    with ``A_s = diag(dr) A diag(dc)`` (rows first, then the columns of the
+    row-scaled matrix), as `_equilibrated_splu_solve`."""
     n = A.shape[0]
+    kern = _equilibrate_kernel()
+    if kern is not None:
+        data, dr, dc = kern(n, A.indptr, A.indices, np.ascontiguousarray(A.data, dtype=float))
+        return _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False), dr, dc
     row_idx = A.indices
     col_idx = np.repeat(np.arange(n, dtype=np.intp), np.diff(A.indptr))
     absd = np.abs(A.data)
@@ -319,10 +323,39 @@ def equilibrated_splu(A, reuse=None):
     dc = 1.0 / c_max
     data = data * dc[col_idx]
     A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
+    return A_s, dr, dc
+
+
+def equilibrated_splu(A, reuse=None):
+    """Factor ``A`` (CSC) once, after `equilibrate`; returns ``solve(b) ->
+    x``.  The one sparse factorisation of every Newton path: the serial
+    kept-Jacobian solve, and both distributed 1-D solvers (rank-0 LU and the
+    interior blocks of the Schur split, `hydrogen.distributed`).
+
+    ``reuse``: a ``solve`` an earlier call returned for a matrix of the same
+    sparsity pattern.  Its pivots and fill pattern are then reused
+    (`hydrogen.sparse_lu.RefactorLU`, ~15x cheaper than SuperLU) unless a
+    pivot is rejected, when SuperLU factors afresh.  The earlier ``solve`` is
+    invalid afterwards (its factors are overwritten).  Attributes of
+    ``solve``:
+
+    * ``factor`` -- the refactorable LU (None when SuperLU's own factors are
+      used);
+    * ``solve_t(b)`` -- ``A^T x = b``;
+    * ``solve_many(B)`` / ``solve_many_t(B)`` -- the columns of ``B``
+      (n x k) in one pass;
+    * ``fresh`` -- SuperLU picked the pivots (not a refactorisation);
+    * ``scaled`` / ``scaled_t`` -- solves with the equilibrated matrix
+      ``A_s`` itself (and its transpose), e.g. for a conditioning estimate.
+
+    Raises RuntimeError when SuperLU finds ``A`` exactly singular."""
+    A_s, dr, dc = equilibrate(A)
     factor = None
     prev = getattr(reuse, "factor", None) if reuse is not None else None
+    reused = False
     if prev is not None and prev.same_pattern(A_s) and prev.refactor(A_s.data):
         factor = prev
+        reused = True
         _LU_STATS["refactored"] += 1
     else:
         cls = _refactor_lu_class()
@@ -335,13 +368,40 @@ def equilibrated_splu(A, reuse=None):
                 factor = None
         _LU_STATS["superlu"] += 1
     if factor is not None:
-        lu = factor.solve
+        lu, lu_t = factor.solve, factor.solve_t
+        lu_many, lu_many_t = factor.solve_many, factor.solve_many_t
     else:
-        lu = lu_solver(_spla.splu(A_s))
+        slu = _spla.splu(A_s)
+        lu, lu_t = lu_solver(slu), lu_solver_t(slu)
+
+        def _columns(f):
+            def many(B):
+                B = np.asarray(B, dtype=float)
+                return (np.column_stack([f(B[:, k]) for k in range(B.shape[1])])
+                        if B.shape[1] else np.zeros_like(B))
+            return many
+        lu_many, lu_many_t = _columns(lu), _columns(lu_t)
 
     def solve(b):
         return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
+
+    def solve_t(b):
+        return dr * lu_t(dc * np.asarray(b, dtype=float).reshape(-1))
+
+    def solve_many(B):
+        B = np.asarray(B, dtype=float)
+        return dc[:, None] * lu_many(dr[:, None] * B)
+
+    def solve_many_t(B):
+        B = np.asarray(B, dtype=float)
+        return dr[:, None] * lu_many_t(dc[:, None] * B)
     solve.factor = factor
+    solve.fresh = reused is False
+    solve.solve_t = solve_t
+    solve.solve_many = solve_many
+    solve.solve_many_t = solve_many_t
+    solve.scaled = lu
+    solve.scaled_t = lu_t
     return solve
 
 

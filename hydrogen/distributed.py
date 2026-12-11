@@ -217,8 +217,10 @@ class Distributed1DNewton:
         slots = part.pop("slots")
         self._row_eval = root.make_row_evaluator(None, plan=part)
         self._res_eval = root.make_row_evaluator(None, residual_only=True, plan=part)
-        self._probe_eval = root.make_row_evaluator(None, residual_only=True,
-                                                   numpy_only=True, plan=part)
+        # table-growth probe of the own rows, split as the serial one
+        # (`Model._probe_split`): fused templates report their boxes, the
+        # others run through their numpy templates
+        self._probe_eval, self._probe_fused = root._probe_split(part)
         del part
         # owned variables (the unknowns of this rank's positions); `_pos_var`
         # maps a position to its variable
@@ -246,7 +248,8 @@ class Distributed1DNewton:
                 self._media_comm.append(med)
                 med.comm = comm
         self._kept_h = None
-        self.stats = {"iterations": 0, "t_eval": 0.0, "t_solve": 0.0, "t_gather": 0.0,
+        self.stats = {"iterations": 0, "t_eval": 0.0, "t_solve": 0.0, "t_factor": 0.0,
+                      "t_gather": 0.0,
                       "t_halo": 0.0, "t_reduce": 0.0, "t_sync": 0.0,
                       "t_setup": 0.0, "rows_local": nl, "halo": int(self._recv_idx.size),
                       "factorisations": 0, "reuses": 0,
@@ -552,8 +555,8 @@ class Distributed1DNewton:
                     perm, indices, indptr = self._csc
                     A = sps.csc_matrix((jv_full[perm], indices, indptr),
                                        shape=(self.n, self.n), copy=False)
-                    self._root_lu = None
-                    self._root_lu = equilibrated_splu(A)
+                    prev, self._root_lu = self._root_lu, None
+                    self._root_lu = equilibrated_splu(A, reuse=prev)
                 delta[:] = self._root_lu(r_full)
             except (FloatingPointError, RuntimeError, ValueError, TypeError):
                 delta[:] = np.nan
@@ -629,6 +632,7 @@ class Distributed1DNewton:
         # puts its column on Γ); interior columns are own
         assert (sc["IG"][2] >= 0).all() and (iloc[c_[cI]] >= 0).all()
         sc["ig_cols"] = np.unique(sc["IG"][2])      # Γ columns the interior touches
+        sc["I_loc"], sc["G_loc"] = I - lo, G - lo   # local positions, per solve
         # row of every own entry (local row index in position order) for the
         # row equilibration, and the column scale of every own entry
         sc["row_of"] = r_ - lo
@@ -664,6 +668,8 @@ class Distributed1DNewton:
     #: rounds of interface moves per fresh factorisation (each round moves
     #: at most one position per rank)
     _SCHUR_MAX_MOVES = 32
+    #: refactorisations with the old pivots between two conditioning checks
+    _SCHUR_CHECK_EVERY = 8
 
     def _schur_factor(self, data):
         """Local part of a fresh Schur factorisation from the scaled own
@@ -674,64 +680,86 @@ class Distributed1DNewton:
         `_SCHUR_SINGULAR_TOL`): the position where its left and right null
         vectors are both large, whose removal leaves a regular block.  Raises
         on a non-finite block."""
-        import scipy.sparse.linalg as spla
-        from .numerics import lu_solver, lu_solver_t
+        from .numerics import equilibrate, equilibrated_splu
         sc = self._sc
         I, G, ng = sc["I"], sc["G"], sc["ng"]
         ni, nglocal = I.size, G.size
-
-        def block(key, shape):
-            sel, ri, ci = sc[key]
-            return sps.csr_matrix((data[sel], (ri, ci)), shape=shape)
-
-        A_IG = block("IG", (ni, ng))
-        A_GI = block("GI", (nglocal, ni))
-        A_GG = block("GG", (nglocal, ng))
-        sc["A_loc"] = sps.csr_matrix((data, (sc["row_of"], sc["col_ext"])),
-                                     shape=(self._nl, self._nl + ng))
+        A_IG = self._block(sc, "IG", (ni, ng), data)
+        A_GI = self._block(sc, "GI", (nglocal, ni), data)
+        A_GG = self._block(sc, "GG", (nglocal, ng), data)
+        sc["A_loc"] = self._block(sc, "loc", (self._nl, self._nl + ng), data)
         solve_I = None
         used = sc["ig_cols"]
-        Z = np.zeros((ni, used.size))
+        Z = None
+        S_rows = A_GG.toarray()
         if ni:
-            A_II = block("II", (ni, ni)).tocsc()
-            # two-sided equilibration of the interior block: a principal
-            # sub-block of the row-equilibrated Jacobian is not equilibrated
-            absd = np.abs(A_II.data)
-            col_of = np.repeat(np.arange(ni), np.diff(A_II.indptr))
-            rm = np.zeros(ni)
-            np.maximum.at(rm, A_II.indices, absd)
-            rm[rm == 0.0] = 1.0
-            dr = 1.0 / rm
-            cm = np.zeros(ni)
-            np.maximum.at(cm, col_of, absd * dr[A_II.indices])
-            cm[cm == 0.0] = 1.0
-            dcol = 1.0 / cm
-            A_s = sps.csc_matrix((A_II.data * dr[A_II.indices] * dcol[col_of],
-                                  A_II.indices, A_II.indptr), shape=(ni, ni))
+            A_II = self._block(sc, "II", (ni, ni), data, csc=True)
+            # the one sparse factorisation (`equilibrated_splu`): two-sided
+            # equilibration, pivots of the last fresh factorisation reused
+            # while the pattern holds (no interface move since)
             try:
-                lu = spla.splu(A_s)
+                solve_I = equilibrated_splu(A_II, reuse=sc.get("solve_I"))
             except RuntimeError:                     # exactly singular
-                lu, sigma = None, 0.0
-            if lu is not None:
-                fast = lu_solver(lu)
-                sigma, u, v = self._smallest_singular(fast, lu_solver_t(lu), ni)
+                solve_I = None
+            sc["solve_I"] = None                     # its factors may be overwritten
+            # conditioning of the block: after every factorisation that
+            # picked new pivots, and every `_SCHUR_CHECK_EVERY` refactorisations
+            # with old ones (which pass a pivot-size test themselves)
+            n_since = sc.get("refactors_unchecked", 0)
+            if solve_I is None:
+                sigma = 0.0
+            elif getattr(solve_I, "fresh", True) or n_since >= self._SCHUR_CHECK_EVERY:
+                sigma, u, v = self._smallest_singular(solve_I.scaled, solve_I.scaled_t, ni)
+                sc["refactors_unchecked"] = 0
+            else:
+                sigma = sc.get("sigma_min", np.inf)
+                sc["refactors_unchecked"] = n_since + 1
             sc["sigma_min"] = sigma
             if not sigma > self._SCHUR_SINGULAR_TOL:
-                if lu is None:
-                    u, v = self._shifted_null_vectors(A_s)
+                if solve_I is None:
+                    u, v = self._shifted_null_vectors(equilibrate(A_II)[0])
                 return ("move", int(I[int(np.argmax(np.abs(u * v)))]))
-
-            def solve_I(b, fast=fast, dr=dr, dcol=dcol):
-                return dcol * fast(dr * b)
+            # S rows: A_GG - A_GI A_II^-1 A_IG, through whichever side has
+            # fewer columns.  Z = A_II^-1 A_IG[:, used] also serves every
+            # later Schur solve (no second interior solve); W = A_II^-T A_GI^T
+            # only the factorisation.
             if nglocal and used.size:
-                Z = dcol[:, None] * lu.solve(dr[:, None] * A_IG[:, used].toarray())
-        S_rows = A_GG.toarray()
-        if nglocal and ni and used.size:
-            S_rows[:, used] -= A_GI @ Z
-        if not (np.isfinite(S_rows).all() and np.isfinite(Z).all()):
+                if used.size <= nglocal:
+                    Z = solve_I.solve_many(A_IG[:, used].toarray())
+                    S_rows[:, used] -= A_GI @ Z
+                else:
+                    W = solve_I.solve_many_t(A_GI.T.toarray())
+                    S_rows[:, used] -= (A_IG[:, used].T @ W).T
+        if not (np.isfinite(S_rows).all() and (Z is None or np.isfinite(Z).all())):
             raise FloatingPointError("non-finite Schur block")
-        sc.update(solve_I=solve_I, A_IG=A_IG, A_GI=A_GI, S_rows=S_rows)
+        sc.update(solve_I=solve_I, A_IG=A_IG, A_GI=A_GI, S_rows=S_rows, Z=Z)
         return None
+
+    @staticmethod
+    def _block(sc, key, shape, data, csc=False):
+        """Block ``key`` of the local Jacobian (CSR, or CSC) from the scaled
+        own entries ``data``.  Its pattern is worked out once per split
+        (`_setup_schur`); later calls only permute the values."""
+        pat = sc.setdefault("pat", {}).get(key)
+        if key == "loc":
+            sel, ri, ci = slice(None), sc["row_of"], sc["col_ext"]
+        else:
+            sel, ri, ci = sc[key]
+        if pat is None:
+            m = (sps.csc_matrix if csc else sps.csr_matrix)(
+                (np.arange(len(ri), dtype=float) + 1.0, (ri, ci)), shape=shape)
+            m.sort_indices()
+            if m.nnz != len(ri):                     # repeated entries: summed
+                pat = False
+            else:
+                pat = (np.rint(m.data).astype(np.int64) - 1, m.indices.copy(), m.indptr.copy())
+            sc["pat"][key] = pat
+        vals = data[sel]
+        if pat is False:
+            return (sps.csc_matrix if csc else sps.csr_matrix)((vals, (ri, ci)), shape=shape)
+        perm, idx, ptr = pat
+        return (sps.csc_matrix if csc else sps.csr_matrix)((vals[perm], idx, ptr),
+                                                          shape=shape, copy=False)
 
     @staticmethod
     def _smallest_singular(solve, solve_t, n, iters=4):
@@ -845,9 +873,9 @@ class Distributed1DNewton:
         every interface unknown (which every rank receives)."""
         import scipy.linalg as sla
         comm, sc = self.comm, self._sc
-        I, G, ng = sc["I"], sc["G"], sc["ng"]
+        I, G, ng = sc["I_loc"], sc["G_loc"], sc["ng"]
         t0 = time.perf_counter()
-        bI, bG = b[I - self._lo], b[G - self._lo]
+        bI, bG = b[I], b[G]
         y = sc["solve_I"](bI) if I.size else np.zeros(0)
         c = bG - sc["A_GI"] @ y if G.size else np.zeros(0)
         t1 = time.perf_counter()
@@ -867,9 +895,17 @@ class Distributed1DNewton:
         self.stats["t_gather"] += t2 - t1
         xl = np.empty(self._nl)
         if I.size:
-            rhs = bI - (sc["A_IG"] @ xg if ng else 0.0)
-            xl[I - self._lo] = sc["solve_I"](rhs)
-        xl[G - self._lo] = xg[sc["gid_G"]]
+            # x_I = A_II^-1 (b_I - A_IG x_G) = y - Z x_G[used], with
+            # Z = A_II^-1 A_IG[:, used] kept from the factorisation: one
+            # interior solve per Schur solve instead of two
+            Z = sc["Z"]
+            if Z is not None:
+                xl[I] = y - Z @ xg[sc["ig_cols"]]
+            elif ng:
+                xl[I] = sc["solve_I"](bI - sc["A_IG"] @ xg)
+            else:
+                xl[I] = y
+        xl[G] = xg[sc["gid_G"]]
         self.stats["t_solve"] += time.perf_counter() - t2
         return xl, xg
 
@@ -892,7 +928,10 @@ class Distributed1DNewton:
             self._schur_singular = False
             if not self._agree(ok):
                 return False
-            if not self._schur_fresh(data):
+            tf = time.perf_counter()
+            fresh_ok = self._schur_fresh(data)
+            self.stats["t_factor"] = self.stats.get("t_factor", 0.0) + time.perf_counter() - tf
+            if not fresh_ok:
                 self._schur_singular = True     # evaluation fine, a block singular
                 return False
             self._sc["rmax"] = rmax
@@ -930,10 +969,12 @@ class Distributed1DNewton:
         return True
 
     def probe(self, root):
-        """Table-growth probe: the residual of this rank's rows through the
-        numpy templates (the media record the requested states)."""
+        """Table-growth probe of this rank's rows (`Model._probe_split`)."""
         with np.errstate(all="ignore"):
-            self._probe_eval(root.values)
+            if self._probe_eval is not None:
+                self._probe_eval(root.values)
+            if self._probe_fused:
+                root._fused_probe(np.asarray(root.values, dtype=float), plan=self._probe_fused)
 
     def apply_step(self, lam):
         """After the Newton update of the own variables: refresh the halo."""

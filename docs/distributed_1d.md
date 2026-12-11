@@ -223,6 +223,40 @@ The final states are bit-identical with and without fusing at each rank count.
 The run on 2 ranks now gains little over serial: the evaluation is no longer
 the larger part, and the solve and the interface collectives remain.
 
+### After the serial LU refactorisation (2026-12-11)
+
+The fused kernels and the pivot-reusing LU refactorisation (6ae23c1) made
+the serial run 2.7x faster, but the distributed solvers kept their own
+factorisation code (SciPy SuperLU from scratch on every Jacobian refresh,
+SciPy's multi-column solve for the Schur blocks) and their table probe ran
+every template through numpy.  From then on every rank count was slower than
+one process -- unnoticed, because the tests only compared results and the
+benchmark counters left the factorisation out.  72k front, laptop:
+
+| commit | serial | 2 ranks | 4 ranks |
+|---|---|---|---|
+| 521f814 (before) | 22.9 s | 18.5 s | 13.4 s |
+| 6ae23c1 / e014ce0 | 8.2 s | 13.1 s | 10.0 s |
+| now, Schur | 8.0 s | 8.0 s | 6.8 s |
+| now, rank-0 LU | 8.0 s | 7.2 s | 6.5 s |
+
+Now every path factors through the one `numerics.equilibrated_splu` (pivots
+reused while the pattern holds; ``solve_t`` / ``solve_many`` /
+``solve_many_t`` for the Schur assembly), the probe split is shared
+(`Model._probe_split`), the Schur blocks keep their CSR patterns, S is
+assembled through the side with fewer columns (``Z = A_II^-1 A_IG`` also
+replaces the second interior solve of every Schur solve), the block
+conditioning check runs after new pivots and every 8 refactorisations, and
+``t_factor`` reports the factorisation.  `benchmarks/scaling_distributed_1d.py`
+(in ``pytest -m benchmarks``) fails when no split beats serial.
+
+At 180k unknowns (n_segments = 10000, 20 s, a factorisation every ~5
+iterations) the Schur split still loses (serial 22.3 s; 2 / 4 ranks 28.0 /
+25.1 s): each factorisation assembles S with one multi-column solve per
+interface row, and about half the Schur solves need a refinement sweep
+(interior pieces near singular, 14 positions moved onto the interface).
+The rank-0 LU split wins there (19.7 / 18.2 s, bit-identical to serial).
+
 ### Cluster (40 cores, at most 30 ranks)
 
 72,008 unknowns (4000 segments), Schur. The rows marked "before" are the

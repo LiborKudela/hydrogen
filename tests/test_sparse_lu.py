@@ -30,6 +30,9 @@ def test_factor_and_refactor_solve_accurately():
     assert F.same_pattern(A2) and F.refactor(A2.data)
     x2 = F.solve(b)
     assert np.linalg.norm(A2 @ x2 - b) <= 1e-10 * np.linalg.norm(b)
+    # transposed solve with the same factors (the Schur singular-block check)
+    xt = F.solve_t(b)
+    assert np.linalg.norm(A2.T @ xt - b) <= 1e-10 * np.linalg.norm(b)
 
 
 def test_refactor_rejects_a_vanishing_pivot():

@@ -140,6 +140,116 @@ def _solve(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, b):
     return x
 
 
+@nb.njit(cache=True, nogil=True)
+def _solve_many(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, B):
+    """`_solve` for the k columns of ``B`` (n x k) at once: one pass over
+    the factors, the columns innermost (memory-bound solves share it)."""
+    k = B.shape[1]
+    Y = np.empty((n, k))
+    for i in range(n):
+        Y[rowpos[i], :] = B[i, :]
+    for j in range(n):
+        for t in range(Lp[j], Lp[j + 1]):
+            r = Li[t]
+            a = Lx[t]
+            for c in range(k):
+                Y[r, c] -= a * Y[j, c]
+    for j in range(n - 1, -1, -1):
+        e = Up[j + 1] - 1
+        inv = 1.0 / Ux[e]
+        for c in range(k):
+            Y[j, c] *= inv
+        for q in range(Up[j], e):
+            r = Ui[q]
+            a = Ux[q]
+            for c in range(k):
+                Y[r, c] -= a * Y[j, c]
+    X = np.empty((n, k))
+    for j in range(n):
+        X[colorder[j], :] = Y[j, :]
+    return X
+
+
+@nb.njit(cache=True, nogil=True)
+def _solve_t_many(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, B):
+    """`_solve_t` for the k columns of ``B`` (n x k) at once."""
+    k = B.shape[1]
+    V = np.empty((n, k))
+    for j in range(n):                    # U^T V = C (forward)
+        e = Up[j + 1] - 1
+        src = colorder[j]
+        for c in range(k):
+            V[j, c] = B[src, c]
+        for q in range(Up[j], e):
+            r = Ui[q]
+            a = Ux[q]
+            for c in range(k):
+                V[j, c] -= a * V[r, c]
+        inv = 1.0 / Ux[e]
+        for c in range(k):
+            V[j, c] *= inv
+    for j in range(n - 1, -1, -1):        # L^T W = V (backward, unit diagonal)
+        for t in range(Lp[j], Lp[j + 1]):
+            r = Li[t]
+            a = Lx[t]
+            for c in range(k):
+                V[j, c] -= a * V[r, c]
+    X = np.empty((n, k))
+    for i in range(n):
+        X[i, :] = V[rowpos[i], :]
+    return X
+
+
+@nb.njit(cache=True)
+def equilibrate_kernel(n, indptr, indices, data):
+    """`hydrogen.numerics.equilibrate` on CSC arrays: ``(data_s, dr, dc)``
+    (the same operations in the same order as the numpy version)."""
+    rmax = np.zeros(n)
+    for j in range(n):
+        for p in range(indptr[j], indptr[j + 1]):
+            a = abs(data[p])
+            if a > rmax[indices[p]]:
+                rmax[indices[p]] = a
+    dr = np.empty(n)
+    for i in range(n):
+        dr[i] = 1.0 / (rmax[i] if rmax[i] != 0.0 else 1.0)
+    out = np.empty(data.size)
+    dc = np.empty(n)
+    for j in range(n):
+        cmax = 0.0
+        for p in range(indptr[j], indptr[j + 1]):
+            v = data[p] * dr[indices[p]]
+            out[p] = v
+            if abs(v) > cmax:
+                cmax = abs(v)
+        dc[j] = 1.0 / (cmax if cmax != 0.0 else 1.0)
+        for p in range(indptr[j], indptr[j + 1]):
+            out[p] = out[p] * dc[j]
+    return out, dr, dc
+
+
+@nb.njit(cache=True, nogil=True)
+def _solve_t(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, b):
+    """Solve ``A^T x = b``: ``B^T w = c`` with ``B^T = U^T L^T``, where
+    ``c[j] = b[colorder[j]]`` and ``x[i] = w[rowpos[i]]``."""
+    v = np.empty(n)
+    for j in range(n):                    # U^T v = c (forward)
+        e = Up[j + 1] - 1
+        s = b[colorder[j]]
+        for q in range(Up[j], e):
+            s -= Ux[q] * v[Ui[q]]
+        v[j] = s / Ux[e]
+    for j in range(n - 1, -1, -1):        # L^T w = v (backward, unit diagonal)
+        s = v[j]
+        for t in range(Lp[j], Lp[j + 1]):
+            s -= Lx[t] * v[Li[t]]
+        v[j] = s
+    x = np.empty(n)
+    for i in range(n):
+        x[i] = v[rowpos[i]]
+    return x
+
+
 @nb.njit(cache=True)
 def _permute_map(n, Ap, Ai, rowpos, colpos):
     """CSC pattern of B[rowpos[i], colpos[k]] = A[i, k] and, per B entry, the
@@ -202,3 +312,21 @@ class RefactorLU:
         return _solve(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
                       self.rowpos, self.colorder,
                       np.ascontiguousarray(b, dtype=float).reshape(-1))
+
+    def solve_many(self, B):
+        """Solve for the columns of ``B`` (n x k)."""
+        return _solve_many(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
+                           self.rowpos, self.colorder,
+                           np.ascontiguousarray(B, dtype=float).reshape(self.n, -1))
+
+    def solve_many_t(self, B):
+        """Solve ``A^T X = B`` for the columns of ``B`` (n x k)."""
+        return _solve_t_many(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
+                             self.rowpos, self.colorder,
+                             np.ascontiguousarray(B, dtype=float).reshape(self.n, -1))
+
+    def solve_t(self, b):
+        """Solve ``A^T x = b`` with the same factors."""
+        return _solve_t(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
+                        self.rowpos, self.colorder,
+                        np.ascontiguousarray(b, dtype=float).reshape(-1))

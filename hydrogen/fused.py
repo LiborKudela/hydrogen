@@ -465,16 +465,29 @@ def _kernel(name, src, call_names, mode):
     return text, free
 
 
+def _parallel_variant(text, name):
+    """The ``prange`` twin of a full / residual kernel (``<name>_par``): the
+    same body, so the same rounding per instance; every instance writes
+    only its own rows / entries, so the loop has no races."""
+    return (text.replace("@njit(cache=True, nogil=True)",
+                         "@njit(cache=True, nogil=True, parallel=True)", 1)
+                .replace(f"def {name}(", f"def {name}_par(", 1)
+                .replace("for _c in range(_idx.shape[1]):",
+                         "for _c in prange(_idx.shape[1]):", 1))
+
+
 def kernel_sources(tid, src, call_names):
-    """``(full_source, residual_source, probe_source, free names)`` of
-    template ``tid``'s fused kernels, from its numba template source
-    (`Model._numba_export`).  Raises ValueError when the source does not
-    have the expected shape."""
+    """``(full, residual, probe, full_par, residual_par, free names)``:
+    the sources of template ``tid``'s fused kernels (the ``_par`` ones are
+    the threaded twins, `hydrogen.parallel`), from its numba template
+    source (`Model._numba_export`).  Raises ValueError when the source does
+    not have the expected shape."""
     call_names = set(call_names)
     full, f1 = _kernel(f"fused_full_{tid}", src, call_names, "full")
     res, f2 = _kernel(f"fused_res_{tid}", src, call_names, "res")
     probe, f3 = _kernel(f"fused_probe_{tid}", src, call_names, "probe")
-    return full, res, probe, f1 | f2 | f3
+    return (full, res, probe, _parallel_variant(full, f"fused_full_{tid}"),
+            _parallel_variant(res, f"fused_res_{tid}"), f1 | f2 | f3)
 
 
 def _free_name_line(name):
@@ -497,7 +510,7 @@ def build_module(parts, cache_dir):
     free = set()
     for *_srcs, names in parts.values():
         free |= names
-    head = ["import math", "import numpy", "from numba import njit",
+    head = ["import math", "import numpy", "from numba import njit, prange",
             "from hydrogen.fused import _where, _tab_point, _tab_value"]
     head += sorted(line for line in map(_free_name_line, free) if line)
     text = "\n".join(head) + "\n\n\n" + "\n\n".join(

@@ -8,6 +8,7 @@ format together; the functionality lives in the sibling modules.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -75,6 +76,7 @@ _FLOPPY_AS_SVG = """
 #: QSettings keys of the simulation-host preferences.
 _HOST_WORKERS_KEY = "host_workers"
 _HOST_DIST_KEY = "host_distribute_1d"
+_HOST_THREADS_KEY = "host_threads"
 #: Most MPI ranks offered for a local host.
 MAX_HOST_RANKS = 30
 _DIST_MODES = [
@@ -85,8 +87,9 @@ _DIST_MODES = [
 ]
 
 
-def load_host_settings() -> tuple[int, str]:
-    """``(workers, distribute_1d)`` saved by the Settings dialog."""
+def load_host_settings() -> tuple[int, str, int]:
+    """``(workers, distribute_1d, threads)`` saved by the Settings dialog
+    (``threads``: compiled-kernel threads per rank, 0 = auto)."""
     st = QtCore.QSettings(theme._ORG, theme._APP)
     try:
         workers = int(st.value(_HOST_WORKERS_KEY, 1))
@@ -95,13 +98,18 @@ def load_host_settings() -> tuple[int, str]:
     dist = str(st.value(_HOST_DIST_KEY, "auto"))
     if dist not in {k for _l, k in _DIST_MODES}:
         dist = "auto"
-    return max(1, min(workers, MAX_HOST_RANKS)), dist
+    try:
+        threads = int(st.value(_HOST_THREADS_KEY, 0))
+    except (TypeError, ValueError):
+        threads = 0
+    return max(1, min(workers, MAX_HOST_RANKS)), dist, max(0, threads)
 
 
-def save_host_settings(workers: int, dist: str) -> None:
+def save_host_settings(workers: int, dist: str, threads: int = 0) -> None:
     st = QtCore.QSettings(theme._ORG, theme._APP)
     st.setValue(_HOST_WORKERS_KEY, int(workers))
     st.setValue(_HOST_DIST_KEY, str(dist))
+    st.setValue(_HOST_THREADS_KEY, int(threads))
 
 
 def _mpi_available() -> bool:
@@ -148,8 +156,8 @@ class SettingsDialog(QtWidgets.QDialog):
         layout.addWidget(group)
 
         # -- simulation host ------------------------------------------------
-        workers, dist = load_host_settings()
-        self._start_host = (workers, dist)
+        workers, dist, threads = load_host_settings()
+        self._start_host = (workers, dist, threads)
         hgroup = QtWidgets.QGroupBox("Simulation host")
         hform = QtWidgets.QFormLayout(hgroup)
         self._host_combo = QtWidgets.QComboBox()
@@ -174,6 +182,24 @@ class SettingsDialog(QtWidgets.QDialog):
             "evaluates its share of the equations and the Newton step is a "
             "distributed linear solve.  FEM models use their own setting.")
         hform.addRow("1-D model split", self._dist_combo)
+        from .. import parallel
+        self._cores = parallel.physical_cores()
+        self._threads_spin = QtWidgets.QSpinBox()
+        self._threads_spin.setRange(0, max(1, os.cpu_count() or 1))
+        self._threads_spin.setSpecialValueText("Auto")
+        self._threads_spin.setValue(threads)
+        self._threads_spin.setToolTip(
+            "Threads per rank for the compiled (numba) equation kernels of "
+            "large models (templates with 256+ instances); results are "
+            "identical for any count.  Auto = physical cores / MPI ranks.  "
+            "Keep ranks x threads at or below the physical cores.")
+        hform.addRow("Threads per rank", self._threads_spin)
+        self._threads_note = QtWidgets.QLabel()
+        self._threads_note.setWordWrap(True)
+        self._threads_note.setStyleSheet(f"color: {theme.current().muted}; font-size: 11px;")
+        hform.addRow("", self._threads_note)
+        self._threads_spin.valueChanged.connect(self._sync_threads_note)
+        self._ranks_spin.valueChanged.connect(self._sync_threads_note)
         self._host_combo.currentIndexChanged.connect(self._sync_host_widgets)
         self._sync_host_widgets()
         layout.addWidget(hgroup)
@@ -201,16 +227,30 @@ class SettingsDialog(QtWidgets.QDialog):
     def selected_mode(self) -> str:
         return self._theme_combo.currentData()
 
-    def selected_host(self) -> tuple[int, str]:
-        """``(workers, distribute_1d)``: 1 worker = serial host."""
+    def selected_host(self) -> tuple[int, str, int]:
+        """``(workers, distribute_1d, threads)``: 1 worker = serial host;
+        ``threads`` per rank, 0 = auto."""
         workers = (self._ranks_spin.value()
                    if self._host_combo.currentData() == "mpi" else 1)
-        return workers, self._dist_combo.currentData()
+        return workers, self._dist_combo.currentData(), self._threads_spin.value()
 
     def _sync_host_widgets(self):
         mpi = self._host_combo.currentData() == "mpi"
         self._ranks_spin.setEnabled(mpi)
         self._dist_combo.setEnabled(mpi)
+        self._sync_threads_note()
+
+    def _sync_threads_note(self):
+        ranks = (self._ranks_spin.value()
+                 if self._host_combo.currentData() == "mpi" else 1)
+        t = self._threads_spin.value()
+        n = t if t > 0 else max(1, self._cores // ranks)
+        text = (f"{ranks} rank(s) x {n} thread(s) on {self._cores} physical cores"
+                + (" (auto)" if t == 0 else ""))
+        if ranks * n > self._cores:
+            text += (" -- more threads than cores: the ranks will time-slice "
+                     "and wait for each other; lower it.")
+        self._threads_note.setText(text)
 
     def _preview(self):
         """Apply the highlighted theme immediately for a live preview."""
@@ -233,10 +273,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._path: str | None = None             # current project file
         self._sim_options = default_sim_options()  # persisted run settings
         self._media = {"Hydrogen": default_media_spec("Hydrogen")}  # shared fluids
-        _workers, _dist = load_host_settings()
+        _workers, _dist, _threads = load_host_settings()
         if _workers > 1 and not _mpi_available():
             _workers = 1
-        self._session = SimulationSession(_workers, _dist)  # long-lived host + model
+        self._session = SimulationSession(_workers, _dist, _threads)  # long-lived host + model
         self.setWindowTitle("hydrogen — component palette")
         self._build_menu()
         self._build_toolbar()
@@ -561,9 +601,10 @@ class MainWindow(QtWidgets.QMainWindow):
             # The dialog previews (and persists) the chosen theme live; accepting
             # simply keeps it.
             msg = f"Appearance set to {theme.mode()}."
-            workers, dist = dlg.selected_host()
+            workers, dist, threads = dlg.selected_host()
             sess = self._session
-            if (workers, dist) != (sess.host_workers, sess.distribute_1d):
+            if (workers, dist, threads) != (sess.host_workers, sess.distribute_1d,
+                                            sess.threads):
                 if (workers != sess.host_workers and sess.run_active
                         and QtWidgets.QMessageBox.question(
                             self, "Change simulation host",
@@ -572,9 +613,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         != QtWidgets.QMessageBox.Yes):
                     self._set_status(msg + " Simulation host unchanged.")
                     return
-                save_host_settings(workers, dist)
-                sess.set_host_config(workers, dist)
+                save_host_settings(workers, dist, threads)
+                sess.set_host_config(workers, dist, threads)
                 host = "serial" if workers == 1 else f"MPI, {workers} ranks"
+                host += ", threads " + ("auto" if threads == 0 else str(threads))
                 msg += f" Simulation host: {host} (starts with the next simulation)."
             self._set_status(msg)
 

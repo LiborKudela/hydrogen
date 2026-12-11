@@ -39,6 +39,7 @@ from .caching import (
     load_lambdified_source,
     save_lambdified_source,
 )
+from . import parallel as _parallel
 from .numerics import (equilibrated_splu, fast_error_norm, fast_linear_solve,
                         fast_sparse_solve, fast_sparse_solve_cached, lambdify_compat)
 from .paramspec import cache_key_flag_names
@@ -641,6 +642,17 @@ def _value_vector(args):
     if len(args) == 1 and isinstance(args[0], np.ndarray) and args[0].ndim == 1:
         return np.asarray(args[0], dtype=float)
     return np.asarray(args, dtype=float)
+
+
+def _fz_kernel(fz, which, n_instances):
+    """Fused kernel ``which`` (0 full, 1 residual) of entry ``fz`` of
+    `Model._fused`: its threaded twin when the thread budget and the
+    instance count call for it (`hydrogen.parallel`), else the serial one."""
+    par = fz[4 + which]
+    if par is not None and _parallel.use_parallel(n_instances):
+        _parallel.apply()
+        return par
+    return fz[which]
 
 
 def _no_tables():
@@ -4667,6 +4679,8 @@ class Model:
                 full = getattr(mod, f"fused_full_{tid}")
                 res = getattr(mod, f"fused_res_{tid}")
                 probe = getattr(mod, f"fused_probe_{tid}")
+                full_par = getattr(mod, f"fused_full_{tid}_par", None)
+                res_par = getattr(mod, f"fused_res_{tid}_par", None)
                 fetch = getattr(self._template_lambdas[tid], "_hydrogen_fetch", None)
                 fetch = fetch if fetch is not None else _no_tables
                 # representative argument types only (a lean rank holds no
@@ -4684,11 +4698,16 @@ class Model:
                     full(vals, sub, eqr, r, G, np.zeros(1), *fetch())
                     res(vals, sub, eqr, r, *fetch())
                     probe(vals, sub, box, *fetch())
+                    if _parallel.threads() > 1 and full_par is not None:
+                        # threaded twins: compiled now, not mid-run
+                        _parallel.apply()
+                        full_par(vals, sub, eqr, r, G, np.zeros(1), *fetch())
+                        res_par(vals, sub, eqr, r, *fetch())
                 n_cached += bool(warm or _fused.cache_hits(full))
             except Exception as exc:                  # noqa: BLE001 - array template
                 why[tid] = f"fused: {type(exc).__name__}: {str(exc)[:200]}"
                 continue
-            self._fused[tid] = (full, res, fetch, probe)
+            self._fused[tid] = (full, res, fetch, probe, full_par, res_par)
         self._fused_refused = {tid: w for tid, w in why.items() if tid not in self._fused}
         for tid, w in sorted(self._fused_refused.items()):
             print(f"    - template {tid} not fused (array template kept): {w[:200]}")
@@ -4705,13 +4724,34 @@ class Model:
                                 f"{type(exc).__name__}: {exc}"))
         return len(self._fused), n_cached
 
+    def _fused_probe_on(self):
+        return bool(getattr(self, "_fused", None)
+                    and os.environ.get("HYDROGEN_FUSED_PROBE", "1") != "0")
+
+    def _probe_split(self, rp):
+        """The table-growth probe of the rows of row plan ``rp`` (`row_plan`),
+        split as `_grow_media` does it serially: ``(numpy_eval, fused)`` --
+        a residual-only numpy evaluator of the templates without a fused
+        kernel (None if there are none) and ``[(tid, idx)]`` of the fused
+        ones for `_fused_probe`."""
+        fused = []
+        rest = rp["plan"]
+        if self._fused_probe_on():
+            fused = [(e[0], np.ascontiguousarray(e[2], dtype=np.int64))
+                     for e in rp["plan"] if e[0] in self._fused]
+            rest = [e for e in rp["plan"] if e[0] not in self._fused]
+        ev = (self._row_evaluator(rest, rp["n_eq"], rp["nnz"], residual_only=True,
+                                  numpy_only=True) if rest else None)
+        return ev, fused
+
     def _fused_probe(self, vals_arr, plan=None):
         """Run the fused probe kernels (`hydrogen.fused`, mode ``probe``) at
         ``vals_arr`` and add each table group's (p, h) box to its medium's
-        open probe.  ``plan``: ``{tid: idx}`` (default: every instance)."""
+        open probe.  ``plan``: ``{tid: idx}`` or ``[(tid, idx)]`` (default:
+        every instance)."""
         if plan is None:
             plan = {tid: v[0] for tid, v in self._fused_plan_serial().items()}
-        for tid, idx in plan.items():
+        for tid, idx in (plan.items() if isinstance(plan, dict) else plan):
             fz = self._fused.get(tid)
             if fz is None:
                 continue
@@ -4888,7 +4928,7 @@ class Model:
                 fz = fused.get(tid) if fused else None
                 if fz is not None:
                     idx, eqr64, G = fplan[tid]
-                    fz[0](vals_arr, idx, eqr64, r, G, jvals, *fz[2]())
+                    _fz_kernel(fz, 0, idx.shape[1])(vals_arr, idx, eqr64, r, G, jvals, *fz[2]())
                     continue
                 rows = _template_rows(templates[tid], self._vec_template_use[tid],
                                       self._vec_template_input_idx[tid], vals_arr,
@@ -5166,8 +5206,7 @@ class Model:
         try:
             if ext is not None and hasattr(ext, "probe"):
                 ext.probe(self)        # distributed: own rows; growth is collective
-            elif (getattr(self, "_fused", None)
-                  and os.environ.get("HYDROGEN_FUSED_PROBE", "1") != "0"):
+            elif self._fused_probe_on():
                 # fused templates report their table-call boxes directly; the
                 # others are probed through their numpy templates
                 fused = self._fused
@@ -5333,7 +5372,7 @@ class Model:
                 for k, (tid, eqr, idx_mat, _jg, _jout, _jcol) in enumerate(plan):
                     f = fz_plan.get(k)
                     if f is not None:
-                        f[0][1](vals_arr, f[1], f[2], r, *f[0][2]())
+                        _fz_kernel(f[0], 1, f[1].shape[1])(vals_arr, f[1], f[2], r, *f[0][2]())
                         continue
                     twin = self._res_only[tid]
                     if twin is None or compiled[tid] is not numpy_lambdas[tid]:
@@ -5357,7 +5396,7 @@ class Model:
             for k, (tid, eqr, idx_mat, jg, jout, jcol) in enumerate(plan):
                 f = fz_plan.get(k)
                 if f is not None:
-                    f[0][0](vals_arr, f[1], f[2], r, f[3], jvals, *f[0][2]())
+                    _fz_kernel(f[0], 0, f[1].shape[1])(vals_arr, f[1], f[2], r, f[3], jvals, *f[0][2]())
                     continue
                 out = _template_rows(templates[tid], self._vec_template_use[tid], idx_mat,
                                      vals_arr, self._vec_template_n_out[tid])
@@ -6173,6 +6212,12 @@ class Model:
     _JAC_H_RATIO = 4.0
     #: contraction rate above which the kept Jacobian is refreshed
     _JAC_THETA_MAX = 0.1
+    #: Round-off floor of the Newton step (`custom_solve`): fresh-Jacobian
+    #: steps that shrink by less than `_FLOOR_THETA` twice in a row, with an
+    #: RMS (per unknown) below `_FLOOR_RMS` x tol, are rounding noise -- the
+    #: iterate is as converged as double precision allows.
+    _FLOOR_THETA = 0.5
+    _FLOOR_RMS = 0.1
 
     def _jac_step_h(self):
         """Effective implicit step ``a*dt`` the Jacobian's derivative rows
@@ -6275,7 +6320,7 @@ class Model:
             fz = fused.get(tid) if fused else None
             if fz is not None:
                 idx, eqr64, _G = fplan[tid]
-                fz[1](vals_arr, idx, eqr64, r, *fz[2]())
+                _fz_kernel(fz, 1, idx.shape[1])(vals_arr, idx, eqr64, r, *fz[2]())
                 continue
             idx_mat = self._vec_template_input_idx[tid]
             full = compiled[tid] if not numpy_only else numpy_lambdas[tid]
@@ -6358,6 +6403,20 @@ class Model:
         prev_step_norm = None
         x_before_stale = None
         self._jac_reuse_off = False
+        # Round-off floor.  `tol` bounds the 2-norm of the whole scaled step,
+        # so rounding noise of the residuals grows with sqrt(n): on a large
+        # model (180k unknowns: ~7e-9 per unknown) the step stalls at a few
+        # 1e-6 however often the Jacobian is refreshed, and every attempt
+        # would run to `max_iter` and be rejected.  Full Newton contracts
+        # quadratically, so fresh-Jacobian steps that stop shrinking while
+        # already tiny per unknown are noise: accept the iterate.  Serial
+        # and distributed 1-D steps only (not an external FEM block).
+        floor_on = ((_ext is None or hasattr(_ext, "global_norm"))
+                    and os.environ.get("HYDROGEN_NEWTON_FLOOR", "1") != "0")
+        floor_cap = self._FLOOR_RMS * tol * np.sqrt(max(int(getattr(self, "n_v", 1)), 1))
+        prev_fresh_norm = None
+        stalls = 0
+        floor_hit = False
         while error_norm > tol and i < max_iter:
             try:
                 self.update_delta()
@@ -6420,6 +6479,14 @@ class Model:
                     full_step_norm = ext.global_norm(full_step_norm)
                 else:
                     full_step_norm = max(full_step_norm, ext.step_norm())
+            if floor_on and getattr(self, "_jac_fresh", True) and np.isfinite(full_step_norm):
+                if (prev_fresh_norm is not None
+                        and full_step_norm > self._FLOOR_THETA * prev_fresh_norm):
+                    stalls += 1
+                else:
+                    stalls = 0
+                prev_fresh_norm = full_step_norm
+                floor_hit = stalls >= 2 and full_step_norm <= floor_cap
             # Kept (lagged) Jacobian: the chord iteration must contract fast.
             # theta = ||delta_k|| / ||delta_k-1|| measures how well the last
             # step worked.  When it exceeds _JAC_THETA_MAX (or the step is not
@@ -6506,6 +6573,11 @@ class Model:
                     guess[own] -= delta[own]
                 if ext is not None:
                     ext.apply_step(lam)
+            if floor_hit and alpha >= 1.0 and error_norm > tol:
+                # at the round-off floor (see above): converged
+                error_norm = tol
+                st = self.__dict__.setdefault("jac_stats", {"factorisations": 0, "reuses": 0})
+                st["floor_accepts"] = st.get("floor_accepts", 0) + 1
             i += 1
         # Expose the last solve's outcome so `solve_adaptive_step` (and any
         # diagnostic tooling) can inspect convergence without re-evaluating
