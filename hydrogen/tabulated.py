@@ -645,12 +645,27 @@ for _prop, _order in _PROPS.items():
 del _prop, _order
 
 
+def _uniform_axis(x):
+    """``(x0, 1/dx)`` of a uniformly spaced axis (to 1e-9 of the spacing),
+    else ``(0, 0)``: the table kernels then index its cells directly instead
+    of searching (`_tab_kernel_py`, the corrected index is exact either
+    way)."""
+    if x.size < 3:
+        return 0.0, 0.0
+    dx = np.diff(x)
+    mean = (x[-1] - x[0]) / (x.size - 1)
+    if not (mean > 0.0) or np.max(np.abs(dx - mean)) > 1e-9 * mean:
+        return 0.0, 0.0
+    return float(x[0]), float(1.0 / mean)
+
+
 def _tab_kernel_py(p, h, x, y, A, lim, comp):
     """One derivative component of a single-phase table surface over arrays
     ``p``, ``h`` -- the numba counterpart of `TabulatedMedium._eval_prop`:
     window clamping, the bicubic patch ``A`` on axes ``x`` (p, or ln p when
     ``lim[5]``) and ``y`` (h), and the same C^1 extension outside the window
-    (log-linear for positive properties, ``lim[4]``)."""
+    (log-linear for positive properties, ``lim[4]``).  ``lim[6:10]``:
+    ``x0, 1/dx, y0, 1/dy`` of uniform axes (``1/d = 0``: search)."""
     p_min, p_max, h_min, h_max = lim[0], lim[1], lim[2], lim[3]
     positive = lim[4] != 0.0
     log_p = lim[5] != 0.0
@@ -664,16 +679,41 @@ def _tab_kernel_py(p, h, x, y, A, lim, comp):
         pc = min(max(pk, p_min), p_max)
         hc = min(max(hk, h_min), h_max)
         xc = math.log(pc) if log_p else pc
-        i = np.searchsorted(x, xc) - 1
-        if i < 0:
-            i = 0
-        elif i > nx2:
-            i = nx2
-        j = np.searchsorted(y, hc) - 1
-        if j < 0:
-            j = 0
-        elif j > ny2:
-            j = ny2
+        # cell of (xc, hc): direct index on a uniform grid (lim[6:10]), then
+        # corrected against the stored nodes, so it is exactly the clipped
+        # `searchsorted(x, xc) - 1` (binary search otherwise, or for NaN)
+        if lim[7] != 0.0 and xc == xc:
+            i = int((xc - lim[6]) * lim[7])
+            if i < 0:
+                i = 0
+            elif i > nx2:
+                i = nx2
+            while i > 0 and xc <= x[i]:
+                i -= 1
+            while i < nx2 and xc > x[i + 1]:
+                i += 1
+        else:
+            i = np.searchsorted(x, xc) - 1
+            if i < 0:
+                i = 0
+            elif i > nx2:
+                i = nx2
+        if lim[9] != 0.0 and hc == hc:
+            j = int((hc - lim[8]) * lim[9])
+            if j < 0:
+                j = 0
+            elif j > ny2:
+                j = ny2
+            while j > 0 and hc <= y[j]:
+                j -= 1
+            while j < ny2 and hc > y[j + 1]:
+                j += 1
+        else:
+            j = np.searchsorted(y, hc) - 1
+            if j < 0:
+                j = 0
+            elif j > ny2:
+                j = ny2
         hx = x[i + 1] - x[i]
         hy = y[j + 1] - y[j]
         u = (xc - x[i]) / hx
@@ -2057,11 +2097,12 @@ class TabulatedMedium:
         if spl is None or spl._A is None:
             return None
         log_p = 1.0 if isinstance(surf, _LogPSurface) else 0.0
+        x = np.ascontiguousarray(spl._x, dtype=float)
+        y = np.ascontiguousarray(spl._y, dtype=float)
         lim = np.array([self.p_min, self.p_max, self.h_min, self.h_max,
-                        1.0 if prop in self._POSITIVE_PROPS else 0.0, log_p])
-        tab = (np.ascontiguousarray(spl._x, dtype=float),
-               np.ascontiguousarray(spl._y, dtype=float),
-               np.ascontiguousarray(spl._A, dtype=float), lim)
+                        1.0 if prop in self._POSITIVE_PROPS else 0.0, log_p,
+                        *_uniform_axis(x), *_uniform_axis(y)])
+        tab = (x, y, np.ascontiguousarray(spl._A, dtype=float), lim)
         cache[prop] = (surf, tab)
         return tab
 

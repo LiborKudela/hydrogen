@@ -51,6 +51,38 @@ def test_table_point_matches_array_kernel_bitwise(cache_dir):
                                           err_msg=f"{prop} comp {comp}")
 
 
+def test_table_value_matches_table_point_bitwise(cache_dir):
+    """`_tab_value` (value only) is `_tab_point(...)[0]` bit for bit: inside
+    the window, outside it (extension), NaN; clustered and uniform grids."""
+    co2 = CoolPropMedium("CO2", backend="HEOS", disable_warnings=True)
+    lo, hi = float(co2.eval_h_pT(2e5, 260)), float(co2.eval_h_pT(0.5e5, 330))
+    tabs = [TabulatedMedium(co2, (0.5e5, 2e5), (lo, hi), n_p=41, n_h=41),
+            TabulatedMedium(co2, (0.5e5, 2e5), (lo, hi), n_p=41, n_h=41,
+                            tile_n=20, extend=True)]
+    rng = np.random.default_rng(11)
+    p = np.concatenate([rng.uniform(0.6e5, 1.9e5, 200), [0.3e5, 3e5, 5e5, 1e5, np.nan, 1e5]])
+    h = np.concatenate([rng.uniform(lo + 2e3, hi - 2e3, 200),
+                        [hi + 5e3, lo - 5e3, hi, lo - 1e4, lo + 1e4, np.nan]])
+    point, value = fused.helpers()["_tab_point"], fused.helpers()["_tab_value"]
+    for tab in tabs:
+        for prop in ("rho", "T", "mu"):
+            args = tab.numba_table(prop)
+            with np.errstate(all="ignore"):
+                a = np.array([point(pk, hk, *args)[0] for pk, hk in zip(p, h)])
+                b = np.array([value(pk, hk, *args) for pk, hk in zip(p, h)])
+            np.testing.assert_array_equal(a, b, err_msg=prop)
+
+
+def test_generator_uses_the_value_lookup_when_no_derivative_is_read():
+    src = ("def f(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim):\n"
+           "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"
+           "    x1 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 1)\n"
+           "    return (_jac_ph_0*x0, x0, _jac_ph_0*x1)\n")
+    full, res, probe, free = fused.kernel_sources(5, src, {"K"})
+    assert "_tab_value(" in res and "_tab_point(" not in res
+    assert "_tab_point(" in full and "_tab_value(" not in full
+
+
 def test_generator_groups_table_points_and_drops_jacobian_code():
     src = ("def f(_jac_ph_0, _jac_ph_1, _jac_ph_2, _tab0_x, _tab0_y, _tab0_A, _tab0_lim):\n"
            "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"

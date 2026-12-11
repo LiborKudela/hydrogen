@@ -70,16 +70,41 @@ def _tab_point_py(pk, hk, x, y, A, lim):
     pc = min(max(pk, p_min), p_max)
     hc = min(max(hk, h_min), h_max)
     xc = math.log(pc) if log_p else pc
-    i = np.searchsorted(x, xc) - 1
-    if i < 0:
-        i = 0
-    elif i > nx2:
-        i = nx2
-    j = np.searchsorted(y, hc) - 1
-    if j < 0:
-        j = 0
-    elif j > ny2:
-        j = ny2
+    # cell of (xc, hc): direct index on a uniform grid (lim[6:10]), then
+    # corrected against the stored nodes, so it is exactly the clipped
+    # `searchsorted(x, xc) - 1` (binary search otherwise, or for NaN)
+    if lim[7] != 0.0 and xc == xc:
+        i = int((xc - lim[6]) * lim[7])
+        if i < 0:
+            i = 0
+        elif i > nx2:
+            i = nx2
+        while i > 0 and xc <= x[i]:
+            i -= 1
+        while i < nx2 and xc > x[i + 1]:
+            i += 1
+    else:
+        i = np.searchsorted(x, xc) - 1
+        if i < 0:
+            i = 0
+        elif i > nx2:
+            i = nx2
+    if lim[9] != 0.0 and hc == hc:
+        j = int((hc - lim[8]) * lim[9])
+        if j < 0:
+            j = 0
+        elif j > ny2:
+            j = ny2
+        while j > 0 and hc <= y[j]:
+            j -= 1
+        while j < ny2 and hc > y[j + 1]:
+            j += 1
+    else:
+        j = np.searchsorted(y, hc) - 1
+        if j < 0:
+            j = 0
+        elif j > ny2:
+            j = ny2
     hx = x[i + 1] - x[i]
     hy = y[j + 1] - y[j]
     u = (xc - x[i]) / hx
@@ -137,6 +162,69 @@ def _tab_point_py(pk, hk, x, y, A, lim):
     return f, fp, fy, fpp, fph, fyy
 
 
+_TAB_POINT = None       # the compiled `_tab_point_py` (`_tab_value_py` calls it)
+
+
+def _tab_value_py(pk, hk, x, y, A, lim):
+    """The value component of `_tab_point_py` alone: inside the window the
+    same operations on the value rows only; outside it (the C^1 extension
+    needs the derivatives) the full point.  Bit-identical to
+    ``_tab_point_py(...)[0]``."""
+    p_min, p_max, h_min, h_max = lim[0], lim[1], lim[2], lim[3]
+    pc = min(max(pk, p_min), p_max)
+    hc = min(max(hk, h_min), h_max)
+    if pk - pc != 0.0 or hk - hc != 0.0:
+        return _TAB_POINT(pk, hk, x, y, A, lim)[0]
+    log_p = lim[5] != 0.0
+    nx2 = x.shape[0] - 2
+    ny2 = y.shape[0] - 2
+    xc = math.log(pc) if log_p else pc
+    # cell of (xc, hc): direct index on a uniform grid (lim[6:10]), then
+    # corrected against the stored nodes, so it is exactly the clipped
+    # `searchsorted(x, xc) - 1` (binary search otherwise, or for NaN)
+    if lim[7] != 0.0 and xc == xc:
+        i = int((xc - lim[6]) * lim[7])
+        if i < 0:
+            i = 0
+        elif i > nx2:
+            i = nx2
+        while i > 0 and xc <= x[i]:
+            i -= 1
+        while i < nx2 and xc > x[i + 1]:
+            i += 1
+    else:
+        i = np.searchsorted(x, xc) - 1
+        if i < 0:
+            i = 0
+        elif i > nx2:
+            i = nx2
+    if lim[9] != 0.0 and hc == hc:
+        j = int((hc - lim[8]) * lim[9])
+        if j < 0:
+            j = 0
+        elif j > ny2:
+            j = ny2
+        while j > 0 and hc <= y[j]:
+            j -= 1
+        while j < ny2 and hc > y[j + 1]:
+            j += 1
+    else:
+        j = np.searchsorted(y, hc) - 1
+        if j < 0:
+            j = 0
+        elif j > ny2:
+            j = ny2
+    hx = x[i + 1] - x[i]
+    hy = y[j + 1] - y[j]
+    u = (xc - x[i]) / hx
+    v = (hc - y[j]) / hy
+    s0 = ((A[i, j, 0, 3] * v + A[i, j, 0, 2]) * v + A[i, j, 0, 1]) * v + A[i, j, 0, 0]
+    s1 = ((A[i, j, 1, 3] * v + A[i, j, 1, 2]) * v + A[i, j, 1, 1]) * v + A[i, j, 1, 0]
+    s2 = ((A[i, j, 2, 3] * v + A[i, j, 2, 2]) * v + A[i, j, 2, 1]) * v + A[i, j, 2, 0]
+    s3 = ((A[i, j, 3, 3] * v + A[i, j, 3, 2]) * v + A[i, j, 3, 1]) * v + A[i, j, 3, 0]
+    return ((s3 * u + s2) * u + s1) * u + s0
+
+
 _HELPERS = None
 
 
@@ -146,15 +234,18 @@ def helpers():
     global _HELPERS
     if _HELPERS is None:
         from numba import njit
+        global _TAB_POINT
+        _TAB_POINT = njit(cache=True, nogil=True, inline="always")(_tab_point_py)
         _HELPERS = {
             "_where": njit(cache=True, nogil=True, inline="always")(_where_py),
-            "_tab_point": njit(cache=True, nogil=True, inline="always")(_tab_point_py),
+            "_tab_point": _TAB_POINT,
+            "_tab_value": njit(cache=True, nogil=True, inline="always")(_tab_value_py),
         }
     return _HELPERS
 
 
 def __getattr__(name):            # `from hydrogen.fused import _where, _tab_point`
-    if name in ("_where", "_tab_point"):
+    if name in ("_where", "_tab_point", "_tab_value"):
         return helpers()[name]
     raise AttributeError(name)
 
@@ -336,6 +427,20 @@ def _kernel(name, src, call_names, mode):
     else:
         outs = [_Group(len(assigns)).visit(o) for o in outs]
 
+    # a lookup whose derivatives nothing reads computes the value only
+    import re
+    text = "\n".join([ast.unparse(a) for a in out_stmts if a is not None]
+                     + [ast.unparse(o) for o in outs]
+                     + [line for lines in pre.values() for line in lines
+                        if not line.startswith("_t")])
+    for k in range(len(seen)):
+        if not any(re.search(rf"\b_t{k}_{q}\b", text) for q in range(1, 6)):
+            head = ", ".join(f"_t{k}_{q}" for q in range(6)) + " = _tab_point("
+            for lines in pre.values():
+                for n, line in enumerate(lines):
+                    if line.startswith(head):
+                        lines[n] = f"_t{k}_0 = _tab_value(" + line[len(head):]
+
     I = "        "
     body = [f"{I}{p} = _vals[_idx[{k}, _c]]" for k, p in enumerate(ph) if p in used]
     for i, a in enumerate(out_stmts):
@@ -393,7 +498,7 @@ def build_module(parts, cache_dir):
     for *_srcs, names in parts.values():
         free |= names
     head = ["import math", "import numpy", "from numba import njit",
-            "from hydrogen.fused import _where, _tab_point"]
+            "from hydrogen.fused import _where, _tab_point, _tab_value"]
     head += sorted(line for line in map(_free_name_line, free) if line)
     text = "\n".join(head) + "\n\n\n" + "\n\n".join(
         part for tid in sorted(parts) for part in parts[tid][:-1])

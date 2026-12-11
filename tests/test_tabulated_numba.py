@@ -137,3 +137,50 @@ def test_numba_is_an_instantiate_option_in_the_ui():
     assert "numba" in host._INSTANTIATE_OPTS
     opt = next(o for o in simulate._INSTANTIATE_OPTS if o["name"] == "numba")
     assert opt["type"] == "bool" and opt["default"] is False
+
+
+def _same_with_search(tab, props=("rho", "T")):
+    """Every component with the table's own ``lim`` equals the one with the
+    binary search forced; returns whether the axes were indexed directly."""
+    from hydrogen.fused import helpers
+    kern = numba_table_kernel()
+    point = helpers()["_tab_point"]
+    direct = []
+    for prop in props:
+        x, y, A, lim = tab.numba_table(prop)
+        direct.append(lim[7] != 0.0 and lim[9] != 0.0)
+        lim_s = lim.copy()
+        lim_s[6:10] = 0.0                               # force the search
+        px = np.exp(x) if lim[5] else x
+        nodes_p = np.concatenate([px, np.nextafter(px, 0), np.nextafter(px, np.inf)])
+        nodes_h = np.concatenate([y, np.nextafter(y, -np.inf), np.nextafter(y, np.inf)])
+        rng = np.random.default_rng(3)
+        p = np.concatenate([rng.choice(nodes_p, 400),
+                            rng.uniform(0.5 * px[0], 2.0 * px[-1], 200),
+                            [np.nan, 1.0, 1e9, px[3]]])
+        h = np.concatenate([rng.choice(nodes_h, 400),
+                            rng.uniform(y[0] - 1e4, y[-1] + 1e4, 200),
+                            [y[3], np.nan, y[3], y[-1] + 1.0]])
+        with np.errstate(all="ignore"):
+            for comp in range(3):
+                np.testing.assert_array_equal(kern(p, h, x, y, A, lim, comp),
+                                              kern(p, h, x, y, A, lim_s, comp))
+            for k in range(p.size):
+                np.testing.assert_array_equal(point(p[k], h[k], x, y, A, lim),
+                                              point(p[k], h[k], x, y, A, lim_s))
+    return all(direct)
+
+
+def test_direct_cell_index_matches_the_search_bitwise(co2):
+    """Uniform axes (extendable tables) are indexed directly (``lim[6:10]``);
+    the corrected index is exactly the binary search's, so every component
+    is bit-identical -- on grid nodes, one ulp either side of them, outside
+    the window, NaN.  Clustered axes keep the search."""
+    lo, hi = _h(co2, 2e5, 260), _h(co2, 0.5e5, 330)
+    ext = TabulatedMedium(co2, (0.5e5, 2e5), (lo, hi), n_p=41, n_h=41,
+                          tile_n=20, extend=True)
+    assert _same_with_search(ext)
+    assert ext.grow_to((0.5e5, 6e5, lo, _h(co2, 6e5, 380)))
+    assert _same_with_search(ext)                   # grown: still uniform
+    fixed = TabulatedMedium(co2, (0.5e5, 2e5), (lo, hi), n_p=33, n_h=33)
+    assert not _same_with_search(fixed)
