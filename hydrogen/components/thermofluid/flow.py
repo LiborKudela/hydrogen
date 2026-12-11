@@ -32,6 +32,22 @@ from .ports import FluidPort_phm, PermeationPort_pN, ThermalPort_TQ
 import math as _math
 
 
+def _heat_term(q, q_inflow):
+    """The wall heat flow a dynamic-level energy balance uses: the
+    ``q_inflow`` unknown (closed by its own row ``q_inflow - q = 0``), so the
+    heat-transfer correlation (Churchill + Gnielinski) is evaluated once per
+    cell instead of again inside the energy balance; an identically zero
+    ``q`` (adiabatic) stays 0.
+
+    The static levels keep ``q`` inline: their energy balance divides it by
+    the (regularised) mass flow, and near zero flow the lag of a lifted
+    ``q_inflow`` between Newton iterates is amplified by ``1/m_dot`` (the
+    static long pipe at the end of its valve ramp stops converging)."""
+    if sp.sympify(q).is_zero:
+        return q
+    return q_inflow
+
+
 class _SymLib:
     """sympy math namespace for the axial-dispersion closure (symbolic residual)."""
     Abs = staticmethod(sp.Abs)
@@ -2388,7 +2404,7 @@ class SegmentedChannel(Model):
              f_cell, T_wall, Dh, area_conv))
         flux = (m_dot_in * (h_in + w_in ** 2 / 2)
                 + m_dot_out * (h_out + w_out ** 2 / 2)
-                + q + F_in - F_out)
+                + _heat_term(q, q_inflow) + F_in - F_out)
         if self.leaky:
             flux = flux + m_dot_leak * hci
 
