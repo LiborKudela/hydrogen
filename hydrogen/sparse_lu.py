@@ -83,15 +83,16 @@ def _symbolic(n, Bp, Bi):
 
 
 @nb.njit(cache=True, nogil=True)
-def _numeric(n, Bp, Bi, data, src, Lp, Li, Lx, Up, Ui, Ux, tau):
-    """Left-looking LU of B (entry ``p`` of B is ``data[src[p]]``, A's data
-    in A's order) with the given patterns; U's diagonal is the last entry of
-    each U column.  Returns False when a pivot is below ``tau`` times the
-    largest entry of its column (or not finite)."""
+def _numeric(n, Bp, Bi, data, src, w, Lp, Li, Lx, Up, Ui, Ux, tau):
+    """Left-looking LU of B (entry ``p`` of B is ``data[src[p]] * w[p]``:
+    the values in their own order, gathered and scaled) with the given
+    patterns; U's diagonal is the last entry of each U column.  Returns False
+    when a pivot is below ``tau`` times the largest entry of its column (or
+    not finite)."""
     x = np.zeros(n)
     for j in range(n):
         for p in range(Bp[j], Bp[j + 1]):
-            x[Bi[p]] = data[src[p]]
+            x[Bi[p]] = data[src[p]] * w[p]
         for q in range(Up[j], Up[j + 1] - 1):
             k = Ui[q]
             xk = x[k]
@@ -234,7 +235,12 @@ class RefactorLU:
     with the SAME pattern (``A.indptr``/``A.indices``) and returns False when
     a pivot is rejected (the factors are then unusable); ``solve(b)``, or
     ``solve(b, dr, dc)`` for a factored equilibrated matrix
-    ``diag(dr) A diag(dc)`` (then ``x = A^-1 b``)."""
+    ``diag(dr) A diag(dc)`` (then ``x = A^-1 b``).
+
+    ``set_scaling(dr, dc)`` keeps an equilibration for later
+    ``refactor_scaled(values, perm)`` calls: they factor ``diag(dr) A
+    diag(dc)`` for ``A.data = values[perm]`` straight from ``values`` (no
+    copy into ``A``, no new scaling pass)."""
 
     def __init__(self, A, tau=PIVOT_TOL):
         n = A.shape[0]
@@ -251,6 +257,9 @@ class RefactorLU:
         self.Lp, self.Li, self.Up, self.Ui = _symbolic(n, self.Bp, self.Bi)
         self.Lx = np.empty(self.Li.size)
         self.Ux = np.empty(self.Ui.size)
+        self._unit = np.ones(self.src.size)
+        self.dr = self.dc = self.w = None
+        self._gather = (None, self.src)       # (perm, perm[src]) of the last refactor_scaled
         self.ok = self.refactor(A.data)
 
     def same_pattern(self, A):
@@ -259,8 +268,29 @@ class RefactorLU:
                 and (A.indices is self.indices or np.array_equal(A.indices, self.indices)))
 
     def refactor(self, data):
+        return self._refactor(data, self.src, self._unit)
+
+    def set_scaling(self, dr, dc):
+        """Keep ``(dr, dc)`` for `refactor_scaled` (entry weights in B's order)."""
+        a_col = np.repeat(np.arange(self.n, dtype=np.int64), np.diff(self.indptr))
+        self.dr, self.dc = dr, dc
+        self.w = dr[self.indices[self.src]] * dc[a_col[self.src]]
+
+    def refactor_scaled(self, values, perm=None):
+        """Refactor ``diag(dr) A diag(dc)`` (the kept scaling) for ``A.data
+        = values[perm]`` (``values`` itself when ``perm`` is None)."""
+        if perm is None:
+            src = self.src
+        elif self._gather[0] is perm:
+            src = self._gather[1]
+        else:
+            src = np.ascontiguousarray(np.asarray(perm, dtype=np.int64)[self.src])
+            self._gather = (perm, src)
+        return self._refactor(values, src, self.w)
+
+    def _refactor(self, data, src, w):
         self.ok = bool(_numeric(self.n, self.Bp, self.Bi,
-                                np.ascontiguousarray(data, dtype=float), self.src,
+                                np.ascontiguousarray(data, dtype=float), src, w,
                                 self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
                                 self.tau))
         return self.ok

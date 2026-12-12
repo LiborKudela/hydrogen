@@ -69,6 +69,39 @@ def test_equilibrated_splu_reuses_pivots_and_falls_back():
     assert numerics._LU_STATS["superlu"] >= before["superlu"] + 1
 
 
+def test_refactorisation_gathers_values_and_keeps_the_scaling(monkeypatch):
+    """A refactorisation reads ``values[perm]`` straight from the caller's
+    array and reuses the equilibration of the last fresh factorisation (no
+    scaling pass); ``A.data`` is only written for new pivots."""
+    A = _matrix(3)
+    b = np.ones(A.shape[0])
+    rng = np.random.default_rng(3)
+    perm = rng.permutation(A.nnz)                   # A.data = values[perm]
+    values = np.empty(A.nnz)
+    values[perm] = A.data
+    s1 = numerics.equilibrated_splu(A, gather=(values, perm))
+    np.testing.assert_allclose(A @ s1(b), b, atol=1e-9)
+    dr = s1.factor.dr
+    calls = []
+    real = numerics._equilibrate_data
+    monkeypatch.setattr(numerics, "_equilibrate_data",
+                        lambda M: calls.append(1) or real(M))
+    values2 = values * (1.0 + 1e-3 * np.cos(np.arange(A.nnz)))
+    s2 = numerics.equilibrated_splu(A, reuse=s1, gather=(values2, perm))
+    assert s2.factor is s1.factor and not s2.fresh and not calls
+    assert s2.factor.dr is dr                       # scaling kept
+    A2 = sp.csc_matrix((values2[perm], A.indices, A.indptr), shape=A.shape)
+    np.testing.assert_allclose(A2 @ s2(b), b, atol=1e-9)
+    # the kept-scaling refactorisation equals a plain refactorisation of
+    # the scaled matrix up to rounding of the combined weights
+    F = s2.factor
+    Lx = F.Lx.copy()
+    A2s = (sp.diags(F.dr) @ A2 @ sp.diags(F.dc)).tocsc()
+    A2s.sort_indices()
+    assert F.refactor(A2s.data)
+    np.testing.assert_allclose(F.Lx, Lx, rtol=1e-12, atol=1e-14)
+
+
 def test_switch_off_keeps_superlu(monkeypatch):
     monkeypatch.setenv("HYDROGEN_REFACTOR_LU", "0")
     A = _matrix(2)

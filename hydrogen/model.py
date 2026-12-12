@@ -5642,7 +5642,7 @@ class Model:
         self._init_note = None
         try:
             self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
-                              line_search=line_search)
+                              line_search=line_search, error_estimate=False)
             ok = np.isfinite(self._last_solve_error_norm) and \
                 self._last_solve_error_norm <= tol
         except Exception:  # noqa: BLE001 -- retried below
@@ -5664,7 +5664,7 @@ class Model:
             self.set_t(0.0)
             self.set_t_prev(0.0)
             self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
-                              line_search=line_search)
+                              line_search=line_search, error_estimate=False)
             self.set_scheme_coeffs(*_CN_COEFFS)
             self.set_t_values([0.0, 0.0, 0.0])
             self._init_note = (
@@ -5681,7 +5681,7 @@ class Model:
             if not self._grow_media():
                 break
             self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
-                              line_search=line_search)
+                              line_search=line_search, error_estimate=False)
         self.next_step()
         if steady:
             self.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)   # implicit Euler
@@ -5689,7 +5689,7 @@ class Model:
             self.set_t(0.0)
             self.set_t_prev(0.0)
             self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
-                              line_search=line_search)
+                              line_search=line_search, error_estimate=False)
             self.set_scheme_coeffs(*_CN_COEFFS)
             self.set_t_values([0.0, 0.0, 0.0])
             self.next_step()
@@ -5894,8 +5894,20 @@ class Model:
     #: ``run(jacobian=...)``.
     jacobian_policy = "adaptive"
     _JAC_H_RATIO = 4.0
-    #: contraction rate above which the kept Jacobian is refreshed
+    #: contraction rate above which the kept Jacobian is refreshed (unless
+    #: the step already converged by the error estimate below)
     _JAC_THETA_MAX = 0.1
+    #: Convergence of kept-Jacobian steps by their contraction (Hairer &
+    #: Wanner, Solving ODEs II, IV.8): with ``theta = ||d_k|| / ||d_k-1||``
+    #: the error left after step ``k`` is about ``theta / (1 - theta) ||d_k||``,
+    #: and the iteration has converged when that is below ``tol``.  The
+    #: larger of the last two rates is used, and only once both are known:
+    #: one rate measured on large early steps overstates the contraction
+    #: near the solution.  Without
+    #: it a kept-Jacobian step is converged only when ``||d_k|| <= tol`` with
+    #: ``theta <= _JAC_THETA_MAX``: at the rounding-noise level theta loses
+    #: meaning and converged iterates were refreshed and redone.
+    _JAC_ETA_TEST = True
     #: Round-off floor of the Newton step (`custom_solve`): fresh-Jacobian
     #: steps that shrink by less than `_FLOOR_THETA` twice in a row, with an
     #: RMS (per unknown) below `_FLOOR_RMS` x tol, are rounding noise -- the
@@ -5951,23 +5963,25 @@ class Model:
         self._jac_fresh = True
         if self.jacobian_policy != "adaptive" or self._jac_csc_perm is None:
             return False
-        # one matrix object per pattern, new values each time: the LU sees
-        # the same index arrays (its pattern checks are identity tests)
+        # one matrix object per pattern: the LU sees the same index arrays
+        # (its pattern checks are identity tests); a refactorisation reads
+        # `jac_vals` directly, so `A.data` is filled only for new pivots
+        perm = self._jac_csc_perm
         tmpl = getattr(self, "_jac_csc_tmpl", None)
-        if tmpl is None or tmpl[0] is not self._jac_csc_perm:
+        if tmpl is None or tmpl[0] is not perm:
             from scipy.sparse import csc_matrix
             n = self.n_v
-            A = csc_matrix((jac_vals[self._jac_csc_perm], self._jac_csc_indices,
+            A = csc_matrix((jac_vals[perm], self._jac_csc_indices,
                             self._jac_csc_indptr), shape=(n, n))
-            self._jac_csc_tmpl = (self._jac_csc_perm, A)
+            self._jac_csc_tmpl = (perm, A)
         else:
             A = tmpl[1]
-            A.data = jac_vals[self._jac_csc_perm]
         prev = getattr(self, "_lu_last", None)
-        if prev is not None and prev[0] is not self._jac_csc_perm:
+        if prev is not None and prev[0] is not perm:
             prev = None
         self._lu_keep = None
-        solve = equilibrated_splu(A, reuse=prev[1] if prev is not None else None)
+        solve = equilibrated_splu(A, reuse=prev[1] if prev is not None else None,
+                                  gather=(np.ascontiguousarray(jac_vals.reshape(-1)), perm))
         # pivots and fill pattern carried to the next factorisation
         self._lu_last = (self._jac_csc_perm, solve)
         self._lu_keep = {"solve": solve, "h": self._jac_step_h(),
@@ -6029,7 +6043,7 @@ class Model:
     def custom_solve(self, tol=1e-6, max_iter=100, relaxation=1.0,
                      raise_on_no_convergence=False, line_search=False,
                      ls_beta=0.5, ls_c=1e-4, ls_max_backtracks=30,
-                     ls_grow=np.inf):
+                     ls_grow=np.inf, error_estimate=True):
         """Damped Newton solve.
 
         Two step-length policies:
@@ -6063,6 +6077,11 @@ class Model:
           that grows `||F||` past `ls_grow x ||F(x)||` (rarely useful here).
 
         `ls_c` is unused (kept for signature stability).
+
+        `error_estimate`: kept-Jacobian steps may converge by their
+        contraction estimate (`_JAC_ETA_TEST`).  `initialise` passes False:
+        a one-off (steady) solve is converged to the step-size test, so the
+        run starts from a well-settled point.
         """
         # derived parameters follow any `Parameter.set_value` since the last solve
         if getattr(self, "_derived", None) is not None:
@@ -6084,6 +6103,7 @@ class Model:
         reuse = (self.jacobian_policy == "adaptive"
                  and (_ext is None or getattr(_ext, "supports_reuse", False)))
         prev_step_norm = None
+        prev_theta = None
         x_before_stale = None
         self._jac_reuse_off = False
         # Round-off floor.  `tol` bounds the 2-norm of the whole scaled step,
@@ -6164,8 +6184,10 @@ class Model:
                 floor_hit = stalls >= 2 and full_step_norm <= floor_cap
             # Kept (lagged) Jacobian: the chord iteration must contract fast.
             # theta = ||delta_k|| / ||delta_k-1|| measures how well the last
-            # step worked.  When it exceeds _JAC_THETA_MAX (or the step is not
-            # finite) the current lagged step is NOT taken, a lagged step
+            # step worked; a lagged step has converged when the error it
+            # leaves, theta / (1 - theta) ||delta_k|| (`_JAC_ETA_TEST`), is
+            # within tol.  Otherwise, when theta exceeds _JAC_THETA_MAX (or the
+            # step is not finite) the current lagged step is NOT taken, a lagged step
             # before it is undone, and the iteration continues from there with
             # a fresh Jacobian -- so wherever reuse does not clearly work, the
             # iterates are exactly Newton's (a stiff state, e.g. entering a
@@ -6179,7 +6201,17 @@ class Model:
                 if stale:
                     theta = (full_step_norm / prev_step_norm
                              if prev_step_norm else None)
-                    if (not np.isfinite(full_step_norm)
+                    th = (max(theta, prev_theta)
+                          if theta is not None and prev_theta is not None else None)
+                    prev_theta = theta
+                    eta = (th / (1.0 - th)
+                           if (error_estimate and self._JAC_ETA_TEST
+                               and th is not None and th < 1.0)
+                           else None)
+                    converged = (eta is not None and np.isfinite(full_step_norm)
+                                 and eta * full_step_norm <= tol)
+                    if not converged and (
+                            not np.isfinite(full_step_norm)
                             or (theta is not None and theta > self._JAC_THETA_MAX)):
                         self._jac_refresh = True
                         self._jac_reuse_off = True   # plain Newton to the end
@@ -6187,13 +6219,17 @@ class Model:
                             guess[:] = x_before_stale
                         x_before_stale = None
                         prev_step_norm = None
+                        prev_theta = None
                         i += 1
                         continue
                     if theta is None and full_step_norm > 0.0:
                         conv_scale = np.inf
+                    elif eta is not None:
+                        conv_scale = eta       # error left after this step
                     x_before_stale = guess.copy()
                 else:
                     x_before_stale = None
+                    prev_theta = None
                 prev_step_norm = full_step_norm
             # Physical bounds (`Variable(min=, max=)`): shorten the step so no
             # bounded variable crosses its bound.  Inactive near a solution

@@ -296,49 +296,64 @@ def equilibrate(A):
     return _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False), dr, dc
 
 
-def equilibrated_splu(A, reuse=None):
+def equilibrated_splu(A, reuse=None, gather=None):
     """Factor ``A`` (CSC) once, after `equilibrate`; returns ``solve(b) ->
     x``.  The one sparse factorisation of the Newton path (the kept
     Jacobian of the adaptive policy).
 
     ``reuse``: a ``solve`` an earlier call returned for a matrix of the same
-    sparsity pattern.  Its pivots and fill pattern are then reused
-    (`hydrogen.sparse_lu.RefactorLU`, ~15x cheaper than SuperLU) unless a
-    pivot is rejected, when SuperLU factors afresh.  The earlier ``solve`` is
-    invalid afterwards (its factors are overwritten).  ``solve.factor``: the
-    refactorable LU (None when SuperLU's own factors are used);
-    ``solve.fresh``: SuperLU picked the pivots (not a refactorisation).
+    sparsity pattern.  Its pivots, fill pattern AND equilibration are then
+    reused (`hydrogen.sparse_lu.RefactorLU`, ~15x cheaper than SuperLU):
+    the scaling is redone only with new pivots, when SuperLU factors afresh
+    (first call, new pattern, or a pivot rejected by the refactorisation).
+    The earlier ``solve`` is invalid afterwards (its factors are
+    overwritten).  ``solve.factor``: the refactorable LU (None when
+    SuperLU's own factors are used); ``solve.fresh``: SuperLU picked the
+    pivots (not a refactorisation).
+
+    ``gather``: ``(values, perm)`` with ``A.data`` meant as
+    ``values[perm]``: a refactorisation then reads ``values`` directly and
+    ``A.data`` is written only when SuperLU factors afresh.
 
     Raises RuntimeError when SuperLU finds ``A`` exactly singular."""
-    data, dr, dc = _equilibrate_data(A)
     factor = None
     prev = getattr(reuse, "factor", None) if reuse is not None else None
-    reused = False
-    if prev is not None and prev.same_pattern(A) and prev.refactor(data):
-        factor = prev
-        reused = True
-        _LU_STATS["refactored"] += 1
-    else:
-        A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
-        cls = _refactor_lu_class()
-        if cls is not None:
-            try:
-                factor = cls(A_s)
-            except Exception:                           # noqa: BLE001
-                factor = None
-            if factor is not None and not factor.ok:
-                factor = None
-        _LU_STATS["superlu"] += 1
+    if prev is not None and prev.w is not None and prev.same_pattern(A):
+        ok = (prev.refactor_scaled(*gather) if gather is not None
+              else prev.refactor_scaled(A.data))
+        if ok:
+            _LU_STATS["refactored"] += 1
+            return _factor_solve(prev, prev.dr, prev.dc, fresh=False)
+    if gather is not None:
+        A.data = gather[0][gather[1]]
+    data, dr, dc = _equilibrate_data(A)
+    A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
+    cls = _refactor_lu_class()
+    if cls is not None:
+        try:
+            factor = cls(A_s)
+        except Exception:                               # noqa: BLE001
+            factor = None
+        if factor is not None and not factor.ok:
+            factor = None
+    _LU_STATS["superlu"] += 1
     if factor is not None:
-        def solve(b):
-            return factor.solve(b, dr, dc)
-    else:
-        lu = lu_solver(_spla.splu(A_s))
+        factor.set_scaling(dr, dc)
+        return _factor_solve(factor, dr, dc, fresh=True)
+    lu = lu_solver(_spla.splu(A_s))
 
-        def solve(b):
-            return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
+    def solve(b):
+        return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
+    solve.factor = None
+    solve.fresh = True
+    return solve
+
+
+def _factor_solve(factor, dr, dc, fresh):
+    def solve(b):
+        return factor.solve(b, dr, dc)
     solve.factor = factor
-    solve.fresh = reused is False
+    solve.fresh = fresh
     return solve
 
 
