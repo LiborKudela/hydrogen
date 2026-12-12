@@ -134,8 +134,10 @@ def test_energy_state_closure_holds(run):
     p = run["trace"](".vessel.p")
     h = run["trace"](".vessel.h")
     residual = U - (m * h - p * V_VESSEL)
-    # `U` magnitude ~ a few kJ, so a 1e-3 absolute tolerance is well below Newton tol*scale.
-    assert np.max(np.abs(residual)) < 1e-3, (
+    # Newton converges each unknown to tol (1e-6) relative to its size, and
+    # `U` is a few kJ: the closure holds to ~1e-6 * |U| (margin 2 for the
+    # product m*h, whose factors each carry that error).
+    assert np.max(np.abs(residual)) < 2e-6 * np.max(np.abs(U)), (
         f"energy-state closure violated; max |U - (m*h - p*V)| = "
         f"{np.max(np.abs(residual)):.3e}"
     )

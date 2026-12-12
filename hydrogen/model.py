@@ -3997,6 +3997,7 @@ class Model:
         # output every iter.
         self._var_inv_scales = 1.0 / self.var_scales
         self._scaled_delta_buf = np.empty(self.n_v, dtype=float)
+        self._var_inv_scales_now = np.empty(self.n_v, dtype=float)
         # Only flag scaling as ACTIVE if at least 2 orders of magnitude
         # separate the smallest and largest scale -- below that the
         # un-scaled L2 norm is fine and the per-iter mul is pure overhead.
@@ -4377,7 +4378,7 @@ class Model:
         "_jac_inst", "_jac_out", "_jac_nnz", "_jac_csc_indices", "_jac_csc_indptr",
         "_jac_csc_perm", "_vec_template_eq_rows", "_vec_template_input_idx",
         "_vec_template_jac_col", "_vec_template_jac_g", "_vec_template_jac_out",
-        "_vec_template_n_out", "_vec_template_use", "var_scales", "_var_inv_scales",
+        "_vec_template_n_out", "_vec_template_use", "var_scales", "_var_inv_scales", "_var_inv_scales_now",
         "_var_scaling_active", "_scaled_delta_buf", "_merged_atols",
         "_raw_passthrough_dst", "_raw_passthrough_src", "_raw_sub_dst", "_raw_total",
         "_raw_cse", "values", "delta_values", "_blt_plan", "_eliminate_param_linear",
@@ -5908,6 +5909,10 @@ class Model:
     #: ``theta <= _JAC_THETA_MAX``: at the rounding-noise level theta loses
     #: meaning and converged iterates were refreshed and redone.
     _JAC_ETA_TEST = True
+    # Newton step norm weights each unknown by max(nominal scale, |x|) at the
+    # start of the solve (IDA/DASSL/RADAU-style weights) instead of the
+    # nominal scale alone.  N=10000 front: iterations 2188 -> 1824.
+    _SOLUTION_WEIGHTS = True
     #: Round-off floor of the Newton step (`custom_solve`): fresh-Jacobian
     #: steps that shrink by less than `_FLOOR_THETA` twice in a row, with an
     #: RMS (per unknown) below `_FLOOR_RMS` x tol, are rounding noise -- the
@@ -6094,8 +6099,19 @@ class Model:
         # or disabled), we hit the unscaled fast path that's identical
         # to the legacy code.
         is_scaled = getattr(self, '_var_scaling_active', False)
-        if is_scaled:
+        if is_scaled and not self._SOLUTION_WEIGHTS:
             inv_scales = self._var_inv_scales
+            buf = self._scaled_delta_buf
+        elif is_scaled:
+            # Weight each unknown by the larger of its nominal scale and its
+            # current size (the weights IDA/DASSL/RADAU use): a flux that
+            # starts at 0 but runs at 1e5 would otherwise be converged to
+            # 1e-11 relative and dominate every step norm.
+            inv_scales = getattr(self, "_var_inv_scales_now", None)
+            if inv_scales is None or inv_scales.shape[0] != self.n_v:
+                inv_scales = self._var_inv_scales_now = np.empty(self.n_v)
+            np.maximum(self.var_scales, np.abs(guess[:self.n_v]), out=inv_scales)
+            np.divide(1.0, inv_scales, out=inv_scales)
             buf = self._scaled_delta_buf
         bounded = getattr(self, "_var_bounds", None) is not None
         # Jacobian reuse: contraction of the previous step (None = unknown)
