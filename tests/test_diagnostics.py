@@ -50,7 +50,8 @@ def _iter_report_names(rep):
 
 def test_diagnose_healthy_report_shape():
     m = hydrogen.from_dict(_SPEC)
-    m.instantiate(max_remove_trival_passes=2)
+    # keep the outputs as unknowns: there is nothing to diagnose otherwise
+    m.instantiate(max_remove_trival_passes=2, eliminate_output_only=False)
     m.initialise(n=1)
     rep = m.diagnose()
 
@@ -75,11 +76,24 @@ def test_diagnose_healthy_report_shape():
     json.dumps(rep, allow_nan=False)
 
 
+def test_diagnose_model_without_unknowns_is_healthy():
+    """With every variable computed explicitly there is no Newton system:
+    the report says so (all keys present), it is not "not instantiated"."""
+    m = hydrogen.from_dict(_SPEC)
+    m.instantiate(max_remove_trival_passes=2)
+    m.initialise(n=1)
+    rep = m.diagnose()
+    assert rep["n_v"] == 0
+    assert _REQUIRED_KEYS <= set(rep), _REQUIRED_KEYS - set(rep)
+    assert rep["ok"] is True and "explicitly" in rep["summary"]
+    json.dumps(rep, allow_nan=False)
+
+
 def test_diagnose_service_roundtrip():
     service = hydrogen.start_host(workers=1)
     try:
         system = service.load_dict(_SPEC)
-        system.instantiate(max_remove_trival_passes=2)
+        system.instantiate(max_remove_trival_passes=2, eliminate_output_only=False)
         system.poll_events()
         system.initialise(n=1)
         rep = system.diagnose()

@@ -1002,14 +1002,12 @@ class _Engine:
         n = len(state_all)
         if st.sent >= n:
             return
-        times, series = [], {name: [] for name, _ in st.cols}
-        for idx in range(st.sent, n):
-            if idx % st.every:
-                continue
-            row = state_all[idx]
-            times.append(float(time_all[idx]))
-            for name, i in st.cols:
-                series[name].append(float(row[i]))
+        rows = [i for i in range(st.sent, n) if not i % st.every]
+        times = [float(time_all[i]) for i in rows]
+        # only the watched columns are evaluated (no full state rows)
+        vals = (rt.model.record_columns([i for _, i in st.cols], rows)
+                if rows and st.cols else np.empty((len(rows), len(st.cols))))
+        series = {name: vals[:, k].tolist() for k, (name, _) in enumerate(st.cols)}
         st.sent = n
         if times:  # nothing to send if subsampling skipped the whole window
             self._bus.emit({

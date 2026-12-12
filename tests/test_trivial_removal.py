@@ -56,7 +56,7 @@ def _trace(record, suffix):
 
 def test_identity_trivial_eliminates_one_variable():
     model = _IdentityTrivial()
-    model.instantiate(max_remove_trival_passes=2)
+    model.instantiate(max_remove_trival_passes=2, eliminate_output_only=False)
     model.initialise()
 
     # `x` got eliminated; `y` survived.
@@ -79,7 +79,7 @@ def test_negated_trivial_handles_expression_rhs():
     final reconstructed value here.
     """
     model = _NegatedTrivial()
-    model.instantiate(max_remove_trival_passes=2)
+    model.instantiate(max_remove_trival_passes=2, eliminate_output_only=False)
     model.initialise()
 
     # Take a couple of additional steps to amplify any drift in the prev-symbol layer.

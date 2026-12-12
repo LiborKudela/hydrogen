@@ -760,6 +760,36 @@ class _StateRecord(Sequence):
     def __array__(self, dtype=None, copy=None):
         return np.array([self._row(k) for k in range(len(self))], dtype=dtype)
 
+    def columns(self, cols, rows=slice(None)):
+        """``(len(rows), len(cols))`` array of the raw columns ``cols`` at the
+        record rows ``rows`` (a slice or index sequence).  Only the requested
+        variables are evaluated, and no full rows are built or kept: a trace
+        of one output costs that output's expressions, not the whole state."""
+        idx = range(len(self))[rows] if isinstance(rows, slice) else list(rows)
+        cols = np.asarray(cols, dtype=np.int64).reshape(-1)
+        out = np.empty((len(idx), cols.size))
+        run_slots, run_at, run_vals = None, [], []
+
+        def flush():
+            if run_at:
+                out[run_at] = self._model._raw_columns(
+                    run_slots, np.stack(run_vals), cols)
+                run_at.clear()
+                run_vals.clear()
+
+        for k, i in enumerate(idx):
+            if self._done[i]:
+                out[k] = self._data[i][cols]
+                continue
+            slots, compact = self._data[i]
+            if slots is not run_slots or len(run_at) >= 256:
+                flush()
+                run_slots = slots
+            run_at.append(k)
+            run_vals.append(compact)
+        flush()
+        return out
+
     def __reduce__(self):
         return (list, ([self._row(k) for k in range(len(self))],))
 
@@ -2754,11 +2784,14 @@ class Model:
         current_to_prev = {var.symbol: var.prev_symbol for var in self.raw_vars_references}
         candidates = set(var_symbols) & set(self.raw_var_symbols)
         candidates -= self._differential_state_symbols()
+        candidates -= self._ext_input_symbols()
         occ = {}
         for i, eq in enumerate(equations):
             for sym in eq.free_symbols:
                 occ.setdefault(sym, []).append(i)
         drop, substitutions = set(), {}
+
+        from .shaped import _has_side_effect_call as has_side_effect_call
 
         def is_ext_output(expr):
             return any(getattr(type(a), "_hydrogen_ext_output", False)
@@ -2790,6 +2823,8 @@ class Model:
                 if pv is not None and any(i not in drop for i in occ.get(pv, ())):
                     continue
                 eq = equations[live[0]]
+                if has_side_effect_call(eq):
+                    continue
                 a = sp.diff(eq, v)
                 if not (a.is_Number and a != 0):
                     continue
@@ -2811,6 +2846,18 @@ class Model:
         new_eqs = [eq for i, eq in enumerate(equations) if i not in drop]
         new_syms = [sym for sym in var_symbols if sym not in removed]
         return new_eqs, new_syms, substitutions
+
+    def _ext_input_symbols(self):
+        """Variables an external block (FEM) reads: they are inputs to the
+        block, never outputs, so the output-only pass keeps them as unknowns
+        (the coupling then reads them directly instead of differentiating
+        their substitution)."""
+        out = set()
+        for blk in _find_external_blocks(self):
+            for _, comp in getattr(blk, "_inputs", ()) or ():
+                if not isinstance(comp, Parameter):
+                    out.add(comp.symbol)
+        return out
 
     def _reduce(self, kind, **kw):
         """One reduction pass over ``self.improved_equations`` -- shaped
@@ -2847,7 +2894,7 @@ class Model:
                     lambda_cache_dir=None, max_remove_duplicate_passes=5,
                     enable_blt=True, max_remove_linear_block_passes=3,
                     enable_var_scaling=True, eliminate_param_linear=None,
-                    numba=False, eliminate_output_only="fem"):
+                    numba=False, eliminate_output_only="all"):
         # Step B's `declare_equations()` template cache is scoped to this single
         # `instantiate()` call to avoid cross-call contamination (e.g. Air's
         # `Air_rho_ph` Function nodes leaking into a subsequent Hydrogen
@@ -2952,7 +2999,7 @@ class Model:
                           max_remove_duplicate_passes=5, enable_blt=True,
                           max_remove_linear_block_passes=3,
                           enable_var_scaling=True, eliminate_param_linear=None,
-                          numba=False, eliminate_output_only="fem"):
+                          numba=False, eliminate_output_only="all"):
         if aditional_modules is None:
             aditional_modules = []
         # Parameter-coefficient linear elimination (treat Parameters as constant
@@ -5292,6 +5339,61 @@ class Model:
         self._record_slots_cache = (key, slots)
         return slots
 
+    def _raw_column_maps(self):
+        """Per raw column: its solver slot (passthrough, else -1) and its
+        substitution index (else -1); per substitution: its group and row in
+        the group.  Cached per instantiate."""
+        groups = getattr(self, "_raw_sub_groups", None)
+        key = (id(groups), id(self._raw_passthrough_dst), id(self._raw_sub_dst))
+        cached = getattr(self, "_raw_column_maps_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        src = np.full(self._raw_total, -1, dtype=np.int64)
+        src[self._raw_passthrough_dst] = self._raw_passthrough_src
+        sub = np.full(self._raw_total, -1, dtype=np.int64)
+        sub[self._raw_sub_dst] = np.arange(self._raw_sub_dst.size)
+        grp = np.full(self._raw_sub_dst.size, -1, dtype=np.int64)
+        row = np.zeros(self._raw_sub_dst.size, dtype=np.int64)
+        for k, (_T, _n, pos, _idx) in enumerate(groups or ()):
+            grp[pos] = k
+            row[pos] = np.arange(pos.size)
+        maps = (src, sub, grp, row)
+        self._raw_column_maps_cache = (key, maps)
+        return maps
+
+    def _raw_columns(self, slots, compact, cols):
+        """Raw columns ``cols`` for a block of recorded rows stored as
+        solver-buffer ``slots`` values (``compact``: rows x slots)."""
+        buf = np.zeros((compact.shape[0], self.values.size))
+        buf[:, slots] = compact
+        out = np.empty((compact.shape[0], cols.size))
+        src, sub, grp, row = self._raw_column_maps()
+        s = src[cols]
+        direct = s >= 0
+        out[:, direct] = buf[:, s[direct]]
+        need = np.flatnonzero(~direct)
+        if not need.size:
+            return out
+        si = sub[cols[need]]
+        groups = getattr(self, "_raw_sub_groups", None)
+        if groups is None:
+            for r in range(buf.shape[0]):
+                out[r, need] = self._raw_from_values(buf[r])[cols[need]]
+            return out
+        fns = self._get_raw_sub_fns()
+        g = grp[si]
+        for k in np.unique(g):
+            sel = np.flatnonzero(g == k)
+            _T, n, _pos, idx = groups[k]
+            rr = row[si[sel]]
+            if n:
+                v = fns[k](*(buf[:, idx[rr, j]] for j in range(n)))
+            else:
+                v = fns[k](0.0)
+            out[:, need[sel]] = np.broadcast_to(np.asarray(v, dtype=float),
+                                                (buf.shape[0], sel.size))
+        return out
+
     def _raw_from_slots(self, item):
         slots, compact = item
         buf = np.zeros(self.values.size)
@@ -5413,6 +5515,16 @@ class Model:
     # optional ``start:stop:stride`` window so a long adaptive run can be
     # subsampled without copying the full history first.
 
+    def record_columns(self, cols, rows=slice(None)):
+        """Recorded values of the raw columns ``cols`` (rows = record rows
+        ``rows``, a slice or index list).  Evaluates only those variables
+        (`_StateRecord.columns`)."""
+        st = self.record.get('state', [])
+        if isinstance(st, _StateRecord):
+            return st.columns(cols, rows)
+        arr = np.asarray(st, dtype=float)
+        return arr[rows][:, list(cols)] if len(arr) else np.empty((0, len(cols)))
+
     def record_time(self, start=0, stop=None, stride=1):
         """Recorded time axis as a 1-D numpy array (optionally sliced).
 
@@ -5437,7 +5549,7 @@ class Model:
         if i is None:
             raise KeyError(f"no recorded variable matching {name!r}")
         sl = slice(start, stop, max(1, stride or 1))
-        return np.asarray(state_all)[sl, i].astype(float)
+        return self.record_columns([i], sl)[:, 0]
 
     def series_values(self, name, start=0, stop=None, stride=1):
         """2-D recorded timeseries (rows = time, columns = matches) of *all*
@@ -5456,7 +5568,7 @@ class Model:
         if not idx:
             raise KeyError(f"no recorded variable matching {name!r}")
         sl = slice(start, stop, max(1, stride or 1))
-        return np.asarray(state_all)[sl][:, idx].astype(float)
+        return self.record_columns(idx, sl)
 
     def interp_series(self, name, t, *, left=np.nan, right=np.nan,
                       start=0, stop=None, stride=1):
@@ -5563,7 +5675,7 @@ class Model:
         if missing:
             raise KeyError(f"no recorded variable(s) matching {missing!r}")
         sl = slice(start, stop, max(1, stride or 1))
-        rows = np.asarray(state_all)[sl][:, cols].astype(float)
+        rows = self.record_columns(cols, sl)
         if reshape and len(specs) > 1:
             rows = rows.reshape((rows.shape[0],) + tuple(len(s) for s in specs))
         return rows
@@ -5582,7 +5694,7 @@ class Model:
         state_all = self.record.get('state', [])
         sl = slice(start, stop, max(1, stride or 1))
         if state_all and cols:
-            rows = np.asarray(state_all)[sl][:, [i for _, i in cols]].astype(float)
+            rows = self.record_columns([i for _, i in cols], sl)
         else:
             rows = np.empty((len(time), len(cols)), dtype=float)
         return {"names": [name for name, _ in cols], "time": time, "rows": rows}
@@ -6574,7 +6686,19 @@ class Model:
             "summary": "",
         }
         if n_v == 0:
-            report["summary"] = "Model is not instantiated; nothing to diagnose."
+            report["near_singular_vars"] = []
+            report["near_singular_eqs"] = []
+            if getattr(self, "values", None) is None:
+                report["summary"] = "Model is not instantiated; nothing to diagnose."
+                return report
+            # instantiated with nothing left to solve: every variable is
+            # computed explicitly (inputs, parameters, outputs)
+            report.update(t=float(self.get_t_value()), dt=float(self.get_dt_value()),
+                          last_residual=0.0, residual_norm=0.0,
+                          ok=True, residual_finite=True, jacobian_finite=True,
+                          conditioning={"band": "healthy", "estimate": None},
+                          summary="No Newton unknowns: every variable is "
+                                  "computed explicitly.")
             return report
 
         refs = list(getattr(self, "active_vars_references", []) or [])

@@ -141,7 +141,9 @@ class ShapeStore:
                 tok(i)
                 continue
             if node.is_Number:
-                tok(node)
+                # tagged: a bare number must not equal a symbol's index
+                # (Integer(0) == 0 would give `x = 0` the key of `x = y`)
+                tok((type(node), node))
                 continue
             args = node.args
             tok((type(node), len(args)))
@@ -760,6 +762,15 @@ def _has_ext_output(expr):
         getattr(type(a), "_hydrogen_ext_output", False) for a in expr.atoms(sp.Function))
 
 
+def _has_side_effect_call(expr):
+    """An external-block call that may not be deferred (a nested FEM output
+    re-solves its field): such a row stays in the Newton system."""
+    return expr.has(sp.Function) and any(
+        getattr(type(a), "_hydrogen_ext_fn", False)
+        and not getattr(type(a), "_hydrogen_ext_output", False)
+        for a in expr.atoms(sp.Function))
+
+
 def remove_output_only(model, store, eqs, var_symbols, mode="fem"):
     if not mode:
         return eqs, var_symbols, {}
@@ -768,6 +779,7 @@ def remove_output_only(model, store, eqs, var_symbols, mode="fem"):
     current_to_prev = {v.symbol: v.prev_symbol for v in model.raw_vars_references}
     candidates = set(var_symbols) & set(model.raw_var_symbols)
     candidates -= model._differential_state_symbols()
+    candidates -= model._ext_input_symbols()
     occ = {}
     for i, (_, tup) in enumerate(eqs):
         for s in tup:
@@ -811,7 +823,7 @@ def remove_output_only(model, store, eqs, var_symbols, mode="fem"):
                 p = ph(k)
                 a = sp.diff(T, p)
                 res = None
-                if a.is_Number and a != 0:
+                if a.is_Number and a != 0 and not _has_side_effect_call(T):
                     rest = T.xreplace({p: sp.S.Zero})
                     if p not in rest.free_symbols:
                         sol = -rest / a

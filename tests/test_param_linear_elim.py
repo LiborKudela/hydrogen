@@ -81,7 +81,8 @@ def test_param_coeff_not_eliminated_by_default():
     """Flag OFF: legacy reducer can't touch `alpha + k*beta`, so both variables
     survive -- but the Newton solve still finds the right answer."""
     model = _ParamCoeffWiring()
-    model.instantiate(max_remove_trival_passes=2, eliminate_param_linear=False)
+    model.instantiate(max_remove_trival_passes=2, eliminate_param_linear=False,
+                      eliminate_output_only=False)
     model.initialise()
 
     assert model.n_v == 2  # alpha and beta both survive
@@ -93,7 +94,8 @@ def test_param_coeff_eliminated_with_flag():
     """Flag ON: `alpha` is substituted out as `-k*beta`, leaving a strictly
     smaller (1-variable) system, and the reconstructed answer is unchanged."""
     model = _ParamCoeffWiring()
-    model.instantiate(max_remove_trival_passes=2, eliminate_param_linear=True)
+    model.instantiate(max_remove_trival_passes=2, eliminate_param_linear=True,
+                      eliminate_output_only=False)
     model.initialise()
 
     # Strictly fewer surviving variables than the default run above.
@@ -112,11 +114,13 @@ def test_param_coeff_flag_matches_default_solution():
     """The two configurations must agree on the physical solution to machine
     precision (the elimination is an exact algebraic substitution)."""
     m_off = _ParamCoeffWiring()
-    m_off.instantiate(max_remove_trival_passes=2, eliminate_param_linear=False)
+    m_off.instantiate(max_remove_trival_passes=2, eliminate_param_linear=False,
+                      eliminate_output_only=False)
     m_off.initialise()
 
     m_on = _ParamCoeffWiring()
-    m_on.instantiate(max_remove_trival_passes=2, eliminate_param_linear=True)
+    m_on.instantiate(max_remove_trival_passes=2, eliminate_param_linear=True,
+                      eliminate_output_only=False)
     m_on.initialise()
 
     assert m_on.n_v < m_off.n_v
@@ -129,7 +133,8 @@ def test_dynamic_input_coefficient_is_not_eliminated():
     """Guard: even with the flag on, a coefficient that is a time-varying Input
     must NOT be eliminated -- `alpha` stays in the system."""
     model = _InputCoeffWiring()
-    model.instantiate(max_remove_trival_passes=2, eliminate_param_linear=True)
+    model.instantiate(max_remove_trival_passes=2, eliminate_param_linear=True,
+                      eliminate_output_only=False)
     model.initialise()
 
     assert model.n_v == 2  # alpha was NOT eliminated (guard fired)
