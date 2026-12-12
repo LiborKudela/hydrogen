@@ -177,9 +177,9 @@ to it over a socket. The client side is stdlib-only and non-blocking, so the UI
 loop stays responsive. `start_host(workers=N)` launches the host under
 `mpirun -n N` when `N > 1` (needs `mpi4py`); the default `workers=1` runs a plain
 subprocess with no MPI dependency. Under MPI the follower ranks build and run
-the same model in lock step; a pure 1-D model is split over the ranks
-(`instantiate(distribute_1d="auto" | "schur" | "root" | "off")`, see
-*Performance & tuning*).
+a FEM model in lock step (its blocks and coupled solve span the ranks); a model
+without FEM blocks is solved on rank 0 alone -- 1-D models are sped up by
+threads (`instantiate(threads=...)`, see *Performance & tuning*).
 
 ```python
 import hydrogen
@@ -503,18 +503,14 @@ needle, roughly in impact order:
   exactly Newton's. `jacobian="newton"` refactors every iteration. On a 100-cell
   advected temperature front and a 130-cell CO2 fill (tabulated media) the run
   is 1.3-1.8x faster; converged results agree within the Newton tolerance.
-- **MPI-split 1-D models: `Model.distribute(comm)`** (UI: *Settings →
-  Simulation host → MPI, N ranks*; host: `start_host(workers=N)` + instantiate
-  option `distribute_1d`). The Jacobian graph is cut by METIS, balanced by
-  measured row cost. Each rank evaluates its own rows, factors its own
-  interior and keeps only its own unknowns plus a small halo up to date
-  inside a step. The interface (tens to hundreds of unknowns) is solved on
-  rank 0 (`solver="schur"`, refined to match the serial direct solve). Global
-  decisions are scalar reductions, and the whole state is gathered once per
-  accepted step. Jacobian reuse and growing property tables work as in
-  serial. `"auto"` splits from 5000 unknowns. Details and scaling:
-  `docs/distributed_1d.md`; benchmark any saved project with
-  `python -m benchmarks.bench_distributed_1d PROJECT.json`.
+- **Threads: `hydrogen.parallel`** (UI: *Settings → Simulation host →
+  Threads per rank*; host: instantiate option `threads`; scripts:
+  `hydrogen.parallel.set_threads(n)` or `HYDROGEN_THREADS`, `0` = physical
+  cores / MPI ranks on the node). The compiled (numba) equation kernels of
+  templates with many instances run threaded; results are bit-identical for
+  any thread count. 1-D models are not split over MPI ranks: a split was built
+  and measured, and lost to one threaded process on a workstation -- see
+  `docs/lessons_mpi_1d.md`.
 - **Env vars**: `HYDROGEN_LAMBDA_CACHE` (cache dir; `""`/`"0"` disables),
   `HYDROGEN_PARALLEL_LAMBDIFY` (worker count for parallel codegen),
   `HYDROGEN_VECTORISE_MIN` (min instances/template before the vectorised evaluator

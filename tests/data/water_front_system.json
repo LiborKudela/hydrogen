@@ -1,5 +1,5 @@
 {
- "_note": "Water temperature front: 70 kg/s of water through a 100 m pipe, inlet temperature +20 K at t = 1 s (tabulated water, numba).  Scaled with --segments by benchmarks/scaling_distributed_1d.py.",
+ "_note": "Water temperature front: 70 kg/s of water through a 100 m pipe, inlet temperature +20 K at t = 1 s (tabulated water, numba).  Scaled through pipe.n_segments by benchmarks/scaling_threads.py.",
  "spec": {
   "hydrogen_version": "0.1.0",
   "schema_version": 2,

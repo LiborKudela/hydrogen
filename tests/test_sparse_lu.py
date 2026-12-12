@@ -30,9 +30,9 @@ def test_factor_and_refactor_solve_accurately():
     assert F.same_pattern(A2) and F.refactor(A2.data)
     x2 = F.solve(b)
     assert np.linalg.norm(A2 @ x2 - b) <= 1e-10 * np.linalg.norm(b)
-    # transposed solve with the same factors (the Schur singular-block check)
-    xt = F.solve_t(b)
-    assert np.linalg.norm(A2.T @ xt - b) <= 1e-10 * np.linalg.norm(b)
+    # with equilibration scales: x = dc * A_s^-1 (dr * b)
+    dr, dc = np.linspace(1, 2, A.shape[0]), np.linspace(2, 1, A.shape[0])
+    np.testing.assert_array_equal(F.solve(b, dr, dc), dc * F.solve(dr * b))
 
 
 def test_refactor_rejects_a_vanishing_pivot():
@@ -76,3 +76,22 @@ def test_switch_off_keeps_superlu(monkeypatch):
     assert s.factor is None
     b = np.ones(A.shape[0])
     np.testing.assert_allclose(A @ s(b), b, atol=1e-9)
+
+
+def test_threaded_equilibration_is_bit_identical(monkeypatch):
+    from hydrogen import parallel
+    A = _matrix(3, n=3000, density=0.003)
+    A.data[::97] = 0.0                             # empty-ish rows / columns
+    ref = numerics._equilibrate_kernels()[0](A.shape[0], A.indptr, A.indices, A.data)
+    monkeypatch.setattr(numerics, "EQUILIBRATE_PAR_MIN_NNZ", 1)
+    old = parallel.threads()
+    parallel.set_threads(3)
+    try:
+        for got in (numerics._equilibrate_data(A), numerics._equilibrate_data(A)):
+            for a, b in zip(got, ref):
+                np.testing.assert_array_equal(a, b)
+    finally:
+        parallel.set_threads(old)
+    monkeypatch.setattr(numerics, "_equilibrate_kernels", lambda: None)
+    for a, b in zip(numerics._equilibrate_data(A), ref):     # numpy fallback
+        np.testing.assert_array_equal(a, b)

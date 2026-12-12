@@ -644,17 +644,6 @@ def _value_vector(args):
     return np.asarray(args, dtype=float)
 
 
-def _fz_kernel(fz, which, n_instances):
-    """Fused kernel ``which`` (0 full, 1 residual) of entry ``fz`` of
-    `Model._fused`: its threaded twin when the thread budget and the
-    instance count call for it (`hydrogen.parallel`), else the serial one."""
-    par = fz[4 + which]
-    if par is not None and _parallel.use_parallel(n_instances):
-        _parallel.apply()
-        return par
-    return fz[which]
-
-
 def _no_tables():
     return ()
 
@@ -775,15 +764,32 @@ class _StateRecord(Sequence):
         return (list, ([self._row(k) for k in range(len(self))],))
 
 
-def _local_index(owner, size):
-    """Position of every element among the elements of the same owner, in
-    ascending element order (the local numbering of a rank's rows)."""
-    owner = np.asarray(owner, dtype=np.int64)
-    order = np.argsort(owner, kind="stable")
-    starts = np.concatenate([[0], np.cumsum(np.bincount(owner, minlength=size))])
-    out = np.empty(owner.size, dtype=np.int64)
-    out[order] = np.arange(owner.size) - starts[owner[order]]
-    return out
+def _step_kernel(name):
+    """A numba kernel of `hydrogen.step_kernels`, or None without numba."""
+    global _STEP_KERNELS
+    if _STEP_KERNELS is None:
+        try:
+            from . import step_kernels as _sk
+            _STEP_KERNELS = _sk
+        except Exception:                          # noqa: BLE001 - numpy path
+            _STEP_KERNELS = False
+    return getattr(_STEP_KERNELS, name, None) if _STEP_KERNELS else None
+
+
+_STEP_KERNELS = None
+
+
+def _same_bits(key, vals):
+    """Is the cached value vector ``key`` bit for bit ``vals`` (the
+    evaluation-cache test; NaN equal to itself, -0.0 not equal to 0.0)?"""
+    if key is None:
+        return False
+    v = np.asarray(vals, dtype=float)
+    if key.shape != v.shape:
+        return False
+    a, b = key.view(np.int64), np.ascontiguousarray(v).view(np.int64)
+    kern = _step_kernel("same_bits")
+    return bool(kern(a, b)) if kern is not None else np.array_equal(a, b)
 
 
 def _release_heap():
@@ -794,45 +800,6 @@ def _release_heap():
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except (OSError, AttributeError):
         pass
-
-
-def _plain_data(v):
-    if v is None or isinstance(v, (bool, int, float, str, np.number)):
-        return True
-    if isinstance(v, (tuple, list)):
-        return all(_plain_data(x) for x in v)
-    return isinstance(v, np.ndarray) and v.dtype.kind in "biuf"
-
-
-def _portable_signal(func, events=()):
-    """Pickled form of an `Input` signal ``func(t)`` for a rank without the
-    component tree, or None.  A bound method of a component (`Step.signal`)
-    is shipped on a copy of the component that keeps only its plain-data
-    attributes (the tree and media stay behind); the copy must give the
-    same values as the original at a set of probe times."""
-    import pickle
-    try:
-        return pickle.dumps(func)
-    except Exception:                                  # noqa: BLE001
-        pass
-    owner = getattr(func, "__self__", None)
-    if owner is None or not hasattr(owner, "__dict__"):
-        return None
-    try:
-        clone = object.__new__(type(owner))
-        clone.__dict__.update({k: v for k, v in vars(owner).items() if _plain_data(v)})
-        data = pickle.dumps(getattr(clone, func.__name__))
-        probe = pickle.loads(data)
-        ts = [0.0, 1e-3, 0.5, 1.0, 10.0, 1e3, 1e6]
-        for t_ev in events:
-            ts += [t_ev - 1e-9, t_ev, t_ev + 1e-9]
-        for t in ts:
-            a, b = float(func(t)), float(probe(t))
-            if not (a == b or (np.isnan(a) and np.isnan(b))):
-                return None
-    except Exception:                                  # noqa: BLE001
-        return None
-    return data
 
 
 class Model:
@@ -2880,7 +2847,7 @@ class Model:
                     lambda_cache_dir=None, max_remove_duplicate_passes=5,
                     enable_blt=True, max_remove_linear_block_passes=3,
                     enable_var_scaling=True, eliminate_param_linear=None,
-                    numba=False, eliminate_output_only="fem", comm=None):
+                    numba=False, eliminate_output_only="fem"):
         # Step B's `declare_equations()` template cache is scoped to this single
         # `instantiate()` call to avoid cross-call contamination (e.g. Air's
         # `Air_rho_ph` Function nodes leaking into a subsequent Hydrogen
@@ -2937,17 +2904,12 @@ class Model:
 
             # Under MPI only rank 0 does the symbolic work; the other ranks
             # rebuild the same evaluators from a plain-data image of the
-            # result (numeric plan + generated source).  Falls back to a full
-            # instantiate on every rank when the image cannot be formed.
-            #
-            # `comm` (a communicator of > 1 rank) asks for this for a pure 1-D
-            # model that will be split over those ranks (`distribute`); FEM
-            # models take their blocks' communicator as before.
+            # result (numeric plan + generated source) of a FEM model whose
+            # blocks span > 1 rank.  Falls back to a full instantiate on every
+            # rank when the image cannot be formed.
             bcast_comm = None
             if os.environ.get("HYDROGEN_INSTANTIATE_BROADCAST", "1") != "0":
-                if comm is not None and comm.size > 1 and not ext_blocks:
-                    bcast_comm = comm
-                elif ext_blocks and not numba:
+                if ext_blocks and not numba:
                     comms = [blk.comm for blk in ext_blocks if blk._ext_comm_size() > 1]
                     bcast_comm = comms[0] if comms else None
             if bcast_comm is None:
@@ -4298,7 +4260,7 @@ class Model:
 
         self._template_lambdas_numpy = list(self._template_lambdas)
         # per jitted template: (name, source, table group names, call names),
-        # what another rank needs to compile the same template (image)
+        # the input of its fused kernels (`hydrogen.fused`)
         self._numba_export = {}
         n_ok = n_cached = 0
         skipped = []
@@ -4452,8 +4414,6 @@ class Model:
             "templates": [self._function_source(fn) for fn in
                           (getattr(self, "_template_lambdas_numpy", None)
                            or self._template_lambdas)],
-            "numba": dict(getattr(self, "_numba_export", None) or {})
-            if getattr(self, "_template_lambdas_numpy", None) else {},
             "raw_sub": raw_sub,
             "raw_groups": raw_groups,
             "record": {k: v for k, v in self.record.items() if k != "subs"},
@@ -4489,11 +4449,9 @@ class Model:
               f"({self.n_v} unknowns, {len(self._template_lambdas)} templates)")
         return None
 
-    def _import_plan(self, img, aditional_modules, before_exec=None, raw=True):
-        """The tree-free part of `_import_instantiated`: take the numeric
-        plan and exec / jit the generated source.  ``raw=False`` skips the
-        raw-variable reconstruction (recording), which a rank that does not
-        record never needs.  Returns the lambdify module list."""
+    def _import_plan(self, img, aditional_modules, before_exec=None):
+        """The numeric part of `_import_instantiated`: take the plan and exec
+        the generated source.  Returns the lambdify module list."""
         aditional_modules = list(aditional_modules or [])
         for k, v in img["plain"].items():
             setattr(self, k, v)
@@ -4506,21 +4464,17 @@ class Model:
             for name, src in img["templates"]]
         if any(self._vec_template_use):
             self._patch_vectorised_globals(self._template_lambdas, aditional_modules)
-        if img.get("numba"):
-            self._import_numba_templates(img["numba"], aditional_modules)
         self._install_evaluators(self._n_eq)
         self._raw_modules = all_modules
         self._raw_symbols_matrix = None
         self._raw_sub_exprs = [None] * int(self._raw_sub_dst.size)
         self._lambdified_raw_subs = None
-        if raw and img.get("raw_sub") is not None:
+        if img.get("raw_sub") is not None:
             name, src = img["raw_sub"]
             self._lambdified_raw_subs = self._exec_source(
                 name, src, self._build_lambdify_namespace(all_modules))
         self._raw_sub_groups = self._raw_sub_fns = None
-        if not raw:
-            self._raw_sub_dst = np.zeros(0, dtype=np.int64)
-        elif img.get("raw_groups") is not None:
+        if img.get("raw_groups") is not None:
             fns = []
             for (name, src), _n, _pos, _idx in img["raw_groups"]:
                 fn = self._exec_source(name, src, self._build_lambdify_namespace(all_modules))
@@ -4538,109 +4492,6 @@ class Model:
                      "jacobian"):
             setattr(self, attr, None)
         return all_modules
-
-    #: whole-system index arrays a rank of a split model does not need: it
-    #: receives its own rows' part from rank 0 in `distribute`
-    _GLOBAL_PLAN_ATTRS = (
-        "_inst_template", "_inst_eq_idx", "_jac_sparse_rows", "_jac_sparse_cols",
-        "_jac_inst", "_jac_out", "_jac_csc_indices", "_jac_csc_indptr", "_jac_csc_perm",
-        "_vec_template_eq_rows", "_vec_template_input_idx", "_vec_template_jac_col",
-        "_vec_template_jac_g", "_vec_template_jac_out", "_blt_plan",
-    )
-
-    def _export_runtime(self, modules, own_rows=False):
-        """Image for a rank without the component tree (`ModelRuntime`):
-        the numeric plan plus what the time loop otherwise reads from the
-        tree -- start vectors, tolerances, differential-state indices, the
-        `Input` signals, derived parameters, events.  ``modules``: the
-        lambdify modules of instantiate (their function names are checked
-        on the receiving rank).  Raises when the model cannot run without
-        its tree (external blocks, an `Input` signal that does not pickle).
-
-        ``own_rows``: leave out the whole-system index arrays
-        (`_GLOBAL_PLAN_ATTRS`); the receiving rank can then only run split
-        (`distribute` before `initialise`), with its rows' part from rank 0."""
-        if getattr(self, "_ext_blocks_list", ()):
-            raise RuntimeError("external (FEM) blocks need the component tree")
-        img = self._export_instantiated([])
-        img.pop("raw_sub"), img.pop("raw_groups"), img.pop("improved")
-        img["record"] = {}
-        if own_rows:
-            for k in self._GLOBAL_PLAN_ATTRS:
-                img["plain"].pop(k, None)
-        merged = getattr(self, "_merged_atols", {})
-        inputs = []
-        for inp, i_cur, i_prev in getattr(self, "_input_refs", None) or ():
-            data = _portable_signal(inp.func, self._event_times)
-            if data is None:
-                raise RuntimeError(f"Input signal {inp.func!r} cannot be shipped")
-            inputs.append((data, i_cur, i_prev))
-        derived = None
-        d = getattr(self, "_derived", None)
-        if d is not None:
-            derived = (d[0], *self._function_source(d[2]),
-                       d[3] if len(d) > 3 else None)
-        init_values, init_params = self._initial_vectors()
-        img["runtime"] = {
-            "init_values": init_values, "init_params": init_params,
-            "atol_over": np.array(
-                [v.atol if v.atol is not None else merged.get(v.symbol, np.nan)
-                 for v in self.active_vars_references], dtype=float),
-            "diff_pairs": list(self._get_diff_var_index_pairs()),
-            "diff_states": np.asarray(self._get_diff_state_indices()),
-            "inputs": inputs, "derived": derived,
-            "events": list(self._event_times),
-            "own_rows": bool(own_rows),
-            "module_names": sorted({k for mod in modules if isinstance(mod, dict)
-                                    for k, v in mod.items() if callable(v)}),
-        }
-        return img
-
-    def _import_numba_templates(self, exported, aditional_modules):
-        """Compile rank 0's numba templates from their shipped source (the
-        numba disk cache makes this a load on a warm machine).  A template
-        that does not compile here keeps its numpy twin, as on rank 0."""
-        try:
-            import numba as _nb
-        except ImportError:
-            return
-        from .tabulated import numba_table_kernel
-        kernel = numba_table_kernel()
-        medium_fns = {}
-        for mod in aditional_modules:
-            if isinstance(mod, dict):
-                medium_fns.update({k: v for k, v in mod.items() if callable(v)})
-        self._template_lambdas_numpy = list(self._template_lambdas)
-        self._numba_export = {}
-        from . import fused as _fused
-        use_fused = _fused.enabled()
-        deferred = {}
-        for tid, (name, src, group_names, call_names) in exported.items():
-            try:
-                groups = []
-                for g, gname in enumerate(group_names):
-                    med, prop, _comp = medium_fns[gname]._hydrogen_numba_table
-                    groups.append((med, prop, sp.symbols(
-                        f"_tab{g}_x _tab{g}_y _tab{g}_A _tab{g}_lim")))
-                ns = self._build_lambdify_namespace([])
-                ns.update({c: kernel for c in call_names})
-                fn = self._exec_source(name, src, ns)
-                jit = _numba_compile_cached(fn, kernel, _nb)
-                fetch = _table_fetcher(groups)
-                n_ph = fn.__code__.co_argcount - 4 * len(groups)
-                if use_fused:
-                    deferred[tid] = (jit, fetch, n_ph)
-                else:
-                    _numba_warm(jit, fetch, n_ph)
-            except Exception as exc:                  # noqa: BLE001 - numpy twin
-                print(f"  [numba template {tid} kept numpy path: {exc}]")
-                continue
-            self._template_lambdas[tid] = _with_tables(jit, fetch) if groups else jit
-            self._numba_export[tid] = (name, src, group_names, call_names)
-        skipped = []
-        self._setup_fused(deferred, skipped)
-        for label, why in skipped:
-            print(f"  [numba template {label} kept numpy path: {str(why)[:160]}]")
 
     def _setup_fused(self, deferred, skipped):
         """Build the fused kernels (`hydrogen.fused`) of every numba template
@@ -4679,12 +4530,10 @@ class Model:
                 full = getattr(mod, f"fused_full_{tid}")
                 res = getattr(mod, f"fused_res_{tid}")
                 probe = getattr(mod, f"fused_probe_{tid}")
-                full_par = getattr(mod, f"fused_full_{tid}_par", None)
-                res_par = getattr(mod, f"fused_res_{tid}_par", None)
                 fetch = getattr(self._template_lambdas[tid], "_hydrogen_fetch", None)
                 fetch = fetch if fetch is not None else _no_tables
-                # representative argument types only (a lean rank holds no
-                # global index arrays): one instance reading slot 0
+                # compile with representative argument types: one instance
+                # reading slot 0
                 n_ph = deferred[tid][2]
                 n_out = int(self._vec_template_n_out[tid])
                 vals = np.full(1, 1.05)
@@ -4695,19 +4544,14 @@ class Model:
                 warm = bool(full.signatures)          # compiled earlier in this process
                 box = np.empty((len(fetch.media), 4))
                 with np.errstate(all="ignore"):
-                    full(vals, sub, eqr, r, G, np.zeros(1), *fetch())
-                    res(vals, sub, eqr, r, *fetch())
+                    full(0, 1, vals, sub, eqr, r, G, np.zeros(1), *fetch())
+                    res(0, 1, vals, sub, eqr, r, *fetch())
                     probe(vals, sub, box, *fetch())
-                    if _parallel.threads() > 1 and full_par is not None:
-                        # threaded twins: compiled now, not mid-run
-                        _parallel.apply()
-                        full_par(vals, sub, eqr, r, G, np.zeros(1), *fetch())
-                        res_par(vals, sub, eqr, r, *fetch())
                 n_cached += bool(warm or _fused.cache_hits(full))
             except Exception as exc:                  # noqa: BLE001 - array template
                 why[tid] = f"fused: {type(exc).__name__}: {str(exc)[:200]}"
                 continue
-            self._fused[tid] = (full, res, fetch, probe, full_par, res_par)
+            self._fused[tid] = (full, res, fetch, probe)
         self._fused_refused = {tid: w for tid, w in why.items() if tid not in self._fused}
         for tid, w in sorted(self._fused_refused.items()):
             print(f"    - template {tid} not fused (array template kept): {w[:200]}")
@@ -4728,30 +4572,13 @@ class Model:
         return bool(getattr(self, "_fused", None)
                     and os.environ.get("HYDROGEN_FUSED_PROBE", "1") != "0")
 
-    def _probe_split(self, rp):
-        """The table-growth probe of the rows of row plan ``rp`` (`row_plan`),
-        split as `_grow_media` does it serially: ``(numpy_eval, fused)`` --
-        a residual-only numpy evaluator of the templates without a fused
-        kernel (None if there are none) and ``[(tid, idx)]`` of the fused
-        ones for `_fused_probe`."""
-        fused = []
-        rest = rp["plan"]
-        if self._fused_probe_on():
-            fused = [(e[0], np.ascontiguousarray(e[2], dtype=np.int64))
-                     for e in rp["plan"] if e[0] in self._fused]
-            rest = [e for e in rp["plan"] if e[0] not in self._fused]
-        ev = (self._row_evaluator(rest, rp["n_eq"], rp["nnz"], residual_only=True,
-                                  numpy_only=True) if rest else None)
-        return ev, fused
-
     def _fused_probe(self, vals_arr, plan=None):
         """Run the fused probe kernels (`hydrogen.fused`, mode ``probe``) at
         ``vals_arr`` and add each table group's (p, h) box to its medium's
-        open probe.  ``plan``: ``{tid: idx}`` or ``[(tid, idx)]`` (default:
-        every instance)."""
+        open probe.  ``plan``: ``{tid: idx}`` (default: every instance)."""
         if plan is None:
             plan = {tid: v[0] for tid, v in self._fused_plan_serial().items()}
-        for tid, idx in (plan.items() if isinstance(plan, dict) else plan):
+        for tid, idx in plan.items():
             fz = self._fused.get(tid)
             if fz is None:
                 continue
@@ -4921,6 +4748,7 @@ class Model:
             templates = self._template_lambdas
             fused = getattr(self, "_fused", None)
             fplan = self._fused_plan_serial() if fused else None
+            jobs = []                  # fused kernels: one batch (`hydrogen.parallel`)
             for tid in range(len(templates)):
                 eqr = self._vec_template_eq_rows[tid]
                 if eqr.size == 0:
@@ -4928,7 +4756,8 @@ class Model:
                 fz = fused.get(tid) if fused else None
                 if fz is not None:
                     idx, eqr64, G = fplan[tid]
-                    _fz_kernel(fz, 0, idx.shape[1])(vals_arr, idx, eqr64, r, G, jvals, *fz[2]())
+                    jobs.append((fz[0], idx.shape[1],
+                                 (vals_arr, idx, eqr64, r, G, jvals, *fz[2]())))
                     continue
                 rows = _template_rows(templates[tid], self._vec_template_use[tid],
                                       self._vec_template_input_idx[tid], vals_arr,
@@ -4940,6 +4769,7 @@ class Model:
                         self._vec_template_jac_out[tid],
                         self._vec_template_jac_col[tid],
                     ]
+            _parallel.run_kernels(jobs)
             return r.reshape(-1, 1), jvals.reshape(-1, 1)
 
         # Cache the last-computed (residual, jac_values) keyed by `vals_arr`'s
@@ -4949,11 +4779,10 @@ class Model:
 
         def _eval_with_cache(*args):
             vals_arr = _value_vector(args)
-            key = vals_arr.tobytes()
-            if self._eval_cache["key"] == key:
+            if _same_bits(self._eval_cache["key"], vals_arr):
                 return self._eval_cache["r"], self._eval_cache["j"]
             r, j = _eval_per_template(vals_arr)
-            self._eval_cache.update(key=key, r=r, j=j)
+            self._eval_cache.update(key=np.array(vals_arr, dtype=float), r=r, j=j)
             return r, j
 
         def _residual_callable(*args):
@@ -5200,13 +5029,10 @@ class Model:
         # tables directly) and bypass the residual cache.
         # Residual only: every property call of a Jacobian entry comes from
         # the chain rule on the residual, at the same (p, h) arguments.
-        ext = getattr(self, "_ext_newton", None)
         for med in media:
             med.begin_probe()
         try:
-            if ext is not None and hasattr(ext, "probe"):
-                ext.probe(self)        # distributed: own rows; growth is collective
-            elif self._fused_probe_on():
+            if self._fused_probe_on():
                 # fused templates report their table-call boxes directly; the
                 # others are probed through their numpy templates
                 fused = self._fused
@@ -5225,40 +5051,19 @@ class Model:
         self.set_vars_values(vars)
         return self.lambdified_eqs(self.values)
 
-    def make_row_evaluator(self, rows, residual_only=False, numpy_only=False,
-                           local=False, plan=None):
+    def make_row_evaluator(self, rows, residual_only=False, numpy_only=False):
         """Evaluator of a SUBSET of equation rows: ``f(values) -> (r, jvals)``
         with ``r`` (n_eq,) and ``jvals`` (nnz,) filled only for ``rows`` (and
         the Jacobian entries of those rows); everything else is zero.
 
-        Used to split the 1-D evaluation across MPI ranks (each rank evaluates
-        the rows it owns).  Same per-template code path as the full
-        evaluator, so the entries it does compute are bit-identical.
+        Used by the monolithic FEM coupler to split the 1-D evaluation across
+        its MPI ranks.  Same per-template code path as the full evaluator, so
+        the entries it does compute are bit-identical.
 
         ``residual_only``: ``f(values) -> r`` through the residual-only twins
         of the numpy templates (see `_residual_only_values`; numba templates
-        are evaluated in full), for kept-Jacobian iterations; with
-        ``numpy_only`` the numpy templates even where numba ones exist (the
-        table-growth probe, which must see every property call in Python).
-
-        ``local``: return only the entries of ``rows`` -- ``r`` in ascending
-        row order and ``jvals`` in ascending Jacobian-entry order of those
-        rows -- instead of full-length arrays (a distributed step evaluates
-        a few rows of a large system every iteration).
-
-        ``plan``: a `row_plan` built elsewhere (rank 0 builds the plans of
-        the other ranks, which hold no global index arrays); ``rows`` and
-        ``local`` are then ignored."""
-        rp = plan if plan is not None else self.row_plan(rows, local=local)
-        plan, n_eq, nnz = rp["plan"], rp["n_eq"], rp["nnz"]
-        return self._row_evaluator(plan, n_eq, nnz, residual_only, numpy_only)
-
-    def row_plan(self, rows, local=False):
-        """Plain-data evaluation plan of the equation ``rows`` (see
-        `make_row_evaluator`): ``{"plan": [(template, eq rows, value-slot
-        matrix, Jacobian slots, output rows, instance columns)], "n_eq",
-        "nnz"}`` -- with ``local`` the eq rows and Jacobian slots are
-        renumbered to the rows' own (ascending) order."""
+        are evaluated in full); with ``numpy_only`` the numpy templates even
+        where numba ones exist."""
         n_eq = self.delta_values.size          # square system
         mask = np.zeros(n_eq, dtype=bool)
         mask[np.asarray(rows, dtype=np.int64)] = True
@@ -5278,71 +5083,7 @@ class Model:
                          self._vec_template_jac_g[tid][jsel],
                          self._vec_template_jac_out[tid][jsel],
                          colmap[jcol[jsel]] if jcol.size else jcol))
-        nnz = self._jac_nnz
-        if local:
-            eqmap = np.full(n_eq, -1, dtype=np.int64)
-            sel_rows = np.flatnonzero(mask)
-            eqmap[sel_rows] = np.arange(sel_rows.size)
-            own_nnz = np.flatnonzero(mask[np.asarray(self._jac_sparse_rows)])
-            nnzmap = np.full(nnz, -1, dtype=np.int64)
-            nnzmap[own_nnz] = np.arange(own_nnz.size)
-            plan = [(tid, eqmap[eqr], idx, nnzmap[jg], jout, jcol)
-                    for tid, eqr, idx, jg, jout, jcol in plan]
-            n_eq, nnz = sel_rows.size, own_nnz.size
-        return {"plan": plan, "n_eq": int(n_eq), "nnz": int(nnz)}
-
-    def row_plans(self, owner, size):
-        """`row_plan(rows_q, local=True)` of every rank ``q`` at once, for
-        the row owners ``owner`` (rank per equation), in one pass over the
-        templates (rank 0 builds the plans of all ranks).  Each plan also
-        carries ``"slots"``: the value slots its rows read (`row_value_indices`)
-        and ``"jrows"`` / ``"jcols"``: the global row / column of each of its
-        Jacobian entries (ascending entry order)."""
-        owner = np.asarray(owner, dtype=np.int64)
-        rows = np.asarray(self._jac_sparse_rows, dtype=np.int64)
-        cols = np.asarray(self._jac_sparse_cols, dtype=np.int64)
-        eq_local = _local_index(owner, size)
-        nnz_owner = owner[rows]
-        nnz_local = _local_index(nnz_owner, size)
-        plans = [[] for _ in range(size)]
-        slots = [[np.zeros(0, dtype=np.int64)] for _ in range(size)]
-        for tid, eqr in enumerate(self._vec_template_eq_rows):
-            if not eqr.size:
-                continue
-            col_owner = owner[eqr]
-            col_local = _local_index(col_owner, size)
-            idx = self._vec_template_input_idx[tid]
-            jcol = self._vec_template_jac_col[tid]
-            jg = self._vec_template_jac_g[tid]
-            jout = self._vec_template_jac_out[tid]
-            j_owner = col_owner[jcol] if jcol.size else np.zeros(0, dtype=np.int64)
-            c_ord = np.argsort(col_owner, kind="stable")
-            c_cnt = np.bincount(col_owner, minlength=size)
-            j_ord = np.argsort(j_owner, kind="stable")
-            j_cnt = np.bincount(j_owner, minlength=size)
-            c_at = j_at = 0
-            for q in range(size):
-                sel = c_ord[c_at:c_at + c_cnt[q]]
-                js = j_ord[j_at:j_at + j_cnt[q]]
-                c_at += c_cnt[q]
-                j_at += j_cnt[q]
-                if not sel.size:
-                    continue
-                m = np.ascontiguousarray(idx[:, sel])      # C order, see `row_plan`
-                plans[q].append((tid, eq_local[eqr[sel]], m, nnz_local[jg[js]], jout[js],
-                                 col_local[jcol[js]] if jcol.size else jcol))
-                slots[q].append(np.unique(np.asarray(m, dtype=np.int64)))
-        eq_cnt = np.bincount(owner, minlength=size)
-        nnz_ord = np.argsort(nnz_owner, kind="stable")
-        nnz_cnt = np.bincount(nnz_owner, minlength=size)
-        out, at = [], 0
-        for q in range(size):
-            k = nnz_ord[at:at + nnz_cnt[q]]
-            at += nnz_cnt[q]
-            out.append({"plan": plans[q], "n_eq": int(eq_cnt[q]), "nnz": int(nnz_cnt[q]),
-                        "slots": np.unique(np.concatenate(slots[q])),
-                        "jrows": rows[k], "jcols": cols[k]})
-        return out
+        return self._row_evaluator(plan, n_eq, self._jac_nnz, residual_only, numpy_only)
 
     def _row_evaluator(self, plan, n_eq, nnz, residual_only=False, numpy_only=False):
         fused = getattr(self, "_fused", None) if not numpy_only else None
@@ -5369,10 +5110,12 @@ class Model:
             def evaluate_r(values):
                 vals_arr = np.asarray(values, dtype=float)
                 r = np.zeros(n_eq)
+                jobs = []
                 for k, (tid, eqr, idx_mat, _jg, _jout, _jcol) in enumerate(plan):
                     f = fz_plan.get(k)
                     if f is not None:
-                        _fz_kernel(f[0], 1, f[1].shape[1])(vals_arr, f[1], f[2], r, *f[0][2]())
+                        jobs.append((f[0][1], f[1].shape[1],
+                                     (vals_arr, f[1], f[2], r, *f[0][2]())))
                         continue
                     twin = self._res_only[tid]
                     if twin is None or compiled[tid] is not numpy_lambdas[tid]:
@@ -5384,6 +5127,7 @@ class Model:
                     else:
                         for col in range(idx_mat.shape[1]):
                             r[eqr[col]] = twin(*vals_arr[idx_mat[:, col]])[0]
+                _parallel.run_kernels(jobs)
                 return r
 
             return evaluate_r
@@ -5393,78 +5137,27 @@ class Model:
             r = np.zeros(n_eq)
             jvals = np.zeros(nnz)
             templates = self._template_lambdas
+            jobs = []
             for k, (tid, eqr, idx_mat, jg, jout, jcol) in enumerate(plan):
                 f = fz_plan.get(k)
                 if f is not None:
-                    _fz_kernel(f[0], 0, f[1].shape[1])(vals_arr, f[1], f[2], r, f[3], jvals, *f[0][2]())
+                    jobs.append((f[0][0], f[1].shape[1],
+                                 (vals_arr, f[1], f[2], r, f[3], jvals, *f[0][2]())))
                     continue
                 out = _template_rows(templates[tid], self._vec_template_use[tid], idx_mat,
                                      vals_arr, self._vec_template_n_out[tid])
                 r[eqr] = out[0]
                 if jg.size:
                     jvals[jg] = out[jout, jcol]
+            _parallel.run_kernels(jobs)
             return r, jvals
 
         return evaluate
 
-    def distribute(self, comm=None, solver="schur"):
-        """Split the Newton step of this (pure 1-D) model over the MPI
-        communicator ``comm`` (default ``COMM_WORLD``): each rank evaluates
-        its share of the equation rows (balanced by measured cost; METIS
-        partition).  The linear solve: ``solver="schur"`` (default) is a
-        Schur-complement substructuring -- each rank factors its interior,
-        rank 0 solves the small interface system; ``"root"`` gathers the
-        rows to rank 0, which factors with the serial sparse LU and broadcasts
-        the step (the simple reference).  The adaptive Jacobian
-        policy keeps the factorisation as in the serial path.  Call after
-        `instantiate` on every rank; all ranks then run `run` / `iter_run` in
-        lock step.  ``comm.size == 1`` or ``comm=False`` restores the serial
-        path.  Returns the installed step object (``stats``: timings,
-        factorisations, reuses)."""
-        old = getattr(self, "_ext_newton", None)
-        if old is not None and hasattr(old, "destroy"):
-            if not hasattr(old, "probe"):
-                raise RuntimeError("model already has a monolithic FEM coupler")
-            old.destroy()
-        self._ext_newton = None
-        if comm is False:
-            return None
-        if comm is None:
-            from mpi4py import MPI
-            comm = MPI.COMM_WORLD
-        if comm.size == 1:
-            return None
-        if getattr(self, "_template_lambdas", None) is None:
-            raise RuntimeError("distribute() needs an instantiated model")
-        from .distributed import Distributed1DNewton
-        self._drop_kept_lu()
-        self._ext_newton = Distributed1DNewton(self, comm, solver=solver)
-        return self._ext_newton
-
-    def _err_max(self, ratio, idx=None):
-        """Step-controller metric ``max(ratio)`` over variables ``idx``
-        (all when None).  With a distributed Newton step each rank holds
-        only its own variables (and a halo) up to date inside a step: the
-        max is over the own entries, reduced over the ranks."""
-        ext = getattr(self, "_ext_newton", None)
-        if ext is not None and hasattr(ext, "global_max"):
-            own = ext.own_mask(idx)
-            local = float(np.max(ratio[own])) if own.any() else 0.0
-            return ext.global_max(local)
+    @staticmethod
+    def _err_max(ratio):
+        """Step-controller metric: ``max(ratio)`` (0 for an empty array)."""
         return float(np.max(ratio)) if np.size(ratio) else 0.0
-
-    def row_value_indices(self, rows):
-        """Solver-buffer slots (``values`` indices: variables, previous
-        values, parameters, time) read by the equation ``rows``."""
-        mask = np.zeros(self.delta_values.size, dtype=bool)
-        mask[np.asarray(rows, dtype=np.int64)] = True
-        parts = [np.zeros(0, dtype=np.int64)]
-        for tid, eqr in enumerate(self._vec_template_eq_rows):
-            sel = np.flatnonzero(mask[eqr])
-            if sel.size:
-                parts.append(np.asarray(self._vec_template_input_idx[tid][:, sel],
-                                        dtype=np.int64).reshape(-1))
-        return np.unique(np.concatenate(parts))
 
     def _safe_residual_norm(self):
         """`||F(x)||` at the CURRENT variable values, returning `+inf` instead
@@ -5476,9 +5169,6 @@ class Model:
         a property call raise or produce NaN) is exactly what lets the line
         search REJECT that step and backtrack to a feasible one.
         """
-        ext = getattr(self, "_ext_newton", None)
-        if ext is not None and hasattr(ext, "residual_norm"):
-            return ext.residual_norm()
         try:
             r = np.asarray(self.eval_residuals(self.get_vars_values())).reshape(-1)
         except Exception:
@@ -5626,12 +5316,6 @@ class Model:
         self.record['step_error'].append(float(step_error))
 
     def next_step(self, step_wall_time=np.nan, step_error=np.nan):
-        # distributed 1-D step: inside a step each rank keeps only its own
-        # variables and a halo current; every rank gets the whole accepted
-        # state here (one gather per step)
-        ext = getattr(self, "_ext_newton", None)
-        if ext is not None and hasattr(ext, "sync_state"):
-            ext.sync_state()
         self.set_prev_vars_values(self.get_vars_values())
         self.set_t_prev(self.get_t_value())
         # Note: `solve_dae_step` already advanced `t` by `dt`. Advancing here too would
@@ -6227,9 +5911,6 @@ class Model:
 
     def _drop_kept_lu(self):
         self._lu_keep = None
-        ext = getattr(self, "_ext_newton", None)
-        if ext is not None and hasattr(ext, "drop_kept"):
-            ext.drop_kept()
 
     def _kept_jacobian_usable(self, h0):
         """Adaptive policy: may a Jacobian factored at effective step ``h0``
@@ -6270,10 +5951,18 @@ class Model:
         self._jac_fresh = True
         if self.jacobian_policy != "adaptive" or self._jac_csc_perm is None:
             return False
-        n = self.n_v
-        from scipy.sparse import csc_matrix
-        A = csc_matrix((jac_vals[self._jac_csc_perm], self._jac_csc_indices,
-                        self._jac_csc_indptr), shape=(n, n), copy=False)
+        # one matrix object per pattern, new values each time: the LU sees
+        # the same index arrays (its pattern checks are identity tests)
+        tmpl = getattr(self, "_jac_csc_tmpl", None)
+        if tmpl is None or tmpl[0] is not self._jac_csc_perm:
+            from scipy.sparse import csc_matrix
+            n = self.n_v
+            A = csc_matrix((jac_vals[self._jac_csc_perm], self._jac_csc_indices,
+                            self._jac_csc_indptr), shape=(n, n))
+            self._jac_csc_tmpl = (self._jac_csc_perm, A)
+        else:
+            A = tmpl[1]
+            A.data = jac_vals[self._jac_csc_perm]
         prev = getattr(self, "_lu_last", None)
         if prev is not None and prev[0] is not self._jac_csc_perm:
             prev = None
@@ -6301,8 +5990,7 @@ class Model:
         vals = self.values
         cache = getattr(self, "_eval_cache", None)
         if not numpy_only and cache is not None and cache["key"] is not None:
-            key = bytes(np.asarray(vals, dtype=float).tobytes())
-            if cache["key"] == key:
+            if _same_bits(cache["key"], vals):
                 return np.asarray(cache["r"]).reshape(-1)
         compiled = self._template_lambdas
         numpy_lambdas = getattr(self, "_template_lambdas_numpy", None) or compiled
@@ -6313,6 +6001,7 @@ class Model:
         r = np.zeros(self.delta_values.size)
         fused = getattr(self, "_fused", None) if not numpy_only else None
         fplan = self._fused_plan_serial() if fused else None
+        jobs = []                      # fused kernels: one batch (`hydrogen.parallel`)
         for tid, twin in enumerate(self._res_only):
             eqr = self._vec_template_eq_rows[tid]
             if eqr.size == 0 or (skip is not None and tid in skip):
@@ -6320,7 +6009,7 @@ class Model:
             fz = fused.get(tid) if fused else None
             if fz is not None:
                 idx, eqr64, _G = fplan[tid]
-                _fz_kernel(fz, 1, idx.shape[1])(vals_arr, idx, eqr64, r, *fz[2]())
+                jobs.append((fz[1], idx.shape[1], (vals_arr, idx, eqr64, r, *fz[2]())))
                 continue
             idx_mat = self._vec_template_input_idx[tid]
             full = compiled[tid] if not numpy_only else numpy_lambdas[tid]
@@ -6333,6 +6022,7 @@ class Model:
             else:
                 for col in range(idx_mat.shape[1]):
                     r[eqr[col]] = twin(*vals_arr[idx_mat[:, col]])[0]
+        _parallel.run_kernels(jobs)
         return r
 
     @line_profiler.profile
@@ -6389,13 +6079,6 @@ class Model:
             inv_scales = self._var_inv_scales
             buf = self._scaled_delta_buf
         bounded = getattr(self, "_var_bounds", None) is not None
-        # Distributed 1-D step: each rank updates only its own variables
-        # (`own`, an index array; the halo follows in `apply_step`), so no
-        # rank touches the whole vector.  Serial: the whole vector.
-        _dist = getattr(self, "_ext_newton", None)
-        distributed = hasattr(_dist, "own_vars")
-        own = _dist.own_vars if distributed else slice(None)
-        own_bounds = _dist.own_bounds if distributed else None
         # Jacobian reuse: contraction of the previous step (None = unknown)
         _ext = getattr(self, "_ext_newton", None)
         reuse = (self.jacobian_policy == "adaptive"
@@ -6409,10 +6092,9 @@ class Model:
         # 1e-6 however often the Jacobian is refreshed, and every attempt
         # would run to `max_iter` and be rejected.  Full Newton contracts
         # quadratically, so fresh-Jacobian steps that stop shrinking while
-        # already tiny per unknown are noise: accept the iterate.  Serial
-        # and distributed 1-D steps only (not an external FEM block).
-        floor_on = ((_ext is None or hasattr(_ext, "global_norm"))
-                    and os.environ.get("HYDROGEN_NEWTON_FLOOR", "1") != "0")
+        # already tiny per unknown are noise: accept the iterate.  Not with
+        # an external (FEM) block, whose step has its own convergence.
+        floor_on = _ext is None and os.environ.get("HYDROGEN_NEWTON_FLOOR", "1") != "0"
         floor_cap = self._FLOOR_RMS * tol * np.sqrt(max(int(getattr(self, "n_v", 1)), 1))
         prev_fresh_norm = None
         stalls = 0
@@ -6464,21 +6146,14 @@ class Model:
             delta = self.delta_values
             # (Scaled) norm of the FULL Newton step, computed before any
             # damping; the actual step taken is `lam * delta`.
-            if distributed:
-                d_own = delta[own]
-                full_step_norm = fast_error_norm(d_own * inv_scales[own] if is_scaled
-                                                 else d_own)
-            elif is_scaled:
+            if is_scaled:
                 np.multiply(delta, inv_scales, out=buf)
                 full_step_norm = fast_error_norm(buf)
             else:
                 full_step_norm = fast_error_norm(delta)
             ext = getattr(self, "_ext_newton", None)
             if ext is not None:
-                if hasattr(ext, "global_norm"):        # distributed 1-D step
-                    full_step_norm = ext.global_norm(full_step_norm)
-                else:
-                    full_step_norm = max(full_step_norm, ext.step_norm())
+                full_step_norm = max(full_step_norm, ext.step_norm())
             if floor_on and getattr(self, "_jac_fresh", True) and np.isfinite(full_step_norm):
                 if (prev_fresh_norm is not None
                         and full_step_norm > self._FLOOR_THETA * prev_fresh_norm):
@@ -6509,16 +6184,14 @@ class Model:
                         self._jac_refresh = True
                         self._jac_reuse_off = True   # plain Newton to the end
                         if x_before_stale is not None:
-                            guess[own] = x_before_stale
-                            if ext is not None:
-                                ext.apply_step(0.0)
+                            guess[:] = x_before_stale
                         x_before_stale = None
                         prev_step_norm = None
                         i += 1
                         continue
                     if theta is None and full_step_norm > 0.0:
                         conv_scale = np.inf
-                    x_before_stale = guess[own].copy()
+                    x_before_stale = guess.copy()
                 else:
                     x_before_stale = None
                 prev_step_norm = full_step_norm
@@ -6526,12 +6199,9 @@ class Model:
             # bounded variable crosses its bound.  Inactive near a solution
             # (the bounds hold there with room to spare), so the converged
             # result and the local Newton convergence are unchanged.
-            alpha = (self._bounded_step_fraction(guess, delta, own_bounds)
-                     if bounded else 1.0)
-            if bounded and ext is not None and hasattr(ext, "global_min"):
-                alpha = ext.global_min(alpha)
+            alpha = self._bounded_step_fraction(guess, delta) if bounded else 1.0
             if line_search:
-                x0 = guess[own].copy()
+                x0 = guess.copy()
                 f0 = self._safe_residual_norm()
                 # By default (`ls_grow=inf`) the only thing that triggers a
                 # backtrack is INFEASIBILITY: an overshoot into e.g. negative
@@ -6547,7 +6217,8 @@ class Model:
                     f_cap = ls_grow * f0
                 lam = relaxation * alpha
                 for _ls in range(ls_max_backtracks):
-                    guess[own] = x0 - lam * delta[own]
+                    guess[:] = x0
+                    guess -= lam * delta
                     if ext is not None:
                         ext.apply_step(lam)
                     f_try = self._safe_residual_norm()
@@ -6561,16 +6232,10 @@ class Model:
                 error_norm *= conv_scale
             else:
                 lam = relaxation * alpha
-                if not distributed:
-                    delta *= lam
-                else:
-                    delta[own] *= lam
+                delta *= lam
                 error_norm = (relaxation * full_step_norm if alpha >= 1.0
                               else full_step_norm) * conv_scale
-                if not distributed:
-                    guess -= delta
-                else:
-                    guess[own] -= delta[own]
+                guess -= delta
                 if ext is not None:
                     ext.apply_step(lam)
             if floor_hit and alpha >= 1.0 and error_norm > tol:
@@ -6720,18 +6385,20 @@ class Model:
         self._var_bounds = (np.flatnonzero(has_lo), lo[has_lo],
                             np.flatnonzero(has_hi), hi[has_hi])
 
-    def _bounded_step_fraction(self, x, delta, bounds=None):
+    def _bounded_step_fraction(self, x, delta):
         """Largest ``alpha <= 1`` such that ``x - alpha*delta`` covers at most
         `_BOUND_FRACTION` of the distance from ``x`` to every bound it moves
         towards.  Variables already on or past a bound do not restrict the
-        step.  ``bounds``: a subset of `_var_bounds` (a distributed step's own
-        variables)."""
-        b = bounds if bounds is not None else getattr(self, "_var_bounds", None)
+        step."""
+        b = getattr(self, "_var_bounds", None)
         if b is None:
             return 1.0
         ilo, lo, ihi, hi = b
-        alpha = 1.0
         tau = self._BOUND_FRACTION
+        kern = _step_kernel("bound_fraction")
+        if kern is not None and isinstance(x, np.ndarray) and x.dtype == np.float64:
+            return float(kern(x, delta, ilo, lo, ihi, hi, tau))
+        alpha = 1.0
         if ilo.size:
             d = delta[ilo]                    # x_new = x - alpha*d decreases if d > 0
             gap = x[ilo] - lo
@@ -8033,7 +7700,7 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
         x_new_diff = x_new_full[state_idx]
         x_pred = x_pre + dt * der_pre
         scale = _adaptive_scale(x_pre, x_new_diff, atols_diff)
-        metric = model._err_max(np.abs(x_new_diff - x_pred) / scale, state_idx)
+        metric = model._err_max(np.abs(x_new_diff - x_pred) / scale)
         # External blocks (FEM fields): same explicit-Euler predictor on the
         # hidden field DOFs.
         for blk in ext_blocks:
@@ -8195,7 +7862,7 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
             x_pre = snap["values"][est_idx]
             x_new = model.get_vars_values()[est_idx]
             scale = _adaptive_scale(x_pre, x_new, atols[est_idx])
-            err = model._err_max(np.abs(est) / scale, est_idx)
+            err = model._err_max(np.abs(est) / scale)
             # External blocks (FEM fields) contribute their own embedded
             # TR-BDF2 estimate on the hidden field DOFs.
             for blk in ext_blocks:

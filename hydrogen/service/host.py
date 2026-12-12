@@ -23,11 +23,12 @@ MPI seam
 --------
 When launched under ``mpirun -n N`` (and ``mpi4py`` is importable with N > 1),
 rank 0 runs :func:`_serve_lead` (owns the socket) and ranks 1..N-1 run
-:func:`_run_follower` (no socket; they act on broadcast ops in lockstep).  The
-per-step solve is *not yet* domain-decomposed -- that arrives with a distributed
-``FEMModel`` backend -- so today the followers mirror the lifecycle to validate
-the collective control path.  With N == 1 (the default) none of this engages and
-the host is a plain single process.
+:func:`_run_follower` (no socket; they act on broadcast ops in lockstep).  A FEM
+model's Newton step is collective (its blocks and the monolithic coupler span
+the ranks).  A model without FEM blocks is solved on rank 0
+alone: the followers drop it at instantiate and skip its ops (1-D models use
+threads, `hydrogen.parallel`, not ranks).  With N == 1 (the default) none of
+this engages and the host is a plain single process.
 """
 
 from __future__ import annotations
@@ -49,7 +50,6 @@ import numpy as np
 
 from ..model import Model, match_name_index, match_name_indices
 from .protocol import ProtocolError, recv_msg, send_msg
-from ..runtime import quiet_bcast as _quiet_bcast
 
 # --- optional MPI ----------------------------------------------------------
 try:  # pragma: no cover - exercised only under mpirun
@@ -769,30 +769,21 @@ class _Engine:
     def _cmd_instantiate(self, req_id, args):
         rt = self._require(args["system_id"])
         opts = {k: args[k] for k in _INSTANTIATE_OPTS if k in args}
-        dist = args.get("distribute_1d", "auto")
         threads = args.get("threads")
         if threads is not None:
-            # per-rank thread budget of the compiled kernels (`hydrogen.parallel`);
-            # set before instantiate so their threaded twins compile now
+            # per-rank thread budget of the compiled kernels (`hydrogen.parallel`)
             from .. import parallel
             parallel.set_threads(threads)
         # followers gather their own medium modules (they hold CoolProp
-        # states, which do not pickle)
-        lean = _lean_instantiate(rt.model, dist)
+        # states, which do not pickle); they take part only in FEM models
+        follow = bool(_external_blocks(rt.model))
         self._broadcast({"op": "instantiate", "sid": rt.id, "opts": dict(opts),
-                         "distribute_1d": dist, "lean": lean, "threads": threads})
+                         "follow": follow, "threads": threads})
         opts.setdefault("aditional_modules", _gather_modules(rt.model))
         with _capture_logs(self._bus, rt.id, self._rank), \
                 _capture_warnings(self._bus, rt.id, self._rank,
                                   lambda: rt.model):
-            if lean:
-                from ..runtime import lead_instantiate
-                # split models: the other ranks get only their own rows
-                lead_instantiate(rt.model, _COMM, own_rows=lambda m: (
-                    _distribution_solver(m, dist) is not None), **opts)
-            else:
-                rt.model.instantiate(comm=_instantiate_comm(dist), **opts)
-            _apply_distribution(rt.model, dist)
+            rt.model.instantiate(**opts)
         rt.phase = "instantiated"
         self._reply(req_id, {"n_vars": int(getattr(rt.model, "n_v", 0)),
                              "n_recorded": len(rt.var_names())})
@@ -831,14 +822,8 @@ class _Engine:
         rt = self._require(args["system_id"])
         assignments = _param_assignments(args)
         applied = _apply_params(rt.model, assignments)
-        # Keep MPI followers' model copies in sync (no-op when SIZE == 1);
-        # tree-less followers (`ModelRuntime`) take parameter slots.
-        slots = None
-        if _SIZE > 1 and getattr(rt.model, "n_v", None) is not None:
-            from ..runtime import param_slots
-            slots = param_slots(rt.model, assignments)
-        self._broadcast({"op": "set_param", "sid": rt.id,
-                         "assignments": assignments, "slots": slots})
+        # Keep MPI followers' model copies in sync (no-op when SIZE == 1)
+        self._broadcast({"op": "set_param", "sid": rt.id, "assignments": assignments})
         self._reply(req_id, applied)
 
     def _cmd_var_tree(self, req_id, args):
@@ -1422,9 +1407,28 @@ class _Engine:
 # ---------------------------------------------------------------------------
 
 
-#: ``distribute_1d="auto"``: split a pure 1-D model over the ranks from this
-#: many unknowns (below it every rank solves the whole, small system).
-DIST_1D_MIN_NV = 5000
+def quiet_bcast(comm, obj=None, root=0, max_sleep=0.05):
+    """``comm.bcast(obj, root)`` whose non-root ranks wait sleeping.
+
+    MPI implementations (MPICH here) wait in a blocking collective by
+    spinning: while rank 0 instantiates or the host is idle, every other
+    rank keeps a core at 100 %, which slows rank 0 (busy cores lower the
+    clock of the others and share cache and memory bandwidth).  Here the
+    non-root ranks first poll an ``Ibarrier`` with a growing sleep (0.5 ms
+    up to ``max_sleep``), then take the broadcast.  Every rank must call
+    this -- not a plain ``bcast`` -- for the same message."""
+    req = comm.Ibarrier()
+    if comm.rank == root:
+        req.Wait()
+    else:
+        nap = 0.0005
+        while not req.Test():
+            time.sleep(nap)
+            nap = min(nap * 2.0, max_sleep)
+    return comm.bcast(obj, root=root)
+
+
+_quiet_bcast = quiet_bcast
 
 
 def _external_blocks(model):
@@ -1432,69 +1436,11 @@ def _external_blocks(model):
     return _find_external_blocks(model)
 
 
-def _distribution_solver(model, mode="auto"):
-    """The linear solver `_apply_distribution` splits the instantiated
-    ``model`` with, or None when it stays whole on every rank."""
-    if _SIZE <= 1 or mode in (False, None, "off"):
-        return None
-    if any(True for _ in _external_blocks(model)):
-        return None
-    if mode == "auto" and int(getattr(model, "n_v", 0)) < DIST_1D_MIN_NV:
-        return None
-    return mode if mode in ("schur", "root") else "schur"
-
-
-def _apply_distribution(model, mode="auto"):
-    """Under an MPI host (all ranks, right after `instantiate`): split the
-    Newton step of a pure 1-D model over the ranks (`Model.distribute`).
-
-    ``mode``: ``"auto"`` (from `DIST_1D_MIN_NV` unknowns, Schur),
-    ``"schur"`` / ``"root"`` / ``True`` (always, with that linear
-    solver; see `Model.distribute`), ``False`` / ``"off"`` (every rank solves
-    the full system).  Models with a FEM block are left alone: their
-    monolithic coupler distributes the 1-D rows itself (``distribute_1d`` of
-    the FEM block)."""
-    solver = _distribution_solver(model, mode)
-    if solver is None:
-        n_v = int(getattr(model, "n_v", 0))
-        if (_SIZE > 1 and mode == "auto" and n_v < DIST_1D_MIN_NV and _RANK == 0
-                and not any(True for _ in _external_blocks(model))):
-            logging.getLogger("hydrogen").info(
-                "1-D model with %d unknowns: not distributed (auto threshold %d); "
-                "every rank solves the full system", n_v, DIST_1D_MIN_NV)
-        return
-    n_v = int(getattr(model, "n_v", 0))
-    model.distribute(_COMM, solver=solver)
-    if _RANK == 0:
-        logging.getLogger("hydrogen").info(
-            "1-D Newton step distributed over %d ranks (%d unknowns, %s)",
-            _SIZE, n_v, solver)
-
-
-def _instantiate_comm(mode):
-    """The communicator for `Model.instantiate` (rank 0 does the symbolic
-    work, the other ranks take its result) when the 1-D model may be split
-    over the ranks; None when every rank solves alone."""
-    if _SIZE <= 1 or mode in (False, None, "off"):
-        return None
-    return _COMM
-
-
-def _lean_instantiate(model, mode):
-    """Rank 0 instantiates alone and the other ranks run a tree-less
-    `ModelRuntime` (see `hydrogen.runtime`): a pure 1-D model that may be
-    split over > 1 rank.  ``HYDROGEN_LEAN_RANKS=0`` keeps full copies."""
-    from ..model import _find_external_blocks
-    from ..runtime import lean_ranks_enabled
-    return (_instantiate_comm(mode) is not None and lean_ranks_enabled()
-            and not _find_external_blocks(model))
-
-
 class _FollowerSpec:
     """A follower's system: the spec, the parameter changes made since it
-    was loaded (replayed when the follower builds the tree itself) and the
-    model -- None until instantiate, then a full model or a tree-less
-    `ModelRuntime`."""
+    was loaded (replayed when the follower builds the tree) and the model --
+    None until instantiate, and None for a model rank 0 solves alone (no
+    FEM blocks)."""
 
     def __init__(self, spec):
         self.spec = spec
@@ -1503,9 +1449,8 @@ class _FollowerSpec:
 
     def tree(self):
         """The full model, built from the spec on first use."""
-        from ..runtime import ModelRuntime
         from ..serialization import from_dict
-        if self.model is None or isinstance(self.model, ModelRuntime):
+        if self.model is None:
             self.model = from_dict(self.spec)
             for assignments in self.params:
                 _apply_params(self.model, assignments)
@@ -1524,34 +1469,29 @@ def _follower_op(op, systems):
         systems[op["sid"]] = _FollowerSpec(op["spec"])
     elif kind == "instantiate":
         fs = systems[op["sid"]]
-        opts = dict(op["opts"])
-        dist = op.get("distribute_1d", "auto")
         if op.get("threads") is not None:
             from .. import parallel
             parallel.set_threads(op["threads"])
-        if op.get("lean"):
-            from ..runtime import follow_instantiate
-            fs.model = None
-            fs.model = follow_instantiate(fs.spec, _COMM, **opts)
-        else:
-            m = fs.tree()
-            opts.setdefault("aditional_modules", _gather_modules(m))
-            m.instantiate(comm=_instantiate_comm(dist), **opts)
-        _apply_distribution(fs.model, dist)
+        if not op.get("follow", True):
+            fs.model = None                  # rank 0 solves this model alone
+            return True
+        opts = dict(op["opts"])
+        m = fs.tree()
+        opts.setdefault("aditional_modules", _gather_modules(m))
+        m.instantiate(**opts)
+    elif kind == "set_param":
+        fs = systems[op["sid"]]
+        fs.params.append(op["assignments"])
+        if fs.model is not None:
+            _apply_params(fs.model, op["assignments"])
+    elif kind in ("initialise", "step", "run_ctrl") and systems[op["sid"]].model is None:
+        pass                                 # a model rank 0 solves alone
     elif kind == "initialise":
         systems[op["sid"]].model.initialise(n=op["n"], **op["kw"])
     elif kind == "step":
         m = systems[op["sid"]].model
         m.solve_dae_step(op["dt"])
         m.next_step()
-    elif kind == "set_param":
-        from ..runtime import ModelRuntime
-        fs = systems[op["sid"]]
-        fs.params.append(op["assignments"])
-        if isinstance(fs.model, ModelRuntime):
-            fs.model.set_param_slots(op.get("slots") or {})
-        elif fs.model is not None:
-            _apply_params(fs.model, op["assignments"])
     elif kind == "run_ctrl":
         m = systems[op["sid"]].model
         if op.get("ctrl"):
@@ -1572,8 +1512,8 @@ def _follower_run(systems, start):
     a step boundary (live parameter / controller edits) are applied in
     between, exactly where the lead applied them."""
     m = systems[start["sid"]].model
-    gen = m.iter_run(**start["kw"])
-    alive = True
+    gen = m.iter_run(**start["kw"]) if m is not None else iter(())
+    alive = m is not None
     try:
         while True:
             op = _quiet_bcast(_COMM)
@@ -1591,7 +1531,8 @@ def _follower_run(systems, start):
             if not _follower_op(op, systems):
                 return False
     finally:
-        m.clear_run_control()
+        if m is not None:
+            m.clear_run_control()
 
 
 def _run_follower():  # pragma: no cover - requires mpirun -n >1
@@ -1599,9 +1540,9 @@ def _run_follower():  # pragma: no cover - requires mpirun -n >1
 
     No socket, no streaming: every op rank 0 acts on is broadcast and applied
     here in the same order, and a run advances one accepted step per control
-    message.  With a distributed model (`Model.distribute`, see
-    `_apply_distribution`) the Newton step is a collective operation, so this
-    lock step is what keeps the ranks' solves matched."""
+    message.  The Newton step of a FEM model is collective (its monolithic
+    coupler), so this lock step keeps the ranks' solves matched.  A model
+    without FEM blocks is not held here at all."""
     systems = {}
     while True:
         op = _quiet_bcast(_COMM)

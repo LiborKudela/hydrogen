@@ -75,40 +75,30 @@ _FLOPPY_AS_SVG = """
 
 #: QSettings keys of the simulation-host preferences.
 _HOST_WORKERS_KEY = "host_workers"
-_HOST_DIST_KEY = "host_distribute_1d"
 _HOST_THREADS_KEY = "host_threads"
 #: Most MPI ranks offered for a local host.
 MAX_HOST_RANKS = 30
-_DIST_MODES = [
-    ("Auto (large models only)", "auto"),
-    ("Always — Schur substructuring", "schur"),
-    ("Always — rank-0 LU", "root"),
-    ("Off (every rank solves all)", "off"),
-]
 
 
-def load_host_settings() -> tuple[int, str, int]:
-    """``(workers, distribute_1d, threads)`` saved by the Settings dialog
-    (``threads``: compiled-kernel threads per rank, 0 = auto)."""
+def load_host_settings() -> tuple[int, int]:
+    """``(workers, threads)`` saved by the Settings dialog (``workers``: MPI
+    ranks for FEM models; ``threads``: compiled-kernel threads per rank,
+    0 = auto)."""
     st = QtCore.QSettings(theme._ORG, theme._APP)
     try:
         workers = int(st.value(_HOST_WORKERS_KEY, 1))
     except (TypeError, ValueError):
         workers = 1
-    dist = str(st.value(_HOST_DIST_KEY, "auto"))
-    if dist not in {k for _l, k in _DIST_MODES}:
-        dist = "auto"
     try:
         threads = int(st.value(_HOST_THREADS_KEY, 0))
     except (TypeError, ValueError):
         threads = 0
-    return max(1, min(workers, MAX_HOST_RANKS)), dist, max(0, threads)
+    return max(1, min(workers, MAX_HOST_RANKS)), max(0, threads)
 
 
-def save_host_settings(workers: int, dist: str, threads: int = 0) -> None:
+def save_host_settings(workers: int, threads: int = 0) -> None:
     st = QtCore.QSettings(theme._ORG, theme._APP)
     st.setValue(_HOST_WORKERS_KEY, int(workers))
-    st.setValue(_HOST_DIST_KEY, str(dist))
     st.setValue(_HOST_THREADS_KEY, int(threads))
 
 
@@ -156,32 +146,27 @@ class SettingsDialog(QtWidgets.QDialog):
         layout.addWidget(group)
 
         # -- simulation host ------------------------------------------------
-        workers, dist, threads = load_host_settings()
-        self._start_host = (workers, dist, threads)
+        workers, threads = load_host_settings()
+        self._start_host = (workers, threads)
         hgroup = QtWidgets.QGroupBox("Simulation host")
         hform = QtWidgets.QFormLayout(hgroup)
         self._host_combo = QtWidgets.QComboBox()
         self._host_combo.addItem("Serial (one process)", "serial")
-        self._host_combo.addItem("MPI (mpirun)", "mpi")
+        self._host_combo.addItem("MPI for FEM models (mpirun)", "mpi")
         mpi_ok = _mpi_available()
         if not mpi_ok:
             self._host_combo.model().item(1).setEnabled(False)
             self._host_combo.setToolTip("mpirun / mpi4py not found in this environment")
         self._host_combo.setCurrentIndex(1 if workers > 1 and mpi_ok else 0)
+        self._host_combo.setToolTip(
+            "MPI ranks split the FEM blocks of a model (and its 1-D rows, "
+            "through the monolithic coupler).  A model without FEM blocks "
+            "always runs in one process; it is sped up by threads.")
         hform.addRow("Host", self._host_combo)
         self._ranks_spin = QtWidgets.QSpinBox()
         self._ranks_spin.setRange(2, MAX_HOST_RANKS)
         self._ranks_spin.setValue(max(2, workers))
-        hform.addRow("MPI ranks", self._ranks_spin)
-        self._dist_combo = QtWidgets.QComboBox()
-        for label, key in _DIST_MODES:
-            self._dist_combo.addItem(label, key)
-        self._dist_combo.setCurrentIndex(max(0, self._dist_combo.findData(dist)))
-        self._dist_combo.setToolTip(
-            "How an MPI host splits a 1-D model (no FEM block): each rank "
-            "evaluates its share of the equations and the Newton step is a "
-            "distributed linear solve.  FEM models use their own setting.")
-        hform.addRow("1-D model split", self._dist_combo)
+        hform.addRow("MPI ranks (FEM models)", self._ranks_spin)
         from .. import parallel
         self._cores = parallel.physical_cores()
         self._threads_spin = QtWidgets.QSpinBox()
@@ -227,17 +212,16 @@ class SettingsDialog(QtWidgets.QDialog):
     def selected_mode(self) -> str:
         return self._theme_combo.currentData()
 
-    def selected_host(self) -> tuple[int, str, int]:
-        """``(workers, distribute_1d, threads)``: 1 worker = serial host;
-        ``threads`` per rank, 0 = auto."""
+    def selected_host(self) -> tuple[int, int]:
+        """``(workers, threads)``: 1 worker = serial host (MPI ranks apply to
+        FEM models only); ``threads`` per rank, 0 = auto."""
         workers = (self._ranks_spin.value()
                    if self._host_combo.currentData() == "mpi" else 1)
-        return workers, self._dist_combo.currentData(), self._threads_spin.value()
+        return workers, self._threads_spin.value()
 
     def _sync_host_widgets(self):
         mpi = self._host_combo.currentData() == "mpi"
         self._ranks_spin.setEnabled(mpi)
-        self._dist_combo.setEnabled(mpi)
         self._sync_threads_note()
 
     def _sync_threads_note(self):
@@ -247,6 +231,9 @@ class SettingsDialog(QtWidgets.QDialog):
         n = t if t > 0 else max(1, self._cores // ranks)
         text = (f"{ranks} rank(s) x {n} thread(s) on {self._cores} physical cores"
                 + (" (auto)" if t == 0 else ""))
+        if ranks > 1:
+            n1 = t if t > 0 else self._cores
+            text += f"; a model without FEM blocks: 1 process x {n1} thread(s)"
         if ranks * n > self._cores:
             text += (" -- more threads than cores: the ranks will time-slice "
                      "and wait for each other; lower it.")
@@ -273,10 +260,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._path: str | None = None             # current project file
         self._sim_options = default_sim_options()  # persisted run settings
         self._media = {"Hydrogen": default_media_spec("Hydrogen")}  # shared fluids
-        _workers, _dist, _threads = load_host_settings()
+        _workers, _threads = load_host_settings()
         if _workers > 1 and not _mpi_available():
             _workers = 1
-        self._session = SimulationSession(_workers, _dist, _threads)  # long-lived host + model
+        self._session = SimulationSession(_workers, _threads)  # long-lived host + model
         self.setWindowTitle("hydrogen — component palette")
         self._build_menu()
         self._build_toolbar()
@@ -601,10 +588,9 @@ class MainWindow(QtWidgets.QMainWindow):
             # The dialog previews (and persists) the chosen theme live; accepting
             # simply keeps it.
             msg = f"Appearance set to {theme.mode()}."
-            workers, dist, threads = dlg.selected_host()
+            workers, threads = dlg.selected_host()
             sess = self._session
-            if (workers, dist, threads) != (sess.host_workers, sess.distribute_1d,
-                                            sess.threads):
+            if (workers, threads) != (sess.host_workers, sess.threads):
                 if (workers != sess.host_workers and sess.run_active
                         and QtWidgets.QMessageBox.question(
                             self, "Change simulation host",
@@ -613,9 +599,9 @@ class MainWindow(QtWidgets.QMainWindow):
                         != QtWidgets.QMessageBox.Yes):
                     self._set_status(msg + " Simulation host unchanged.")
                     return
-                save_host_settings(workers, dist, threads)
-                sess.set_host_config(workers, dist, threads)
-                host = "serial" if workers == 1 else f"MPI, {workers} ranks"
+                save_host_settings(workers, threads)
+                sess.set_host_config(workers, threads)
+                host = "serial" if workers == 1 else f"MPI for FEM models, {workers} ranks"
                 host += ", threads " + ("auto" if threads == 0 else str(threads))
                 msg += f" Simulation host: {host} (starts with the next simulation)."
             self._set_status(msg)

@@ -52,6 +52,32 @@ def structural_param_names(type_name: str) -> frozenset[str]:
     return frozenset(names)
 
 
+@lru_cache(maxsize=None)
+def _is_external_block_type(type_name: str) -> bool:
+    """True for a component type that is an external numeric (FEM) block."""
+    if type_name == "FEM":                   # spec form of `hydrogen.fem.FEMModel`
+        return True
+    from ..serialization.registry import _lookup_component
+    try:
+        return bool(getattr(_lookup_component(type_name), "_is_external_block", False))
+    except Exception:
+        return False
+
+
+def _has_external_blocks(spec) -> bool:
+    """Does the system spec hold a FEM block anywhere (nested sheets
+    included)?  Only those models are split over an MPI host's ranks."""
+    if isinstance(spec, dict):
+        t = spec.get("type")
+        if isinstance(t, str) and _is_external_block_type(t):
+            return True
+        return any(_has_external_blocks(v) for k, v in spec.items()
+                   if k not in ("media", "params") and isinstance(v, (dict, list)))
+    if isinstance(spec, list):
+        return any(_has_external_blocks(v) for v in spec)
+    return False
+
+
 #: Real-time cadence [s] of the host's run status events (step, sim time,
 #: progress) while a UI run streams -- independent of the model's speed.
 STATUS_INTERVAL_S = 1.0
@@ -66,13 +92,13 @@ class SimulationSession:
     :meth:`shutdown` tears the host down (e.g. on app exit).
     """
 
-    def __init__(self, host_workers: int = 1, distribute_1d="auto", threads=0):
+    def __init__(self, host_workers: int = 1, threads=0):
         self._service = None             # hd.HostService
-        # Host type: 1 = serial host process, > 1 = MPI host under mpirun with
-        # that many ranks; `distribute_1d` how an MPI host splits a pure 1-D
-        # model (see `hydrogen.service.host._apply_distribution`).
+        self._service_workers = 1        # its rank count
+        # Host type for FEM models: 1 = serial host process, > 1 = MPI host
+        # under mpirun with that many ranks.  A model without FEM blocks
+        # always gets a serial host (`_workers_for`).
         self._host_workers = max(1, int(host_workers))
-        self._distribute_1d = distribute_1d
         # compiled-kernel threads per rank (`hydrogen.parallel`; 0 = auto)
         self._threads = threads
         self._sysp = None                # hd.SystemProxy (the live model)
@@ -423,13 +449,13 @@ class SimulationSession:
         # interrupt us (it needs the lock to tear the host down).
         with self._lock:
             gen = self._gen
-            self._ensure_service(log)
             if self._sysp is not None:
                 try:
                     self._sysp.close()
                 except Exception:
                     pass
                 self._sysp = None
+            self._ensure_service(log, self._workers_for(system))
             service = self._service
 
         text = json.dumps(system)
@@ -442,8 +468,6 @@ class SimulationSession:
             log(f"instantiating model with {inst_kw} … (compiling DAE)", "status")
             host_kw = dict(inst_kw)
             host_kw["threads"] = self._threads
-            if self._host_workers > 1:
-                host_kw["distribute_1d"] = self._distribute_1d
             sysp.instantiate(**host_kw)    # blocking; abort() kills the host -> raises
 
             # Commit only if we weren't aborted/reset while compiling; otherwise
@@ -465,12 +489,30 @@ class SimulationSession:
         self._drain(log)
         log("model built and kept alive on the host.", "status")
 
-    def _ensure_service(self, log: LogFn):
+    def _workers_for(self, system: dict) -> int:
+        """Host ranks for ``system``: the MPI setting for a model with FEM
+        blocks, 1 otherwise (a 1-D model runs in one process, with threads)."""
+        if self._host_workers <= 1:
+            return 1
+        return self._host_workers if _has_external_blocks(system) else 1
+
+    def _ensure_service(self, log: LogFn, n: int):
+        """A running host with ``n`` ranks (a host with another rank count is
+        stopped first).  Caller holds the lock, with no live model."""
+        if self._service is not None and self._service_workers != n:
+            try:
+                self._service.shutdown()
+            except Exception:
+                pass
+            self._service = None
         if self._service is None:
-            n = self._host_workers
+            if n == 1 and self._host_workers > 1:
+                log("model without FEM blocks: one process (MPI ranks apply to FEM "
+                    "models only; threads speed up 1-D models)", "status")
             log("starting hydrogen host …" if n == 1
                 else f"starting MPI hydrogen host ({n} ranks) …", "status")
             self._service = hd.start_host(workers=n)
+            self._service_workers = n
 
     # --- host type ---------------------------------------------------------- #
     @property
@@ -478,29 +520,19 @@ class SimulationSession:
         return self._host_workers
 
     @property
-    def distribute_1d(self):
-        return self._distribute_1d
-
-    @property
     def threads(self):
         return self._threads
 
-    def set_host_config(self, workers: int, distribute_1d="auto", threads=None) -> bool:
+    def set_host_config(self, workers: int, threads=None) -> bool:
         """Change the host type.  A different rank count stops the running host
         (its model and any run with it); the next build starts the new one.  A
-        different 1-D distribution mode or thread count (``None``: keep) only
-        forces the next build to re-instantiate.  Returns True when anything
-        changed."""
+        different thread count (``None``: keep) only forces the next build to
+        re-instantiate.  Returns True when anything changed."""
         workers = max(1, int(workers))
         changed = False
         if workers != self._host_workers:
             self._host_workers = workers
             self.shutdown()
-            changed = True
-        if distribute_1d != self._distribute_1d:
-            self._distribute_1d = distribute_1d
-            with self._lock:
-                self._sig = None             # rebuild on next ensure_built
             changed = True
         if threads is not None and threads != self._threads:
             self._threads = threads

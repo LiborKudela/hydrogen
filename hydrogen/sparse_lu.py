@@ -83,14 +83,15 @@ def _symbolic(n, Bp, Bi):
 
 
 @nb.njit(cache=True, nogil=True)
-def _numeric(n, Bp, Bi, Bx, Lp, Li, Lx, Up, Ui, Ux, tau):
-    """Left-looking LU of B with the given patterns; U's diagonal is the last
-    entry of each U column.  Returns False when a pivot is below ``tau``
-    times the largest entry of its column (or not finite)."""
+def _numeric(n, Bp, Bi, data, src, Lp, Li, Lx, Up, Ui, Ux, tau):
+    """Left-looking LU of B (entry ``p`` of B is ``data[src[p]]``, A's data
+    in A's order) with the given patterns; U's diagonal is the last entry of
+    each U column.  Returns False when a pivot is below ``tau`` times the
+    largest entry of its column (or not finite)."""
     x = np.zeros(n)
     for j in range(n):
         for p in range(Bp[j], Bp[j + 1]):
-            x[Bi[p]] = Bx[p]
+            x[Bi[p]] = data[src[p]]
         for q in range(Up[j], Up[j + 1] - 1):
             k = Ui[q]
             xk = x[k]
@@ -118,10 +119,12 @@ def _numeric(n, Bp, Bi, Bx, Lp, Li, Lx, Up, Ui, Ux, tau):
 
 
 @nb.njit(cache=True, nogil=True)
-def _solve(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, b):
+def _solve(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, b, dr, dc):
+    """``x = dc * A_s^-1 (dr * b)`` for the factored ``A_s`` (the equilibrated
+    matrix ``diag(dr) A diag(dc)``, so ``x = A^-1 b``)."""
     y = np.empty(n)
     for i in range(n):
-        y[rowpos[i]] = b[i]
+        y[rowpos[i]] = dr[i] * b[i]
     for j in range(n):
         yj = y[j]
         if yj != 0.0:
@@ -136,71 +139,12 @@ def _solve(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, b):
                 y[Ui[q]] -= Ux[q] * yj
     x = np.empty(n)
     for j in range(n):
-        x[colorder[j]] = y[j]
+        c = colorder[j]
+        x[c] = dc[c] * y[j]
     return x
 
 
 @nb.njit(cache=True, nogil=True)
-def _solve_many(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, B):
-    """`_solve` for the k columns of ``B`` (n x k) at once: one pass over
-    the factors, the columns innermost (memory-bound solves share it)."""
-    k = B.shape[1]
-    Y = np.empty((n, k))
-    for i in range(n):
-        Y[rowpos[i], :] = B[i, :]
-    for j in range(n):
-        for t in range(Lp[j], Lp[j + 1]):
-            r = Li[t]
-            a = Lx[t]
-            for c in range(k):
-                Y[r, c] -= a * Y[j, c]
-    for j in range(n - 1, -1, -1):
-        e = Up[j + 1] - 1
-        inv = 1.0 / Ux[e]
-        for c in range(k):
-            Y[j, c] *= inv
-        for q in range(Up[j], e):
-            r = Ui[q]
-            a = Ux[q]
-            for c in range(k):
-                Y[r, c] -= a * Y[j, c]
-    X = np.empty((n, k))
-    for j in range(n):
-        X[colorder[j], :] = Y[j, :]
-    return X
-
-
-@nb.njit(cache=True, nogil=True)
-def _solve_t_many(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, B):
-    """`_solve_t` for the k columns of ``B`` (n x k) at once."""
-    k = B.shape[1]
-    V = np.empty((n, k))
-    for j in range(n):                    # U^T V = C (forward)
-        e = Up[j + 1] - 1
-        src = colorder[j]
-        for c in range(k):
-            V[j, c] = B[src, c]
-        for q in range(Up[j], e):
-            r = Ui[q]
-            a = Ux[q]
-            for c in range(k):
-                V[j, c] -= a * V[r, c]
-        inv = 1.0 / Ux[e]
-        for c in range(k):
-            V[j, c] *= inv
-    for j in range(n - 1, -1, -1):        # L^T W = V (backward, unit diagonal)
-        for t in range(Lp[j], Lp[j + 1]):
-            r = Li[t]
-            a = Lx[t]
-            for c in range(k):
-                V[j, c] -= a * V[r, c]
-    X = np.empty((n, k))
-    for i in range(n):
-        X[i, :] = V[rowpos[i], :]
-    return X
-
-
-@nb.njit(cache=True)
 def equilibrate_kernel(n, indptr, indices, data):
     """`hydrogen.numerics.equilibrate` on CSC arrays: ``(data_s, dr, dc)``
     (the same operations in the same order as the numpy version)."""
@@ -215,39 +159,49 @@ def equilibrate_kernel(n, indptr, indices, data):
         dr[i] = 1.0 / (rmax[i] if rmax[i] != 0.0 else 1.0)
     out = np.empty(data.size)
     dc = np.empty(n)
-    for j in range(n):
-        cmax = 0.0
-        for p in range(indptr[j], indptr[j + 1]):
-            v = data[p] * dr[indices[p]]
-            out[p] = v
-            if abs(v) > cmax:
-                cmax = abs(v)
-        dc[j] = 1.0 / (cmax if cmax != 0.0 else 1.0)
-        for p in range(indptr[j], indptr[j + 1]):
-            out[p] = out[p] * dc[j]
+    _scale_columns(n, indptr, indices, data, dr, out, dc)
     return out, dr, dc
 
 
 @nb.njit(cache=True, nogil=True)
-def _solve_t(n, Lp, Li, Lx, Up, Ui, Ux, rowpos, colorder, b):
-    """Solve ``A^T x = b``: ``B^T w = c`` with ``B^T = U^T L^T``, where
-    ``c[j] = b[colorder[j]]`` and ``x[i] = w[rowpos[i]]``."""
-    v = np.empty(n)
-    for j in range(n):                    # U^T v = c (forward)
-        e = Up[j + 1] - 1
-        s = b[colorder[j]]
-        for q in range(Up[j], e):
-            s -= Ux[q] * v[Ui[q]]
-        v[j] = s / Ux[e]
-    for j in range(n - 1, -1, -1):        # L^T w = v (backward, unit diagonal)
-        s = v[j]
-        for t in range(Lp[j], Lp[j + 1]):
-            s -= Lx[t] * v[Li[t]]
-        v[j] = s
-    x = np.empty(n)
-    for i in range(n):
-        x[i] = v[rowpos[i]]
-    return x
+def row_scale_range(i0, i1, rowptr, csc_pos, data, dr):
+    """Rows ``i0`` to ``i1 - 1`` of `equilibrate_kernel`'s ``dr``, by rows
+    through the CSR view of the pattern (``rowptr`` and, per CSR entry, its
+    CSC position ``csc_pos``).  A maximum ignores the order of its terms, so
+    this matches the column-ordered serial pass bit for bit."""
+    for i in range(i0, i1):
+        m = 0.0
+        for q in range(rowptr[i], rowptr[i + 1]):
+            a = abs(data[csc_pos[q]])
+            if a > m:
+                m = a
+        dr[i] = 1.0 / (m if m != 0.0 else 1.0)
+
+
+@nb.njit(cache=True, nogil=True)
+def column_scale_range(j0, j1, indptr, indices, data, dr, out, dc):
+    """Columns ``j0`` to ``j1 - 1`` of `equilibrate_kernel`'s ``out``, ``dc``."""
+    for j in range(j0, j1):
+        _scale_column(j, indptr, indices, data, dr, out, dc)
+
+
+@nb.njit(cache=True, nogil=True, inline="always")
+def _scale_column(j, indptr, indices, data, dr, out, dc):
+    cmax = 0.0
+    for p in range(indptr[j], indptr[j + 1]):
+        v = data[p] * dr[indices[p]]
+        out[p] = v
+        if abs(v) > cmax:
+            cmax = abs(v)
+    dc[j] = 1.0 / (cmax if cmax != 0.0 else 1.0)
+    for p in range(indptr[j], indptr[j + 1]):
+        out[p] = out[p] * dc[j]
+
+
+@nb.njit(cache=True, nogil=True)
+def _scale_columns(n, indptr, indices, data, dr, out, dc):
+    for j in range(n):
+        _scale_column(j, indptr, indices, data, dr, out, dc)
 
 
 @nb.njit(cache=True)
@@ -278,7 +232,9 @@ class RefactorLU:
     ``RefactorLU(A)`` factors ``A`` with SuperLU and keeps its permutations
     and the fill pattern; ``refactor(data)`` redoes the numbers for a matrix
     with the SAME pattern (``A.indptr``/``A.indices``) and returns False when
-    a pivot is rejected (the factors are then unusable); ``solve(b)``."""
+    a pivot is rejected (the factors are then unusable); ``solve(b)``, or
+    ``solve(b, dr, dc)`` for a factored equilibrated matrix
+    ``diag(dr) A diag(dc)`` (then ``x = A^-1 b``)."""
 
     def __init__(self, A, tau=PIVOT_TOL):
         n = A.shape[0]
@@ -303,30 +259,15 @@ class RefactorLU:
                 and (A.indices is self.indices or np.array_equal(A.indices, self.indices)))
 
     def refactor(self, data):
-        Bx = np.ascontiguousarray(data, dtype=float)[self.src]
-        self.ok = bool(_numeric(self.n, self.Bp, self.Bi, Bx, self.Lp, self.Li, self.Lx,
-                                self.Up, self.Ui, self.Ux, self.tau))
+        self.ok = bool(_numeric(self.n, self.Bp, self.Bi,
+                                np.ascontiguousarray(data, dtype=float), self.src,
+                                self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
+                                self.tau))
         return self.ok
 
-    def solve(self, b):
+    def solve(self, b, dr=None, dc=None):
+        if dr is None:
+            dr = dc = np.ones(self.n)
         return _solve(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
                       self.rowpos, self.colorder,
-                      np.ascontiguousarray(b, dtype=float).reshape(-1))
-
-    def solve_many(self, B):
-        """Solve for the columns of ``B`` (n x k)."""
-        return _solve_many(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
-                           self.rowpos, self.colorder,
-                           np.ascontiguousarray(B, dtype=float).reshape(self.n, -1))
-
-    def solve_many_t(self, B):
-        """Solve ``A^T X = B`` for the columns of ``B`` (n x k)."""
-        return _solve_t_many(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
-                             self.rowpos, self.colorder,
-                             np.ascontiguousarray(B, dtype=float).reshape(self.n, -1))
-
-    def solve_t(self, b):
-        """Solve ``A^T x = b`` with the same factors."""
-        return _solve_t(self.n, self.Lp, self.Li, self.Lx, self.Up, self.Ui, self.Ux,
-                        self.rowpos, self.colorder,
-                        np.ascontiguousarray(b, dtype=float).reshape(-1))
+                      np.ascontiguousarray(b, dtype=float).reshape(-1), dr, dc)

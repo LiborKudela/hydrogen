@@ -169,58 +169,8 @@ def _lu_kernel():
             x[i] = y[pc[i]]
         return x
 
-    @_nb.njit(cache=True)
-    def lu_solve_t(Lp, Li, Lx, Up, Ui, Ux, pr, pc, b):
-        # A^T x = b with Pr A Pc = L U:  U^T L^T (Pr x) = Pc^T b
-        n = b.size
-        y = np.empty(n)
-        for i in range(n):
-            y[pc[i]] = b[i]
-        for j in range(n):                    # U^T: lower, column j of U = row j
-            s = y[j]
-            d = 0.0
-            for k in range(Up[j], Up[j + 1]):
-                i = Ui[k]
-                if i < j:
-                    s -= Ux[k] * y[i]
-                elif i == j:
-                    d = Ux[k]
-            y[j] = s / d
-        for j in range(n - 1, -1, -1):        # L^T: unit upper, column j of L = row j
-            s = y[j]
-            for k in range(Lp[j], Lp[j + 1]):
-                i = Li[k]
-                if i > j:
-                    s -= Lx[k] * y[i]
-            y[j] = s
-        x = np.empty(n)
-        for i in range(n):
-            x[i] = y[pr[i]]
-        return x
-
     _LU_KERNEL = lu_solve
-    _LU_KERNEL_T[0] = lu_solve_t
     return lu_solve
-
-
-_LU_KERNEL_T = [None]
-
-
-def lu_solver_t(lu):
-    """``solve(b) -> x`` of the *transposed* system ``A^T x = b`` for a
-    ``scipy.sparse.linalg.SuperLU`` factorisation of ``A`` (numba
-    substitution, else ``lu.solve(b, trans="T")``)."""
-    if _lu_kernel() is None or _LU_KERNEL_T[0] is None:
-        return lambda b: lu.solve(np.asarray(b, dtype=float), trans="T")
-    kern = _LU_KERNEL_T[0]
-    L, U = lu.L, lu.U
-    args = (L.indptr.astype(np.int64), L.indices.astype(np.int64), L.data,
-            U.indptr.astype(np.int64), U.indices.astype(np.int64), U.data,
-            lu.perm_r.astype(np.int64), lu.perm_c.astype(np.int64))
-
-    def solve(b):
-        return kern(*args, np.ascontiguousarray(b, dtype=float).reshape(-1))
-    return solve
 
 
 def lu_solver(lu):
@@ -258,23 +208,7 @@ def _equilibrated_splu_solve(A, b):
     beside the factorisation itself, and never changes the true solution.
     """
     b = np.asarray(b, dtype=float).reshape(-1)
-    n = A.shape[0]
-    row_idx = A.indices                       # CSC: row index of each nonzero
-    col_idx = np.repeat(np.arange(n, dtype=np.intp), np.diff(A.indptr))
-    data = A.data
-    absd = np.abs(data)
-    r_max = np.zeros(n)
-    np.maximum.at(r_max, row_idx, absd)
-    r_max[r_max == 0.0] = 1.0
-    dr = 1.0 / r_max
-    data = data * dr[row_idx]
-    absd = np.abs(data)
-    c_max = np.zeros(n)
-    np.maximum.at(c_max, col_idx, absd)
-    c_max[c_max == 0.0] = 1.0
-    dc = 1.0 / c_max
-    data = data * dc[col_idx]
-    A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
+    A_s, dr, dc = equilibrate(A)
     y = lu_solver(_spla.splu(A_s))(dr * b)
     return dc * y
 
@@ -292,23 +226,52 @@ def _refactor_lu_class():
     return RefactorLU
 
 
-def _equilibrate_kernel():
+def _equilibrate_kernels():
+    """``(serial, row range, column range)`` numba kernels of `equilibrate`,
+    or None."""
     try:
-        from .sparse_lu import equilibrate_kernel
+        from .sparse_lu import column_scale_range, equilibrate_kernel, row_scale_range
     except Exception:                                   # noqa: BLE001 - no numba
         return None
-    return equilibrate_kernel
+    return equilibrate_kernel, row_scale_range, column_scale_range
 
 
-def equilibrate(A):
-    """Two-sided max-norm equilibration of ``A`` (CSC): ``(A_s, dr, dc)``
-    with ``A_s = diag(dr) A diag(dc)`` (rows first, then the columns of the
-    row-scaled matrix), as `_equilibrated_splu_solve`."""
+#: CSR view of the last CSC pattern `equilibrate` saw with threads:
+#: ``(indptr, indices, rowptr, csc_pos)`` (a Newton run keeps one pattern).
+_CSR_VIEW = [None]
+
+
+def _csr_view(A):
+    v = _CSR_VIEW[0]
+    if v is not None and v[0] is A.indptr and v[1] is A.indices:
+        return v[2], v[3]
     n = A.shape[0]
-    kern = _equilibrate_kernel()
+    T = _sp.csc_matrix((np.arange(A.nnz, dtype=np.int64), A.indices, A.indptr),
+                       shape=A.shape).tocsr()
+    rowptr = np.ascontiguousarray(T.indptr, dtype=np.int64)
+    csc_pos = np.ascontiguousarray(T.data, dtype=np.int64)
+    _CSR_VIEW[0] = (A.indptr, A.indices, rowptr, csc_pos)
+    assert rowptr.size == n + 1
+    return rowptr, csc_pos
+
+
+#: `equilibrate` uses threads (`hydrogen.parallel`) from this many entries.
+EQUILIBRATE_PAR_MIN_NNZ = 200_000
+
+
+def _equilibrate_data(A):
+    """``(data_s, dr, dc)`` of `equilibrate` without forming ``A_s``."""
+    n = A.shape[0]
+    kern = _equilibrate_kernels()
     if kern is not None:
-        data, dr, dc = kern(n, A.indptr, A.indices, np.ascontiguousarray(A.data, dtype=float))
-        return _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False), dr, dc
+        data = np.ascontiguousarray(A.data, dtype=float)
+        from . import parallel as _par
+        if A.nnz >= EQUILIBRATE_PAR_MIN_NNZ and _par.threads() > 1:
+            dr, dc, out = np.empty(n), np.empty(n), np.empty(data.size)
+            _par.run_kernels([(kern[1], n, (*_csr_view(A), data, dr))])
+            _par.run_kernels([(kern[2], n, (A.indptr, A.indices, data, dr, out, dc))])
+            return out, dr, dc
+        return kern[0](n, A.indptr, A.indices, data)
     row_idx = A.indices
     col_idx = np.repeat(np.arange(n, dtype=np.intp), np.diff(A.indptr))
     absd = np.abs(A.data)
@@ -321,43 +284,42 @@ def equilibrate(A):
     np.maximum.at(c_max, col_idx, np.abs(data))
     c_max[c_max == 0.0] = 1.0
     dc = 1.0 / c_max
-    data = data * dc[col_idx]
-    A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
-    return A_s, dr, dc
+    return data * dc[col_idx], dr, dc
+
+
+def equilibrate(A):
+    """Two-sided max-norm equilibration of ``A`` (CSC): ``(A_s, dr, dc)``
+    with ``A_s = diag(dr) A diag(dc)`` (rows first, then the columns of the
+    row-scaled matrix).  numba kernels when available (threaded for large
+    matrices), bit-identical to the numpy fallback."""
+    data, dr, dc = _equilibrate_data(A)
+    return _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False), dr, dc
 
 
 def equilibrated_splu(A, reuse=None):
     """Factor ``A`` (CSC) once, after `equilibrate`; returns ``solve(b) ->
-    x``.  The one sparse factorisation of every Newton path: the serial
-    kept-Jacobian solve, and both distributed 1-D solvers (rank-0 LU and the
-    interior blocks of the Schur split, `hydrogen.distributed`).
+    x``.  The one sparse factorisation of the Newton path (the kept
+    Jacobian of the adaptive policy).
 
     ``reuse``: a ``solve`` an earlier call returned for a matrix of the same
     sparsity pattern.  Its pivots and fill pattern are then reused
     (`hydrogen.sparse_lu.RefactorLU`, ~15x cheaper than SuperLU) unless a
     pivot is rejected, when SuperLU factors afresh.  The earlier ``solve`` is
-    invalid afterwards (its factors are overwritten).  Attributes of
-    ``solve``:
-
-    * ``factor`` -- the refactorable LU (None when SuperLU's own factors are
-      used);
-    * ``solve_t(b)`` -- ``A^T x = b``;
-    * ``solve_many(B)`` / ``solve_many_t(B)`` -- the columns of ``B``
-      (n x k) in one pass;
-    * ``fresh`` -- SuperLU picked the pivots (not a refactorisation);
-    * ``scaled`` / ``scaled_t`` -- solves with the equilibrated matrix
-      ``A_s`` itself (and its transpose), e.g. for a conditioning estimate.
+    invalid afterwards (its factors are overwritten).  ``solve.factor``: the
+    refactorable LU (None when SuperLU's own factors are used);
+    ``solve.fresh``: SuperLU picked the pivots (not a refactorisation).
 
     Raises RuntimeError when SuperLU finds ``A`` exactly singular."""
-    A_s, dr, dc = equilibrate(A)
+    data, dr, dc = _equilibrate_data(A)
     factor = None
     prev = getattr(reuse, "factor", None) if reuse is not None else None
     reused = False
-    if prev is not None and prev.same_pattern(A_s) and prev.refactor(A_s.data):
+    if prev is not None and prev.same_pattern(A) and prev.refactor(data):
         factor = prev
         reused = True
         _LU_STATS["refactored"] += 1
     else:
+        A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
         cls = _refactor_lu_class()
         if cls is not None:
             try:
@@ -368,40 +330,15 @@ def equilibrated_splu(A, reuse=None):
                 factor = None
         _LU_STATS["superlu"] += 1
     if factor is not None:
-        lu, lu_t = factor.solve, factor.solve_t
-        lu_many, lu_many_t = factor.solve_many, factor.solve_many_t
+        def solve(b):
+            return factor.solve(b, dr, dc)
     else:
-        slu = _spla.splu(A_s)
-        lu, lu_t = lu_solver(slu), lu_solver_t(slu)
+        lu = lu_solver(_spla.splu(A_s))
 
-        def _columns(f):
-            def many(B):
-                B = np.asarray(B, dtype=float)
-                return (np.column_stack([f(B[:, k]) for k in range(B.shape[1])])
-                        if B.shape[1] else np.zeros_like(B))
-            return many
-        lu_many, lu_many_t = _columns(lu), _columns(lu_t)
-
-    def solve(b):
-        return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
-
-    def solve_t(b):
-        return dr * lu_t(dc * np.asarray(b, dtype=float).reshape(-1))
-
-    def solve_many(B):
-        B = np.asarray(B, dtype=float)
-        return dc[:, None] * lu_many(dr[:, None] * B)
-
-    def solve_many_t(B):
-        B = np.asarray(B, dtype=float)
-        return dr[:, None] * lu_many_t(dc[:, None] * B)
+        def solve(b):
+            return dc * lu(dr * np.asarray(b, dtype=float).reshape(-1))
     solve.factor = factor
     solve.fresh = reused is False
-    solve.solve_t = solve_t
-    solve.solve_many = solve_many
-    solve.solve_many_t = solve_many_t
-    solve.scaled = lu
-    solve.scaled_t = lu_t
     return solve
 
 

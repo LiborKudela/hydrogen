@@ -48,8 +48,6 @@ _SCRIPT_ARGS = {
     "bench_hammer_validation.py": ["--stop", "0.02"],   # first 20 ms (HEOS)
     "fem_scaling.py": ["run", "--bores", "2", "--segments", "4", "--h", "0.08",
                        "--steps", "2", "--medium", "tabulated"],   # tiny FEM block
-    "bench_distributed_1d.py": ["--stop", "1.0"],   # committed valve-fill project, serial
-    "scaling_distributed_1d.py": ["--segments", "4000", "--ranks", "2", "4"],  # 72k, MPI vs serial
 }
 
 _TIMEOUT_S = 1200

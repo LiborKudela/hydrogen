@@ -78,7 +78,7 @@ def test_generator_uses_the_value_lookup_when_no_derivative_is_read():
            "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"
            "    x1 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 1)\n"
            "    return (_jac_ph_0*x0, x0, _jac_ph_0*x1)\n")
-    full, res, probe, _fpar, _rpar, free = fused.kernel_sources(5, src, {"K"})
+    full, res, probe, free = fused.kernel_sources(5, src, {"K"})
     assert "_tab_value(" in res and "_tab_point(" not in res
     assert "_tab_point(" in full and "_tab_value(" not in full
 
@@ -90,7 +90,7 @@ def test_generator_groups_table_points_and_drops_jacobian_code():
            "    x2 = where(x0 > 0, _jac_ph_2, -_jac_ph_2)\n"
            "    x3 = 2*x2\n"
            "    return (x0 + x1, x3, 1)\n")
-    full, res, probe, _fpar, _rpar, free = fused.kernel_sources(4, src, {"K"})
+    full, res, probe, free = fused.kernel_sources(4, src, {"K"})
     # rho and drho/dh at the same (p, h): ONE table evaluation
     assert full.count("_tab_point(") == 1 and res.count("_tab_point(") == 1
     # the probe records the (p, h) box of that point without evaluating it
@@ -130,9 +130,8 @@ def _evaluations(m):
     rr = np.asarray(m._residual_only_values()).ravel().copy()
     rows = np.arange(0, m.delta_values.size, 2)
     rp, jp = m.make_row_evaluator(rows)(v)
-    rl, jl = m.make_row_evaluator(rows, local=True)(v)
     rpr = m.make_row_evaluator(rows, residual_only=True)(v)
-    return {"r": r, "j": j, "rr": rr, "rp": rp, "jp": jp, "rl": rl, "jl": jl, "rpr": rpr}
+    return {"r": r, "j": j, "rr": rr, "rp": rp, "jp": jp, "rpr": rpr}
 
 
 def _run(m, so, stop=2.0):
@@ -214,8 +213,9 @@ def test_evaluators_take_the_value_array_or_scalars(cache_dir, monkeypatch):
 
 
 def test_threaded_kernels_are_bit_identical_to_serial(cache_dir, monkeypatch):
-    """The ``prange`` twins (`hydrogen.parallel`) give the same residual and
-    Jacobian values and the same run as the serial kernels."""
+    """Instance ranges on helper threads (`hydrogen.parallel.run_kernels`)
+    give the same residual and Jacobian values and the same run as one
+    serial pass, with no extra compiled kernels."""
     from hydrogen import parallel
     monkeypatch.setattr(parallel, "PAR_MIN_INSTANCES", 1)
     try:
@@ -224,7 +224,7 @@ def test_threaded_kernels_are_bit_identical_to_serial(cache_dir, monkeypatch):
         ev1 = _evaluations(m1)
         parallel.set_threads(3)
         m3, _ = _fill_model(monkeypatch, True)
-        assert all(fz[4] is not None and fz[4].signatures for fz in m3._fused.values())
+        assert all(len(fz[0].signatures) == 1 for fz in m3._fused.values())
         ev3 = _evaluations(m3)
         for k in ev1:
             np.testing.assert_array_equal(ev3[k], ev1[k], err_msg=k)
@@ -246,10 +246,37 @@ def test_thread_budget_resolution(monkeypatch):
     monkeypatch.setattr(parallel, "local_ranks", lambda: 30)
     assert parallel.resolve(None) == 1
     try:
-        parallel.set_threads(2)
-        assert parallel.use_parallel(parallel.PAR_MIN_INSTANCES)
-        assert not parallel.use_parallel(parallel.PAR_MIN_INSTANCES - 1)
-        parallel.set_threads(1)
-        assert not parallel.use_parallel(10 ** 6)
+        assert parallel.set_threads(2) == parallel.threads() == 2
     finally:
+        parallel.set_threads(1)
+
+
+def test_run_kernels_covers_every_item_once_and_propagates_errors():
+    from hydrogen import parallel
+    seen = []
+
+    def kern(c0, c1, out):
+        seen.append((c0, c1))
+        out[c0:c1] += 1
+
+    try:
+        parallel.set_threads(3)
+        parallel.PAR_ITEMS_PER_THREAD, items = 1, parallel.PAR_ITEMS_PER_THREAD
+        big, small = np.zeros(1000), np.zeros(10)
+        parallel.run_kernels([(kern, big.size, (big,)), (kern, small.size, (small,))])
+        assert (big == 1).all() and (small == 1).all()
+        assert sorted(r for r in seen if r[1] > 10) == [(0, 333), (333, 666), (666, 1000)]
+
+        def boom(c0, c1):
+            if c0 > 0:
+                raise ValueError("bad range")
+        with pytest.raises(ValueError):
+            parallel.run_kernels([(boom, 1000, ())])
+        # a batch too small for the budget uses fewer threads
+        parallel.PAR_ITEMS_PER_THREAD = 400
+        seen.clear()
+        parallel.run_kernels([(kern, big.size, (big,))])
+        assert sorted(seen) == [(0, 500), (500, 1000)]
+    finally:
+        parallel.PAR_ITEMS_PER_THREAD = items
         parallel.set_threads(1)

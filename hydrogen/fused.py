@@ -290,9 +290,12 @@ def _kernel(name, src, call_names, mode):
 
     ``mode``:
 
-    * ``"full"`` -- ``name(_vals, _idx, _eqr, _r, _G, _jv, <tables>)``:
-      residual and Jacobian entries;
-    * ``"res"`` -- ``name(_vals, _idx, _eqr, _r, <tables>)``: the residual;
+    * ``"full"`` -- ``name(_c0, _c1, _vals, _idx, _eqr, _r, _G, _jv,
+      <tables>)``: residual and Jacobian entries of instances ``_c0`` to
+      ``_c1 - 1`` (every instance writes only its own rows / entries, so
+      ranges can run on different threads, `hydrogen.parallel`);
+    * ``"res"`` -- ``name(_c0, _c1, _vals, _idx, _eqr, _r, <tables>)``: the
+      residual;
     * ``"probe"`` -- ``name(_vals, _idx, _box, <tables>)``: the (p, h) box
       of every table call the residual makes (``_box[g] = p_min, p_max,
       h_min, h_max`` of table group ``g``; finite points with p > 0 only,
@@ -456,38 +459,26 @@ def _kernel(name, src, call_names, mode):
         body.append(f"{I}    _jv[_g] = {ast.unparse(outs[k])}")
     if not body:
         body.append(f"{I}pass")
-    sig = {"full": ["_vals", "_idx", "_eqr", "_r", "_G", "_jv"],
-           "res": ["_vals", "_idx", "_eqr", "_r"],
+    sig = {"full": ["_c0", "_c1", "_vals", "_idx", "_eqr", "_r", "_G", "_jv"],
+           "res": ["_c0", "_c1", "_vals", "_idx", "_eqr", "_r"],
            "probe": ["_vals", "_idx", "_box"]}[mode] + tabs
+    loop = "range(_idx.shape[1])" if mode == "probe" else "range(_c0, _c1)"
     text = ("@njit(cache=True, nogil=True)\n"
             f"def {name}({', '.join(sig)}):\n"
-            "    for _c in range(_idx.shape[1]):\n" + "\n".join(body) + "\n")
+            f"    for _c in {loop}:\n" + "\n".join(body) + "\n")
     return text, free
 
 
-def _parallel_variant(text, name):
-    """The ``prange`` twin of a full / residual kernel (``<name>_par``): the
-    same body, so the same rounding per instance; every instance writes
-    only its own rows / entries, so the loop has no races."""
-    return (text.replace("@njit(cache=True, nogil=True)",
-                         "@njit(cache=True, nogil=True, parallel=True)", 1)
-                .replace(f"def {name}(", f"def {name}_par(", 1)
-                .replace("for _c in range(_idx.shape[1]):",
-                         "for _c in prange(_idx.shape[1]):", 1))
-
-
 def kernel_sources(tid, src, call_names):
-    """``(full, residual, probe, full_par, residual_par, free names)``:
-    the sources of template ``tid``'s fused kernels (the ``_par`` ones are
-    the threaded twins, `hydrogen.parallel`), from its numba template
-    source (`Model._numba_export`).  Raises ValueError when the source does
-    not have the expected shape."""
+    """``(full, residual, probe, free names)``: the sources of template
+    ``tid``'s fused kernels, from its numba template source
+    (`Model._numba_export`).  Raises ValueError when the source does not
+    have the expected shape."""
     call_names = set(call_names)
     full, f1 = _kernel(f"fused_full_{tid}", src, call_names, "full")
     res, f2 = _kernel(f"fused_res_{tid}", src, call_names, "res")
     probe, f3 = _kernel(f"fused_probe_{tid}", src, call_names, "probe")
-    return (full, res, probe, _parallel_variant(full, f"fused_full_{tid}"),
-            _parallel_variant(res, f"fused_res_{tid}"), f1 | f2 | f3)
+    return full, res, probe, f1 | f2 | f3
 
 
 def _free_name_line(name):
@@ -510,7 +501,7 @@ def build_module(parts, cache_dir):
     free = set()
     for *_srcs, names in parts.values():
         free |= names
-    head = ["import math", "import numpy", "from numba import njit, prange",
+    head = ["import math", "import numpy", "from numba import njit",
             "from hydrogen.fused import _where, _tab_point, _tab_value"]
     head += sorted(line for line in map(_free_name_line, free) if line)
     text = "\n".join(head) + "\n\n\n" + "\n\n".join(
