@@ -176,8 +176,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self._threads_spin.setToolTip(
             "Threads per rank for the compiled (numba) equation kernels of "
             "large models (templates with 256+ instances); results are "
-            "identical for any count.  Auto = physical cores / MPI ranks.  "
-            "Keep ranks x threads at or below the physical cores.")
+            "identical for any count.  Also the number of processes that "
+            "compile new kernels on a first numba build.  Auto = physical "
+            "cores / MPI ranks.  Keep ranks x threads at or below the "
+            "physical cores.")
         hform.addRow("Threads per rank", self._threads_spin)
         self._threads_note = QtWidgets.QLabel()
         self._threads_note.setWordWrap(True)

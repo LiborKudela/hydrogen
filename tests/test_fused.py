@@ -265,6 +265,69 @@ def test_fused_kernels_are_cached_per_template_across_models(cache_dir, monkeypa
     assert m2._numba_template_stats["cached"] >= len(shared)
 
 
+def test_parallel_compile_fills_the_disk_cache(tmp_path, monkeypatch):
+    """With a thread budget > 1 the kernels the disk cache lacks compile in
+    worker processes; the model then loads every one of them from the
+    cache, and evaluates bit for bit like a serially compiled model."""
+    from hydrogen import parallel
+    sent = []
+    orig = fused.compile_parallel
+
+    def spy(kernels, workers, **kw):
+        n = orig(kernels, workers, **kw)
+        sent.append((n, [fused.is_cached(d, sig) for d, sig in kernels]))
+        return n
+
+    monkeypatch.setattr(fused, "compile_parallel", spy)
+    # kernel modules earlier tests imported (keyed by content) would be
+    # reused in-process, compiled: start from fresh ones
+    import sys
+    for name in [n for n in sys.modules if n.startswith("_hydrogen_fused_")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv("HYDROGEN_LAMBDA_CACHE", str(tmp_path / "par"))
+    # numba read its cache dir at import: the workers must use that one,
+    # not this (changed) environment value
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path / "par_nb"))
+    prev = parallel.threads()
+    parallel.set_threads(3)
+    try:
+        m_p, _ = _fill_model(monkeypatch, True)
+    finally:
+        parallel.set_threads(prev)
+    (n, cached), = sent
+    assert n == 3 * len(m_p._fused) and all(cached)
+    stats = m_p._numba_template_stats
+    assert stats["cached"] == stats["jitted"] == len(m_p._fused)
+    # serial compile in another cache (fresh modules again): same results
+    for name in [n for n in sys.modules if n.startswith("_hydrogen_fused_")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv("HYDROGEN_LAMBDA_CACHE", str(tmp_path / "ser"))
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path / "ser_nb"))
+    m_s, _ = _fill_model(monkeypatch, True)
+    assert len(sent) == 1                             # one thread: no workers
+    # compiled here, serially: nothing came from the disk cache
+    assert not any(fused.cache_hits(fz[i]) for fz in m_s._fused.values() for i in (0, 1, 3))
+    ev_p, ev_s = _evaluations(m_p), _evaluations(m_s)
+    for k in ev_s:
+        np.testing.assert_array_equal(ev_p[k], ev_s[k], err_msg=k)
+
+
+def test_parallel_compile_sends_nothing_when_cached_or_single(cache_dir, monkeypatch):
+    """Nothing to compile, or one worker: no processes are started."""
+    m, _ = _fill_model(monkeypatch, True)
+    import subprocess
+
+    def no_popen(*a, **k):
+        raise AssertionError("a compile worker was started")
+
+    monkeypatch.setattr(subprocess, "Popen", no_popen)
+    full = m._fused[next(iter(m._fused))][0]
+    sig = full.signatures[0]
+    assert fused.is_cached(full, sig)
+    assert fused.compile_parallel([(full, sig)] * 3, 4) == 0
+    assert fused.compile_parallel([(full, sig)], 1) == 0
+
+
 def test_fused_probe_records_the_numpy_probe_box(cache_dir, monkeypatch):
     m, so = _fill_model(monkeypatch, True)
     med = m["pipe_1"].medium

@@ -44,6 +44,13 @@ cold instantiate 22.6 s ("all", default) / 16.9 s ("value") / 14.0 s
 ("none"), run 2.55 / 2.69 / 2.82 s; warm instantiate 3 s for all three;
 results bit-identical.
 
+*Parallel compile* (`compile_parallel`): with a thread budget above one
+(`hydrogen.parallel`, the UI's thread setting), the kernels numba's disk
+cache lacks are compiled in that many worker processes
+(`hydrogen._fused_worker`; numba compiles under the GIL) before the model
+loads them from the cache.  N=1000 front, new kernels: instantiate
+17.3 s (1) / 12.3 s (2) / 9.3 s (4) / 8.4 s (6 workers).
+
 ``HYDROGEN_FUSED=0`` keeps the array templates.
 """
 from __future__ import annotations
@@ -677,6 +684,86 @@ def build_module(parts, cache_dir):
         for kind in ("full", "res", "probe"):
             setattr(ns, f"fused_{kind}_{tid}", getattr(mod, f"fused_{kind}"))
     return ns
+
+
+def is_cached(disp, sig):
+    """Does numba's disk cache hold ``disp`` compiled for the argument types
+    ``sig``?  (False when it cannot tell.)"""
+    try:
+        cache = disp._cache
+        key = cache._index_key(tuple(sig), disp.targetctx.codegen())
+        return key in cache._cache_file._load_index()
+    except Exception:                              # noqa: BLE001 - "compile it"
+        return False
+
+
+def _compile_cost(disp):
+    """Rough relative compile time of a generated kernel: its length plus
+    its inlined table lookups (most of a kernel's compile)."""
+    try:
+        src = inspect.getsource(disp.py_func)
+    except (OSError, TypeError):
+        return 1.0
+    return (1.0 + src.count("\n") / 40.0 + 4.0 * src.count("_tab_point(")
+            + 3.0 * src.count("_tab_value("))
+
+
+def compile_parallel(kernels, workers, timeout=900.0):
+    """Compile ``kernels`` (``[(dispatcher, argument types)]``, generated
+    kernels of `build_module`) that numba's disk cache does not hold yet,
+    in up to ``workers`` processes (`hydrogen._fused_worker`); the caller's
+    first calls then load them from the cache.  numba compiles under the
+    GIL, so threads would not help.  Returns the number of kernels sent;
+    never raises -- what a worker could not compile, the caller compiles
+    on its first call as before."""
+    todo = [(d, tuple(sig)) for d, sig in kernels if not is_cached(d, sig)]
+    workers = min(int(workers), len(todo))
+    if workers < 2:
+        return 0
+    import pickle
+    import subprocess
+    import tempfile
+    # largest first onto the least loaded worker
+    load = [0.0] * workers
+    parts = [[] for _ in range(workers)]
+    for cost, d, sig in sorted(((_compile_cost(d), d, sig) for d, sig in todo),
+                               key=lambda t: -t[0]):
+        k = load.index(min(load))
+        load[k] += cost
+        modname = d.py_func.__module__
+        parts[k].append((sys.modules[modname].__file__, modname, d.py_func.__name__, sig))
+    here = os.path.dirname(os.path.abspath(__file__))
+    worker = os.path.join(here, "_fused_worker.py")
+    # the cache this process reads (numba fixes it at import, the
+    # environment may have changed since)
+    import numba
+    env = dict(os.environ)
+    env.pop("NUMBA_CACHE_DIR", None)
+    if numba.config.CACHE_DIR:
+        env["NUMBA_CACHE_DIR"] = str(numba.config.CACHE_DIR)
+    procs = []
+    with tempfile.TemporaryDirectory(prefix="hydrogen_fz_") as tmp:
+        try:
+            for k, part in enumerate(parts):
+                job = os.path.join(tmp, f"job{k}.pkl")
+                with open(job, "wb") as fh:
+                    pickle.dump(here, fh)
+                    pickle.dump(part, fh)
+                # -P: the script's folder (this package) stays off sys.path
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-P", worker, job],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, env=env))
+            for proc in procs:
+                proc.wait(timeout=timeout)
+        except Exception:                          # noqa: BLE001 - serial fallback
+            pass
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    return len(todo)
 
 
 def jac_map(n_out, n_inst, jout, jcol, jg):

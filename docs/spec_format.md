@@ -223,7 +223,10 @@ compiled kernels are cached per equation template, not per model: another
 model built from the same components (any size, any parameter values,
 components added or removed) compiles only the templates it has not met
 before.  An update of hydrogen's kernel generator or of numba compiles
-everything once more.  On a
+everything once more.  New kernels compile in as many processes as the
+thread setting allows (UI: "Threads per rank"; scripts:
+`hydrogen.parallel.set_threads(n)` before `instantiate`): a 1000-cell water
+front with no cached kernels builds in 17 s on one, 8.4 s on six.  On a
 100-cell advective water pipe the run time drops by about 40 %.
 
 The option `numba_inline` (UI: next to `numba`) picks which table lookups

@@ -4577,31 +4577,48 @@ class Model:
                 mod = _fused.build_module(parts, base) if base is not None else None
             except Exception as exc:                  # noqa: BLE001 - array templates
                 why.update({tid: f"fused module: {exc}" for tid in parts})
+        def warm_args(tid):
+            """``(fetch, [(kernel, args)] x 3)``: the three kernels of ``tid``
+            with representative arguments (one instance reading slot 0)."""
+            fetch = getattr(self._template_lambdas[tid], "_hydrogen_fetch", None)
+            fetch = fetch if fetch is not None else _no_tables
+            n_ph = deferred[tid][2]
+            n_out = int(self._vec_template_n_out[tid])
+            vals = np.full(1, 1.05)
+            sub = np.zeros((n_ph, 1), dtype=np.int64)
+            eqr = np.zeros(1, dtype=np.int64)
+            r = np.zeros(1)
+            G = np.full((n_out, 1), -1, dtype=np.int64)
+            box = np.empty((len(fetch.media), 4))
+            tabs = fetch()
+            return fetch, [
+                (getattr(mod, f"fused_full_{tid}"),
+                 (0, 1, vals, sub, eqr, r, G, np.zeros(1), *tabs)),
+                (getattr(mod, f"fused_res_{tid}"), (0, 1, vals, sub, eqr, r, *tabs)),
+                (getattr(mod, f"fused_probe_{tid}"), (vals, sub, box, *tabs))]
+
         n_cached = 0
+        if mod is not None and _parallel.threads() > 1:
+            # compile what the disk cache lacks in worker processes, one per
+            # thread of the budget (`hydrogen.parallel`); the warm-up calls
+            # below then load it
+            try:
+                import numba
+                todo = [(k, tuple(numba.typeof(a) for a in args))
+                        for tid in parts for k, args in warm_args(tid)[1]]
+                _fused.compile_parallel(todo, _parallel.threads())
+            except Exception:                         # noqa: BLE001 - serial compile
+                pass
         for tid in parts:
             if mod is None:
                 break
             try:
-                full = getattr(mod, f"fused_full_{tid}")
-                res = getattr(mod, f"fused_res_{tid}")
-                probe = getattr(mod, f"fused_probe_{tid}")
-                fetch = getattr(self._template_lambdas[tid], "_hydrogen_fetch", None)
-                fetch = fetch if fetch is not None else _no_tables
-                # compile with representative argument types: one instance
-                # reading slot 0
-                n_ph = deferred[tid][2]
-                n_out = int(self._vec_template_n_out[tid])
-                vals = np.full(1, 1.05)
-                sub = np.zeros((n_ph, 1), dtype=np.int64)
-                eqr = np.zeros(1, dtype=np.int64)
-                r = np.zeros(1)
-                G = np.full((n_out, 1), -1, dtype=np.int64)
+                fetch, calls = warm_args(tid)
+                full, res, probe = (k for k, _args in calls)
                 warm = bool(full.signatures)          # compiled earlier in this process
-                box = np.empty((len(fetch.media), 4))
                 with np.errstate(all="ignore"):
-                    full(0, 1, vals, sub, eqr, r, G, np.zeros(1), *fetch())
-                    res(0, 1, vals, sub, eqr, r, *fetch())
-                    probe(vals, sub, box, *fetch())
+                    for k, args in calls:
+                        k(*args)
                 n_cached += bool(warm or _fused.cache_hits(full))
             except Exception as exc:                  # noqa: BLE001 - array template
                 why[tid] = f"fused: {type(exc).__name__}: {str(exc)[:200]}"
