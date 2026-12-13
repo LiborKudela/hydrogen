@@ -100,11 +100,7 @@ def _tab_point_py(pk, hk, x, y, A, lim):
         while i < nx2 and xc > x[i + 1]:
             i += 1
     else:
-        i = np.searchsorted(x, xc) - 1
-        if i < 0:
-            i = 0
-        elif i > nx2:
-            i = nx2
+        i = _CELL_SEARCH(x, xc)
     if lim[9] != 0.0 and hc == hc:
         j = int((hc - lim[8]) * lim[9])
         if j < 0:
@@ -116,11 +112,7 @@ def _tab_point_py(pk, hk, x, y, A, lim):
         while j < ny2 and hc > y[j + 1]:
             j += 1
     else:
-        j = np.searchsorted(y, hc) - 1
-        if j < 0:
-            j = 0
-        elif j > ny2:
-            j = ny2
+        j = _CELL_SEARCH(y, hc)
     hx = x[i + 1] - x[i]
     hy = y[j + 1] - y[j]
     u = (xc - x[i]) / hx
@@ -160,22 +152,50 @@ def _tab_point_py(pk, hk, x, y, A, lim):
     dp = pk - pc
     dh = hk - hc
     if dp != 0.0 or dh != 0.0:
-        if positive:
-            uarg = (fp * dp + fy * dh) / f
-            if uarg > 40.0:
-                uarg = 40.0
-            elif uarg < -40.0:
-                uarg = -40.0
-            g = math.exp(uarg)
-            f *= g
-            fp *= g
-            fy *= g
-            fpp *= g
-            fph *= g
-            fyy *= g
-        else:
-            f = f + fp * dp + fy * dh
+        # outside the window (rare): a call, never inlined
+        return _TAB_EXTEND(f, fp, fy, fpp, fph, fyy, dp, dh, positive)
     return f, fp, fy, fpp, fph, fyy
+
+
+# The lookups' rare paths, compiled as plain calls (never inlined): every
+# inlined lookup would otherwise carry a copy of them, and numba types and
+# lowers each copy anew (most of a first build).  Same operations, so the
+# results are bit-identical to the inline forms.
+def _cell_search_py(x, xc):
+    """Cell of ``xc`` on a non-uniform axis (or NaN): the clipped
+    ``searchsorted(x, xc) - 1``."""
+    n2 = x.shape[0] - 2
+    i = np.searchsorted(x, xc) - 1
+    if i < 0:
+        i = 0
+    elif i > n2:
+        i = n2
+    return i
+
+
+def _tab_extend_py(f, fp, fy, fpp, fph, fyy, dp, dh, positive):
+    """C^1 extension of a lookup by ``(dp, dh)`` past the window edge:
+    exponential for positive properties, linear otherwise."""
+    if positive:
+        uarg = (fp * dp + fy * dh) / f
+        if uarg > 40.0:
+            uarg = 40.0
+        elif uarg < -40.0:
+            uarg = -40.0
+        g = math.exp(uarg)
+        f *= g
+        fp *= g
+        fy *= g
+        fpp *= g
+        fph *= g
+        fyy *= g
+    else:
+        f = f + fp * dp + fy * dh
+    return f, fp, fy, fpp, fph, fyy
+
+
+_CELL_SEARCH = None
+_TAB_EXTEND = None
 
 
 _TAB_POINT = None       # the compiled `_tab_point_py`, inlined
@@ -212,11 +232,7 @@ def _tab_value_py(pk, hk, x, y, A, lim):
         while i < nx2 and xc > x[i + 1]:
             i += 1
     else:
-        i = np.searchsorted(x, xc) - 1
-        if i < 0:
-            i = 0
-        elif i > nx2:
-            i = nx2
+        i = _CELL_SEARCH(x, xc)
     if lim[9] != 0.0 and hc == hc:
         j = int((hc - lim[8]) * lim[9])
         if j < 0:
@@ -228,11 +244,7 @@ def _tab_value_py(pk, hk, x, y, A, lim):
         while j < ny2 and hc > y[j + 1]:
             j += 1
     else:
-        j = np.searchsorted(y, hc) - 1
-        if j < 0:
-            j = 0
-        elif j > ny2:
-            j = ny2
+        j = _CELL_SEARCH(y, hc)
     hx = x[i + 1] - x[i]
     hy = y[j + 1] - y[j]
     u = (xc - x[i]) / hx
@@ -253,7 +265,10 @@ def helpers():
     global _HELPERS
     if _HELPERS is None:
         from numba import njit
-        global _TAB_POINT, _TAB_POINT_CALL
+        global _TAB_POINT, _TAB_POINT_CALL, _CELL_SEARCH, _TAB_EXTEND
+        # the plain-call pieces first: the lookups resolve them as globals
+        _CELL_SEARCH = njit(cache=True, nogil=True)(_cell_search_py)
+        _TAB_EXTEND = njit(cache=True, nogil=True)(_tab_extend_py)
         _TAB_POINT = njit(cache=True, nogil=True, inline="always")(_tab_point_py)
         _TAB_POINT_CALL = njit(cache=True, nogil=True)(_tab_point_py)
         _HELPERS = {
