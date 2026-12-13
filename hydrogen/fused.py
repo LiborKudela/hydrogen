@@ -35,6 +35,14 @@ costs ~18 ns, these ~3 ns; compiled with numpy's error model, so ``b = 0``
 gives inf as ``pow`` does).  Changes results by rounding only, so with it
 on the kernels no longer match the array templates bit for bit.
 
+*Lookup inlining* (``Model.instantiate(numba_inline=...)``, `INLINE_MODES`):
+which table lookups numba copies into every call site (``inline="always"``)
+and which stay plain calls.  Inlining at numba's IR level deep-copies the
+helper per call site, most of a first (cold-cache) build.  N=1000 front:
+cold instantiate 22.6 s ("all", default) / 16.9 s ("value") / 14.0 s
+("none"), run 2.55 / 2.69 / 2.82 s; warm instantiate 3 s for all three;
+results bit-identical.
+
 ``HYDROGEN_FUSED=0`` keeps the array templates.
 """
 from __future__ import annotations
@@ -45,6 +53,7 @@ import importlib.util
 import inspect
 import math
 import os
+import re
 import sys
 
 import numpy as np
@@ -168,7 +177,8 @@ def _tab_point_py(pk, hk, x, y, A, lim):
     return f, fp, fy, fpp, fph, fyy
 
 
-_TAB_POINT = None       # the compiled `_tab_point_py` (`_tab_value_py` calls it)
+_TAB_POINT = None       # the compiled `_tab_point_py`, inlined
+_TAB_POINT_CALL = None  # ... as a plain call (`_tab_value_py`'s rare outside path)
 
 
 def _tab_value_py(pk, hk, x, y, A, lim):
@@ -180,7 +190,9 @@ def _tab_value_py(pk, hk, x, y, A, lim):
     pc = min(max(pk, p_min), p_max)
     hc = min(max(hk, h_min), h_max)
     if pk - pc != 0.0 or hk - hc != 0.0:
-        return _TAB_POINT(pk, hk, x, y, A, lim)[0]
+        # a call, never inlined: copying the large point lookup into every
+        # inlined value lookup doubled the first compile
+        return _TAB_POINT_CALL(pk, hk, x, y, A, lim)[0]
     log_p = lim[5] != 0.0
     nx2 = x.shape[0] - 2
     ny2 = y.shape[0] - 2
@@ -240,12 +252,16 @@ def helpers():
     global _HELPERS
     if _HELPERS is None:
         from numba import njit
-        global _TAB_POINT
+        global _TAB_POINT, _TAB_POINT_CALL
         _TAB_POINT = njit(cache=True, nogil=True, inline="always")(_tab_point_py)
+        _TAB_POINT_CALL = njit(cache=True, nogil=True)(_tab_point_py)
         _HELPERS = {
             "_where": njit(cache=True, nogil=True, inline="always")(_where_py),
             "_tab_point": _TAB_POINT,
             "_tab_value": njit(cache=True, nogil=True, inline="always")(_tab_value_py),
+            # the same lookups left to LLVM (`numba_inline`)
+            "_tab_point_call": _TAB_POINT_CALL,
+            "_tab_value_call": njit(cache=True, nogil=True)(_tab_value_py),
         }
         for name in _POW_FORMS.values():
             _HELPERS[name] = njit(cache=True, nogil=True, error_model="numpy")(
@@ -254,7 +270,8 @@ def helpers():
 
 
 def __getattr__(name):            # `from hydrogen.fused import _where, _tab_point`
-    if name in ("_where", "_tab_point", "_tab_value") or name in _POW_FORMS.values():
+    if name in ("_where", "_tab_point", "_tab_value", "_tab_point_call", "_tab_value_call") \
+            or name in _POW_FORMS.values():
         return helpers()[name]
     raise AttributeError(name)
 
@@ -500,7 +517,6 @@ def _kernel(name, src, call_names, mode):
         outs = [powr(_Group(len(assigns)).visit(o)) for o in outs]
 
     # a lookup whose derivatives nothing reads computes the value only
-    import re
     text = "\n".join([ast.unparse(a) for a in out_stmts if a is not None]
                      + [ast.unparse(o) for o in outs]
                      + [line for lines in pre.values() for line in lines
@@ -538,16 +554,39 @@ def _kernel(name, src, call_names, mode):
     return text, free
 
 
-def kernel_sources(tid, src, call_names):
+#: ``numba_inline`` modes: the table lookups numba inlines into the kernels
+#: (the others are calls LLVM may inline itself)
+INLINE_MODES = {"value": ("_tab_value",), "all": ("_tab_value", "_tab_point"), "none": ()}
+INLINE_DEFAULT = "all"
+
+
+def check_inline(mode):
+    """``mode`` (None -> `INLINE_DEFAULT`), or ValueError."""
+    mode = INLINE_DEFAULT if mode is None else str(mode)
+    if mode not in INLINE_MODES:
+        raise ValueError(f"numba_inline must be one of {sorted(INLINE_MODES)}, got {mode!r}")
+    return mode
+
+
+def _apply_inline(text, mode):
+    for fn in ("_tab_value", "_tab_point"):
+        if fn not in INLINE_MODES[mode]:
+            text = re.sub(rf"\b{fn}\(", f"{fn}_call(", text)
+    return text
+
+
+def kernel_sources(tid, src, call_names, inline=None):
     """``(full, residual, probe, free names)``: the sources of template
     ``tid``'s fused kernels, from its numba template source
-    (`Model._numba_export`).  Raises ValueError when the source does not
-    have the expected shape."""
+    (`Model._numba_export`).  ``inline``: an `INLINE_MODES` key (None: the
+    default).  Raises ValueError when the source does not have the expected
+    shape."""
+    inline = check_inline(inline)
     call_names = set(call_names)
     full, f1 = _kernel(f"fused_full_{tid}", src, call_names, "full")
     res, f2 = _kernel(f"fused_res_{tid}", src, call_names, "res")
     probe, f3 = _kernel(f"fused_probe_{tid}", src, call_names, "probe")
-    return full, res, probe, f1 | f2 | f3
+    return _apply_inline(full, inline), _apply_inline(res, inline), probe, f1 | f2 | f3
 
 
 def _free_name_line(name):
@@ -572,7 +611,7 @@ def build_module(parts, cache_dir):
         free |= names
     head = ["import math", "import numpy", "from numba import njit",
             "from hydrogen.fused import _where, _tab_point, _tab_value, "
-            + ", ".join(_POW_FORMS.values())]
+            "_tab_point_call, _tab_value_call, " + ", ".join(_POW_FORMS.values())]
     head += sorted(line for line in map(_free_name_line, free) if line)
     text = "\n".join(head) + "\n\n\n" + "\n\n".join(
         part for tid in sorted(parts) for part in parts[tid][:-1])

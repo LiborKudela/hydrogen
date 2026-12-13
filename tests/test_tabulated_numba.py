@@ -137,6 +137,12 @@ def test_numba_is_an_instantiate_option_in_the_ui():
     assert "numba" in host._INSTANTIATE_OPTS
     opt = next(o for o in simulate._INSTANTIATE_OPTS if o["name"] == "numba")
     assert opt["type"] == "bool" and opt["default"] is False
+    assert "numba_inline" in host._INSTANTIATE_OPTS
+    opt = next(o for o in simulate._INSTANTIATE_OPTS if o["name"] == "numba_inline")
+    from hydrogen.fused import INLINE_DEFAULT, INLINE_MODES
+    assert opt["type"] == "choice" and opt["default"] == INLINE_DEFAULT
+    assert sorted(opt["choices"]) == sorted(INLINE_MODES)
+    assert simulate.default_sim_options()["instantiate"]["numba_inline"] == INLINE_DEFAULT
 
 
 def _same_with_search(tab, props=("rho", "T")):

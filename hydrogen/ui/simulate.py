@@ -50,6 +50,14 @@ _INSTANTIATE_OPTS = [
             "calls compile too, CoolProp ones keep the numpy path.  The first "
             "build compiles (tens of seconds); later builds load the compiled "
             "templates from the disk cache."},
+    {"name": "numba_inline", "type": "choice", "default": "all",
+     "choices": ["all", "value", "none"],
+     "tip": "With numba: which table lookups are inlined into the compiled "
+            "kernels.  'all' (default) runs fastest; 'value' inlines only "
+            "the value lookups (first build ~25 % shorter, runs ~3-5 % "
+            "slower); 'none' inlines none (first build ~40 % shorter, runs "
+            "~10 % slower).  Same results.  Only the first build of a model "
+            "differs: later builds load from the disk cache."},
 ]
 _INITIALISE_OPTS = [
     {"name": "n", "type": "int", "default": 1,

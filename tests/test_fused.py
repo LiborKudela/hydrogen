@@ -78,7 +78,7 @@ def test_generator_uses_the_value_lookup_when_no_derivative_is_read():
            "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"
            "    x1 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 1)\n"
            "    return (_jac_ph_0*x0, x0, _jac_ph_0*x1)\n")
-    full, res, probe, free = fused.kernel_sources(5, src, {"K"})
+    full, res, probe, free = fused.kernel_sources(5, src, {"K"}, "all")
     assert "_tab_value(" in res and "_tab_point(" not in res
     assert "_tab_point(" in full and "_tab_value(" not in full
 
@@ -90,7 +90,7 @@ def test_generator_groups_table_points_and_drops_jacobian_code():
            "    x2 = where(x0 > 0, _jac_ph_2, -_jac_ph_2)\n"
            "    x3 = 2*x2\n"
            "    return (x0 + x1, x3, 1)\n")
-    full, res, probe, free = fused.kernel_sources(4, src, {"K"})
+    full, res, probe, free = fused.kernel_sources(4, src, {"K"}, "all")
     # rho and drho/dh at the same (p, h): ONE table evaluation
     assert full.count("_tab_point(") == 1 and res.count("_tab_point(") == 1
     # the probe records the (p, h) box of that point without evaluating it
@@ -126,7 +126,45 @@ def test_generator_rewrites_simple_powers(monkeypatch):
             np.testing.assert_allclose(h[name](b), b ** e, rtol=4e-16, err_msg=name)
 
 
-def _fill_model(monkeypatch, on):
+def test_generator_inline_modes_pick_the_lookup_helpers():
+    """"all" (default) inlines both lookups; "value" the value lookup only
+    (the point lookup a plain call); "none" neither."""
+    src = ("def f(_jac_ph_0, _jac_ph_1, _jac_ph_2, _tab0_x, _tab0_y, _tab0_A, _tab0_lim):\n"
+           "    x0 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 0)\n"
+           "    x1 = K(_jac_ph_0, _jac_ph_1, _tab0_x, _tab0_y, _tab0_A, _tab0_lim, 2)\n"
+           "    return (x0 - _jac_ph_2, x1)\n")
+    got = {mode: fused.kernel_sources(4, src, {"K"}, mode)[:2]
+           for mode in (None, "value", "all", "none")}
+    assert got[None] == got["all"]
+    full, res = got["value"]
+    assert "_tab_value(" in res and "_tab_point_call(" in full and "_tab_point(" not in full
+    full, res = got["all"]
+    assert "_tab_value(" in res and "_tab_point(" in full and "_call" not in full + res
+    full, res = got["none"]
+    assert "_tab_value_call(" in res and "_tab_point_call(" in full
+    assert "_tab_value(" not in res and "_tab_point(" not in full
+    with pytest.raises(ValueError, match="numba_inline"):
+        fused.kernel_sources(4, src, {"K"}, "some")
+
+
+@pytest.mark.parametrize("inline", ["value", "none"])
+def test_inline_modes_give_the_default_results_bitwise(cache_dir, monkeypatch, inline):
+    """Inlining only moves code: every evaluator matches the default mode bit
+    for bit."""
+    m_d, _ = _fill_model(monkeypatch, True)
+    m_i, _ = _fill_model(monkeypatch, True, inline)
+    assert m_i._numba_inline == inline and set(m_i._fused) == set(m_d._fused)
+    ev_d, ev_i = _evaluations(m_d), _evaluations(m_i)
+    for k in ev_d:
+        np.testing.assert_array_equal(ev_i[k], ev_d[k], err_msg=k)
+
+
+def test_instantiate_rejects_an_unknown_inline_mode():
+    with pytest.raises(ValueError, match="numba_inline"):
+        hd.Model().instantiate(numba=True, numba_inline="sometimes")
+
+
+def _fill_model(monkeypatch, on, inline=None):
     """The UI fill system in CO2 on a table that must grow during the run."""
     monkeypatch.setenv("HYDROGEN_FUSED", "1" if on else "0")
     spec = copy.deepcopy(DATA["spec"])
@@ -138,7 +176,7 @@ def _fill_model(monkeypatch, on):
     m = hd.from_dict(spec)
     with contextlib.redirect_stdout(io.StringIO()):
         m.instantiate(aditional_modules=m["pipe_1"].medium.modules, numba=True,
-                      **so["instantiate"])
+                      numba_inline=inline, **so["instantiate"])
         m.initialise(**so["initialise"])
     return m, so
 

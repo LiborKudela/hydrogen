@@ -221,6 +221,21 @@ the numpy path for the templates that use them.  The first build compiles
 lambda cache directory, so later builds load them in about a second.  On a
 100-cell advective water pipe the run time drops by about 40 %.
 
+The option `numba_inline` (UI: next to `numba`) picks which table lookups
+numba inlines into the compiled kernels.  It only changes how long the first
+build takes against how fast the model runs; results are identical, and a
+build from the cache takes the same time with every choice.  On a
+1000-cell water front:
+
+| `numba_inline` | first build | run |
+|---|---|---|
+| `"all"` (default) | 22.6 s | 2.55 s |
+| `"value"` | 16.9 s | 2.69 s |
+| `"none"` | 14.0 s | 2.82 s |
+
+From a script: `model.instantiate(numba=True, numba_inline="value")`, or
+`"numba_inline": "value"` in the `sim_options.instantiate` group of a spec.
+
 If a requested CoolProp backend cannot be built -- e.g. `BICUBIC&HEOS`, whose
 tables start at the triple-point pressure (CO2: 5.2 bar) -- `make_medium`
 uses `"tabulated": true` instead and raises a `MediumFallbackWarning`.

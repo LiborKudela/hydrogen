@@ -73,6 +73,7 @@ _INSTANTIATE_OPTS = (
     "enable_blt",
     "enable_var_scaling",
     "numba",
+    "numba_inline",
 )
 
 

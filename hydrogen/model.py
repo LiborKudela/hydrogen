@@ -2894,7 +2894,13 @@ class Model:
                     lambda_cache_dir=None, max_remove_duplicate_passes=5,
                     enable_blt=True, max_remove_linear_block_passes=3,
                     enable_var_scaling=True, eliminate_param_linear=None,
-                    numba=False, eliminate_output_only="all"):
+                    numba=False, eliminate_output_only="all", numba_inline=None):
+        # `numba_inline`: which table lookups numba inlines into the fused
+        # kernels (`hydrogen.fused.INLINE_MODES`; None -> "all").  Trades
+        # the first (cold-cache) build time against run time; a warm build
+        # is the same for all modes.
+        from .fused import check_inline
+        self._numba_inline = check_inline(numba_inline)
         # Step B's `declare_equations()` template cache is scoped to this single
         # `instantiate()` call to avoid cross-call contamination (e.g. Air's
         # `Air_rho_ph` Function nodes leaking into a subsequent Hydrogen
@@ -4560,7 +4566,8 @@ class Model:
                 if tid not in deferred:
                     continue
                 try:
-                    parts[tid] = _fused.kernel_sources(tid, src, calls)
+                    parts[tid] = _fused.kernel_sources(
+                        tid, src, calls, getattr(self, "_numba_inline", None))
                 except Exception as exc:              # noqa: BLE001 - array template
                     why[tid] = f"fused: {type(exc).__name__}: {exc}"
         mod = None
