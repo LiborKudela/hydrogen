@@ -218,7 +218,12 @@ table's current arrays on every call, so an extendable table keeps growing
 without a recompile.  Windows that contain the dome, and CoolProp media, keep
 the numpy path for the templates that use them.  The first build compiles
 (tens of seconds); the generated sources and numba's cache are stored in the
-lambda cache directory, so later builds load them in about a second.  On a
+lambda cache directory, so later builds load them in about a second.  The
+compiled kernels are cached per equation template, not per model: another
+model built from the same components (any size, any parameter values,
+components added or removed) compiles only the templates it has not met
+before.  An update of hydrogen's kernel generator or of numba compiles
+everything once more.  On a
 100-cell advective water pipe the run time drops by about 40 %.
 
 The option `numba_inline` (UI: next to `numba`) picks which table lookups

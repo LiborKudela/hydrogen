@@ -164,11 +164,14 @@ def test_instantiate_rejects_an_unknown_inline_mode():
         hd.Model().instantiate(numba=True, numba_inline="sometimes")
 
 
-def _fill_model(monkeypatch, on, inline=None):
-    """The UI fill system in CO2 on a table that must grow during the run."""
+def _fill_model(monkeypatch, on, inline=None, edit=None):
+    """The UI fill system in CO2 on a table that must grow during the run
+    (``edit(spec)``: change it first)."""
     monkeypatch.setenv("HYDROGEN_FUSED", "1" if on else "0")
     spec = copy.deepcopy(DATA["spec"])
     spec.pop("_note", None)
+    if edit is not None:
+        edit(spec)
     spec["media"] = {"Hydrogen": {
         "fluid": "CO2", "disable_warnings": True, "backend": "HEOS",
         "tabulated": {"p_range": [0.95e5, 1.05e5], "T_range": [285, 300], "n": 41}}}
@@ -229,6 +232,37 @@ def test_fused_kernels_load_from_the_disk_cache(cache_dir, monkeypatch):
     stats = m2._numba_template_stats
     assert len(m2._fused) == stats["jitted"] and stats["cached"] == stats["jitted"]
     assert list((cache_dir / "fused").glob("fz_*.py"))
+
+
+def _kernel_file(m, tid):
+    import sys
+    return sys.modules[m._fused[tid][0].py_func.__module__].__file__
+
+
+def test_fused_kernels_are_cached_per_template_across_models(cache_dir, monkeypatch):
+    """One kernel file per template, named by its text alone: a different
+    model (the valve removed, so the templates are numbered differently)
+    reuses the files of the templates it shares and adds only new ones."""
+    m1, _ = _fill_model(monkeypatch, True)
+    files1 = {_kernel_file(m1, tid): tid for tid in m1._fused}
+    assert len(files1) <= len(m1._fused)          # identical templates share a file
+    before = set((cache_dir / "fused").glob("fz_*.py"))
+
+    def no_valve(spec):
+        del spec["components"]["valve_5"], spec["components"]["smoothramp_3"]
+        spec["connections"] = [c for c in spec["connections"]
+                               if "valve_5" not in c["from"] + c["to"]]
+        spec["connections"].append({"from": "pressuresource_6.outlet", "to": "pipe_1.inlet"})
+
+    m2, _ = _fill_model(monkeypatch, True, edit=no_valve)
+    shared = {tid: _kernel_file(m2, tid) for tid in m2._fused
+              if _kernel_file(m2, tid) in files1}
+    assert shared, "no template shared with the first model"
+    assert any(files1[f] != tid for tid, f in shared.items()), "template ids did not move"
+    new = set((cache_dir / "fused").glob("fz_*.py")) - before
+    assert {str(f) for f in new}.isdisjoint(shared.values())
+    assert len(new) == len({_kernel_file(m2, tid) for tid in m2._fused} - set(files1))
+    assert m2._numba_template_stats["cached"] >= len(shared)
 
 
 def test_fused_probe_records_the_numpy_probe_box(cache_dir, monkeypatch):

@@ -26,8 +26,9 @@ the results land in place.  Two more savings come with it:
 The kernels evaluate the identical floating-point expressions in the
 identical order, so the residual and Jacobian values are bit-identical to
 the array templates (`tests/test_fused.py`).  All fused kernels of a model
-are written to ONE generated module in ``<lambda cache>/fused/`` (named by
-the hash of its text and of this file), compiled with numba's disk cache.
+are written to ``<lambda cache>/fused/``, one generated module per template
+(named by the hash of its text and of this file, so models sharing a
+template share its compiled code), compiled with numba's disk cache.
 
 *Power rewrite* (``HYDROGEN_FUSED_POW``, default on): ``b ** -1``, ``-2``,
 ``+-0.5``, ``-1.5``, ``-2.5`` become division / ``sqrt`` helpers (a ``pow``
@@ -600,29 +601,18 @@ def _free_name_line(name):
     raise _Unsupported(f"free name {name!r}")
 
 
-def build_module(parts, cache_dir):
-    """Write the generated kernels ``parts`` (``{tid: (full, res, probe,
-    free)}``) as one module under ``<cache_dir>/fused/`` and import it.
-    Returns the module (kernels as attributes ``fused_full_<tid>``,
-    ``fused_res_<tid>``, ``fused_probe_<tid>``)
-    or None when nothing could be written."""
-    free = set()
-    for *_srcs, names in parts.values():
-        free |= names
-    head = ["import math", "import numpy", "from numba import njit",
-            "from hydrogen.fused import _where, _tab_point, _tab_value, "
-            "_tab_point_call, _tab_value_call, " + ", ".join(_POW_FORMS.values())]
-    head += sorted(line for line in map(_free_name_line, free) if line)
-    text = "\n".join(head) + "\n\n\n" + "\n\n".join(
-        part for tid in sorted(parts) for part in parts[tid][:-1])
+def _import_kernel_file(text, folder):
+    """Write ``text`` as ``<folder>/fz_<hash>.py`` (once: numba's cache keys
+    on the file's mtime) and import it; the hash covers the text, this file
+    and the numba version, so a change to any of them compiles anew."""
     import numba
-    with open(__file__) as fh:
-        me = fh.read()
-    digest = hashlib.sha1((text + me + numba.__version__).encode()).hexdigest()[:20]
-    folder = os.path.join(str(cache_dir), "fused")
+    global _ME_DIGEST
+    if _ME_DIGEST is None:
+        with open(__file__) as fh:
+            _ME_DIGEST = hashlib.sha1((fh.read() + numba.__version__).encode()).hexdigest()
+    digest = hashlib.sha1((text + _ME_DIGEST).encode()).hexdigest()[:20]
     path = os.path.join(folder, f"fz_{digest}.py")
-    os.makedirs(folder, exist_ok=True)
-    if not os.path.exists(path):                  # never rewrite: numba keys on mtime
+    if not os.path.exists(path):
         tmp = f"{path}.tmp{os.getpid()}"
         with open(tmp, "w") as fh:
             fh.write(text)
@@ -639,6 +629,39 @@ def build_module(parts, cache_dir):
             sys.modules.pop(modname, None)
             raise
     return mod
+
+
+_ME_DIGEST = None
+
+
+def build_module(parts, cache_dir):
+    """Write the generated kernels ``parts`` (``{tid: (full, res, probe,
+    free)}``) under ``<cache_dir>/fused/`` and import them.  Returns a
+    namespace with the kernels as attributes ``fused_full_<tid>``,
+    ``fused_res_<tid>``, ``fused_probe_<tid>``.
+
+    One file per template, its kernels named without the template id, so
+    the file -- and numba's compiled code next to it -- depends on the
+    template alone: another model with the same template (the same
+    component, any size, any parameter values) loads it from the cache and
+    only new templates compile."""
+    import types
+    folder = os.path.join(str(cache_dir), "fused")
+    os.makedirs(folder, exist_ok=True)
+    ns = types.SimpleNamespace()
+    for tid in sorted(parts):
+        *srcs, free = parts[tid]
+        head = ["import math", "import numpy", "from numba import njit",
+                "from hydrogen.fused import _where, _tab_point, _tab_value, "
+                "_tab_point_call, _tab_value_call, " + ", ".join(_POW_FORMS.values())]
+        head += sorted(line for line in map(_free_name_line, free) if line)
+        body = "\n\n".join(
+            src.replace(f"def fused_{kind}_{tid}(", f"def fused_{kind}(", 1)
+            for kind, src in zip(("full", "res", "probe"), srcs))
+        mod = _import_kernel_file("\n".join(head) + "\n\n\n" + body, folder)
+        for kind in ("full", "res", "probe"):
+            setattr(ns, f"fused_{kind}_{tid}", getattr(mod, f"fused_{kind}"))
+    return ns
 
 
 def jac_map(n_out, n_inst, jout, jcol, jg):
