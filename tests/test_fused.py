@@ -104,6 +104,28 @@ def test_generator_groups_table_points_and_drops_jacobian_code():
                              set())
 
 
+def test_generator_rewrites_simple_powers(monkeypatch):
+    """``name ** -1.5`` -> the numpy-error-model helper (inf at 0, like
+    pow); other exponents and non-name bases stay; HYDROGEN_FUSED_POW=0
+    keeps every pow."""
+    src = ("def f(_jac_ph_0, _jac_ph_1):\n"
+           "    x0 = _jac_ph_0 + _jac_ph_1\n"
+           "    x1 = x0 ** (-1.5) + x0 ** 0.9 + x0 ** (-1) + (2*x0) ** 0.5\n"
+           "    return (x1, x0)\n")
+    _full, res, _probe, _free = fused.kernel_sources(2, src, set())
+    assert "_pw_m15(x0)" in res and "_pw_m1(x0)" in res
+    assert "x0 ** 0.9" in res and "(2 * x0) ** 0.5" in res
+    monkeypatch.setenv("HYDROGEN_FUSED_POW", "0")
+    _full, res0, _probe, _free = fused.kernel_sources(2, src, set())
+    assert "_pw_" not in res0 and "x0 ** (-1.5)" in res0
+    h = fused.helpers()
+    assert h["_pw_m15"](0.0) == np.inf and h["_pw_m1"](0.0) == np.inf
+    for b in (0.37, 2.0, 1e5):
+        for name, e in (("_pw_m1", -1.0), ("_pw_m2", -2.0), ("_pw_h", 0.5),
+                        ("_pw_mh", -0.5), ("_pw_m15", -1.5), ("_pw_m25", -2.5)):
+            np.testing.assert_allclose(h[name](b), b ** e, rtol=4e-16, err_msg=name)
+
+
 def _fill_model(monkeypatch, on):
     """The UI fill system in CO2 on a table that must grow during the run."""
     monkeypatch.setenv("HYDROGEN_FUSED", "1" if on else "0")
@@ -146,6 +168,7 @@ def _run(m, so, stop=2.0):
 
 
 def test_fused_model_is_bit_identical_to_array_templates(cache_dir, monkeypatch):
+    monkeypatch.setenv("HYDROGEN_FUSED_POW", "0")      # rounding-level rewrite off
     m_f, so = _fill_model(monkeypatch, True)
     assert m_f._fused and set(m_f._fused) == set(m_f._numba_export)
     assert not m_f._fused_refused

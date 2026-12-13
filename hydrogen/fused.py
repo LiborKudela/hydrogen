@@ -29,6 +29,12 @@ the array templates (`tests/test_fused.py`).  All fused kernels of a model
 are written to ONE generated module in ``<lambda cache>/fused/`` (named by
 the hash of its text and of this file), compiled with numba's disk cache.
 
+*Power rewrite* (``HYDROGEN_FUSED_POW``, default on): ``b ** -1``, ``-2``,
+``+-0.5``, ``-1.5``, ``-2.5`` become division / ``sqrt`` helpers (a ``pow``
+costs ~18 ns, these ~3 ns; compiled with numpy's error model, so ``b = 0``
+gives inf as ``pow`` does).  Changes results by rounding only, so with it
+on the kernels no longer match the array templates bit for bit.
+
 ``HYDROGEN_FUSED=0`` keeps the array templates.
 """
 from __future__ import annotations
@@ -241,11 +247,14 @@ def helpers():
             "_tab_point": _TAB_POINT,
             "_tab_value": njit(cache=True, nogil=True, inline="always")(_tab_value_py),
         }
+        for name in _POW_FORMS.values():
+            _HELPERS[name] = njit(cache=True, nogil=True, error_model="numpy")(
+                globals()[name + "_py"])
     return _HELPERS
 
 
 def __getattr__(name):            # `from hydrogen.fused import _where, _tab_point`
-    if name in ("_where", "_tab_point", "_tab_value"):
+    if name in ("_where", "_tab_point", "_tab_value") or name in _POW_FORMS.values():
         return helpers()[name]
     raise AttributeError(name)
 
@@ -256,6 +265,65 @@ def __getattr__(name):            # `from hydrogen.fused import _where, _tab_poi
 def _loads(node):
     return {n.id for n in ast.walk(node)
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+
+
+def pow_rewrite_enabled() -> bool:
+    return os.environ.get("HYDROGEN_FUSED_POW", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+# b ** e -> division / sqrt helpers (numpy error model: b = 0 gives inf,
+# as pow does, not ZeroDivisionError; numba inlines them)
+def _pw_m1_py(b):
+    return 1.0 / b
+
+
+def _pw_m2_py(b):
+    return 1.0 / (b * b)
+
+
+def _pw_h_py(b):
+    return math.sqrt(b)
+
+
+def _pw_mh_py(b):
+    return 1.0 / math.sqrt(b)
+
+
+def _pw_m15_py(b):
+    return 1.0 / (b * math.sqrt(b))
+
+
+def _pw_m25_py(b):
+    return 1.0 / (b * b * math.sqrt(b))
+
+
+_POW_FORMS = {-1.0: "_pw_m1", -2.0: "_pw_m2", 0.5: "_pw_h", -0.5: "_pw_mh",
+              -1.5: "_pw_m15", -2.5: "_pw_m25"}
+
+
+class _PowRewrite(ast.NodeTransformer):
+    """``name ** c`` with ``c`` in `_POW_FORMS` -> the helper call."""
+
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        if not (isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Name)):
+            return node
+        e = node.right
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub) \
+                and isinstance(e.operand, ast.Constant):
+            val = e.operand.value
+            val = -val if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+        elif isinstance(e, ast.Constant):
+            val = e.value
+        else:
+            return node
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            return node
+        form = _POW_FORMS.get(float(val))
+        if form is None:
+            return node
+        return ast.Call(ast.Name(form, ast.Load()), [node.left], [])
 
 
 class _Unsupported(ValueError):
@@ -417,18 +485,19 @@ def _kernel(name, src, call_names, mode):
             c.args[:2] = [_Group(at).visit(arg) for arg in c.args[:2]]
             _box_lines(at, c, ast.unparse(ast.Tuple(c.args[:6], ast.Load())))
 
+    powr = _PowRewrite().visit if pow_rewrite_enabled() else (lambda n: n)
     out_stmts = []
     for i, a in enumerate(assigns):
         if a is None:
             _probe_calls(i, probe_only[i].value)
             out_stmts.append(None)
         else:
-            out_stmts.append(_Group(i).visit(a))
+            out_stmts.append(powr(_Group(i).visit(a)))
     if mode == "probe":
         _probe_calls(len(assigns), outs[0])
         outs = []
     else:
-        outs = [_Group(len(assigns)).visit(o) for o in outs]
+        outs = [powr(_Group(len(assigns)).visit(o)) for o in outs]
 
     # a lookup whose derivatives nothing reads computes the value only
     import re
@@ -502,7 +571,8 @@ def build_module(parts, cache_dir):
     for *_srcs, names in parts.values():
         free |= names
     head = ["import math", "import numpy", "from numba import njit",
-            "from hydrogen.fused import _where, _tab_point, _tab_value"]
+            "from hydrogen.fused import _where, _tab_point, _tab_value, "
+            + ", ".join(_POW_FORMS.values())]
     head += sorted(line for line in map(_free_name_line, free) if line)
     text = "\n".join(head) + "\n\n\n" + "\n\n".join(
         part for tid in sorted(parts) for part in parts[tid][:-1])
