@@ -3812,7 +3812,13 @@ class PressureSource(Model):
     locally; the boundary plane satisfies only:
 
         s(p_out, h_out) = s_total                         (isentropic acceleration)
-        h_total         = h_out + (m_dot_out / (rho * A))**2 / 2   (steady energy balance)
+        h_total         = h_out + w*|w|/2,  w = -m_dot_out / (rho * A)   (steady energy balance)
+
+    The dynamic head is signed (``|w|`` smoothed over 1 cm/s), so the balance
+    has one root for every port state: inflow below the source pressure and a
+    Bernoulli backflow above it.  (With ``w**2/2`` the reversed flow was a
+    second root, and at rest -- a closed downstream valve -- the two met with
+    a singular Jacobian.)
 
     The only boundary *parameters* are the reservoir state `(p_source, T_source)`;
     the stagnation enthalpy / entropy are not free inputs but *computed* from them
@@ -3849,6 +3855,9 @@ class PressureSource(Model):
         p_out, h_out, m_dot_out    - drives the downstream component
         p_set (signal, if `p_control`) - commanded supply pressure [Pa]
     """
+
+    #: Velocity scale [m/s] smoothing |w| in the signed dynamic head.
+    _W_EPS = 1e-2
 
     #: P&ID-style SVG symbol for the UI canvas (file in
     #: ``hydrogen/components/icons/``; surfaced via the catalog as ``"icon"``).
@@ -3924,7 +3933,18 @@ class PressureSource(Model):
         # sum to zero.
         eq_w = self['m_dot_out'].symbol + rho_out * self['w_out'].symbol * self['A'].symbol
         eq_isentropic = s_total - s_out
-        eq_energy = h_total - (self['h_out'].symbol + self['w_out'].symbol ** 2 / 2)
+        # Signed dynamic head w*|w|/2 (|w| smoothed by `_W_EPS`): with w**2/2
+        # the balance had a mirror root (-w: the same speed back into the
+        # reservoir) meeting the forward one at w = 0, where the Jacobian was
+        # singular -- a closed downstream valve settles exactly there, and a
+        # Newton start just past w = 0 converged onto the reversed flow.  The
+        # signed head is monotone in w (one root, slope _W_EPS/2 at rest) and
+        # equal to w**2/2 + O(_W_EPS**2) in forward flow; a port pressure
+        # above the source now gives a (Bernoulli) backflow instead of no
+        # solution.
+        w = self['w_out'].symbol
+        eq_energy = h_total - (self['h_out'].symbol
+                               + w * sp.sqrt(w ** 2 + self._W_EPS ** 2) / 2)
         # Stagnation state is fixed by the reservoir (p_source, T_source), so the
         # caller only sets pressure/temperature; h_total / s_total follow.
         eq_h_total = h_total - self.medium.h_pT(p_src, T_src)

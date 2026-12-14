@@ -6055,6 +6055,8 @@ class Model:
     #: iterate is as converged as double precision allows.
     _FLOOR_THETA = 0.5
     _FLOOR_RMS = 0.1
+    #: Newton start predictor while `iter_run` steps (`_StatePredictor`).
+    _predictor = None
 
     def _jac_step_h(self):
         """Effective implicit step ``a*dt`` the Jacobian's derivative rows
@@ -6185,6 +6187,36 @@ class Model:
                      raise_on_no_convergence=False, line_search=False,
                      ls_beta=0.5, ls_c=1e-4, ls_max_backtracks=30,
                      ls_grow=np.inf, error_estimate=True):
+        """Damped Newton solve (see `_newton`), started from the time
+        predictor's guess while :meth:`iter_run` steps (`_StatePredictor`).
+        A predicted start that fails to converge is retried once from the
+        plain start (the previous values), so the predictor never turns a
+        converging step into a rejected one."""
+        kw = dict(tol=tol, max_iter=max_iter, relaxation=relaxation,
+                  line_search=line_search, ls_beta=ls_beta, ls_c=ls_c,
+                  ls_max_backtracks=ls_max_backtracks, ls_grow=ls_grow,
+                  error_estimate=error_estimate)
+        pred = self._predictor
+        if pred is None:
+            return self._newton(raise_on_no_convergence=raise_on_no_convergence, **kw)
+        x_plain = pred.apply(self)
+        if x_plain is None:
+            out = self._newton(raise_on_no_convergence=raise_on_no_convergence, **kw)
+        else:
+            try:
+                out = self._newton(raise_on_no_convergence=True, **kw)
+            except NewtonConvergenceFailure:
+                pred.fallbacks += 1
+                self.values[:self.n_v] = x_plain
+                out = self._newton(raise_on_no_convergence=raise_on_no_convergence, **kw)
+        if self._last_solve_error_norm <= tol:
+            pred.record(self)
+        return out
+
+    def _newton(self, tol=1e-6, max_iter=100, relaxation=1.0,
+                raise_on_no_convergence=False, line_search=False,
+                ls_beta=0.5, ls_c=1e-4, ls_max_backtracks=30,
+                ls_grow=np.inf, error_estimate=True):
         """Damped Newton solve.
 
         Two step-length policies:
@@ -7456,6 +7488,25 @@ class Model:
                 boundaries = merged
         bptr = 0
 
+        order = predictor_order()
+        if order > 0 and getattr(self, "_ext_newton", None) is None:
+            self._predictor = _StatePredictor(order)
+            self._predictor.reset(self)
+        try:
+            yield from self._iter_steps(is_fixed, dt, stop_time, dt_max, dt_min,
+                                        grow, shrink, max_retries, relaxation,
+                                        tol, max_iter, line_search, strategy,
+                                        init_target, boundaries, bptr, guard)
+        finally:
+            pred = self.__dict__.pop("_predictor", None)
+            if pred is not None:
+                self.predictor_stats = {"order": pred.order, "applied": pred.applied,
+                                        "fallbacks": pred.fallbacks}
+
+    def _iter_steps(self, is_fixed, dt, stop_time, dt_max, dt_min, grow, shrink,
+                    max_retries, relaxation, tol, max_iter, line_search,
+                    strategy, init_target, boundaries, bptr, guard):
+        """The step loop of :meth:`iter_run`."""
         while True:
             ctrl = self._run_ctrl
             live_stop = ctrl.get("stop_time", stop_time)
@@ -7502,6 +7553,14 @@ class Model:
             # Extendable property tables grow to the accepted state (no-op
             # without them); the next step then evaluates inside the table.
             self._grow_media()
+            pred = self._predictor
+            if pred is not None:
+                pred.paused = False
+                t_new = self.get_t_value()
+                if any(abs(b - t_new) <= guard for b in boundaries[bptr:bptr + 1]):
+                    pred.reset(self)            # an event: no history across it
+                else:
+                    pred.prune(t_new)
             info = dict(info)
             info["dt"] = dt_used
             info["step_wall_time"] = step_wall_time
@@ -7789,6 +7848,152 @@ def _adaptive_scale(x_pre, x_new, atols):
     return np.maximum(np.maximum(np.abs(x_pre), np.abs(x_new)), atols)
 
 
+#: Default order of the Newton start predictor (`_StatePredictor`).
+_PREDICTOR_ORDER = 2
+
+
+def predictor_order():
+    """Order of the Newton start predictor (`HYDROGEN_PREDICTOR`, 0-2)."""
+    try:
+        return max(0, min(2, int(os.environ.get("HYDROGEN_PREDICTOR", _PREDICTOR_ORDER))))
+    except ValueError:
+        return _PREDICTOR_ORDER
+
+
+class _StatePredictor:
+    """Newton start values from the recently solved states.
+
+    Every converged solve while :meth:`Model.iter_run` steps records
+    ``(t, x)``; the next solve, at time `t`, starts from the Lagrange
+    polynomial of order `order` through the `order + 1` recorded points
+    nearest to `t` (instead of the previous values: order 0).  The points
+    cover every strategy's sub-solves alike -- TR-BDF2's two stages, a
+    Richardson full step and its halves (the second half starts from the full
+    step's result at the same time), rejected attempts' converged solves
+    (interpolated by the retry at a smaller step) -- so no strategy needs
+    code of its own.  Order 2 matches the order of the methods: the start is
+    then about one local error away from the solution.
+
+    The order drops where extrapolation is unreliable: a target further from
+    the points than `_REACH` times their spread uses one order less.  The
+    history restarts after an event boundary, a parameter change, a state the
+    points do not lead to (restarted run, `initialise`), and is pruned to the
+    accepted trajectory after every accepted step.  A prediction past a
+    variable's bound keeps the plain value there, and after a rejected attempt
+    the step's retries start from the plain values (`_predictor_off`).
+
+    The predicted start must not change WHICH solution Newton finds: a model
+    whose step equations have two nearby roots (e.g. a ``w**2`` balance whose
+    mirror root meets the physical one at rest) lands on the other one once
+    the extrapolation carries a state across the meeting point.  Such a
+    closure is a model defect (the `PressureSource` energy balance was one);
+    the plain start only hides it.
+    """
+
+    _REACH = 2.0
+    _KEEP = 6
+
+    def __init__(self, order):
+        self.order = int(order)
+        self.ts = []
+        self.xs = []
+        self.params = None
+        self.applied = 0
+        self.fallbacks = 0
+        self.paused = False                     # this step was rejected once
+
+    def reset(self, model=None):
+        self.ts, self.xs = [], []
+        if model is not None:
+            self.record(model)
+
+    def record(self, model):
+        t = float(model.get_t_value())
+        x = model.values[:model.n_v].copy()
+        self.params = model.get_param_values().copy()
+        for k, tk in enumerate(self.ts):
+            if abs(tk - t) <= 1e-12 * max(1.0, abs(t)):
+                self.ts[k], self.xs[k] = t, x
+                return
+        self.ts.append(t)
+        self.xs.append(x)
+        if len(self.ts) > 2 * self._KEEP:
+            self.prune(max(self.ts))
+
+    def prune(self, t_now):
+        """Keep the accepted trajectory: drop points past `t_now` (rejected
+        attempts) and all but the `_KEEP` most recent."""
+        eps = 1e-12 * max(1.0, abs(t_now))
+        pts = sorted((t, x) for t, x in zip(self.ts, self.xs) if t <= t_now + eps)
+        pts = pts[-self._KEEP:]
+        self.ts = [t for t, _ in pts]
+        self.xs = [x for _, x in pts]
+
+    def apply(self, model):
+        """Write the predicted start into `model`; return the plain start it
+        replaced, or None when the plain start stays (order 0, no usable
+        history)."""
+        if self.order <= 0 or self.paused or len(self.ts) < 2:
+            return None
+        x_plain = model.values[:model.n_v]
+        p = model.get_param_values()
+        if self.params is None or not np.array_equal(p, self.params):
+            self.reset()
+            return None
+        t = float(model.get_t_value())
+        # The plain start (a step's start state, or a stage's / half step's
+        # result) must be one of the points; otherwise the run was restarted
+        # or the state edited.
+        if not any(np.array_equal(x, x_plain) for x in reversed(self.xs)):
+            self.reset()
+            return None
+        near = sorted(range(len(self.ts)), key=lambda k: abs(self.ts[k] - t))
+        for order in range(min(self.order, len(self.ts) - 1), 0, -1):
+            nodes = [self.ts[k] for k in near[:order + 1]]
+            lo, hi = min(nodes), max(nodes)
+            reach = max(lo - t, t - hi, 0.0)
+            if hi > lo and reach <= self._REACH * (hi - lo):
+                break
+        else:
+            return None
+        w = np.ones(order + 1)
+        for a in range(order + 1):
+            for b in range(order + 1):
+                if a != b:
+                    w[a] *= (t - nodes[b]) / (nodes[a] - nodes[b])
+        x_plain = x_plain.copy()
+        guess = w[0] * self.xs[near[0]]
+        for a in range(1, order + 1):
+            guess += w[a] * self.xs[near[a]]
+        if not np.all(np.isfinite(guess)):
+            return None
+        x_new = model.values[:model.n_v]
+        x_new[:] = guess
+        # A prediction past a physical bound keeps the plain value there:
+        # Newton's bounded step only stops iterates moving towards a bound,
+        # it does not pull back one that starts beyond it.
+        b = getattr(model, "_var_bounds", None)
+        if b is not None:
+            ilo, lo, ihi, hi = b
+            bad = ilo[x_new[ilo] < lo]
+            x_new[bad] = x_plain[bad]
+            bad = ihi[x_new[ihi] > hi]
+            x_new[bad] = x_plain[bad]
+        self.applied += 1
+        return x_plain
+
+
+def _predictor_off(model):
+    """A rejected attempt: the step's retries start Newton from the plain
+    values, as without the predictor.  At tiny steps the embedded error
+    estimate can sit on the noise of Newton's remaining error (a predicted
+    start converges to just under `tol`, the plain start usually well below),
+    and the predictor must never turn that into a run of rejections."""
+    pred = getattr(model, "_predictor", None)
+    if pred is not None:
+        pred.paused = True
+
+
 def _try_step(model, dt, snap, relaxation, tol, max_iter, line_search=False):
     """Restore `snap`, attempt a single solve at `dt`, return `(succeeded, dt)`.
 
@@ -7824,6 +8029,7 @@ def _strategy_derivative_limit(model, *, dt_target, dt_min, dt_max, grow, shrink
         ok = _try_step(model, dt, snap, relaxation, tol, max_iter, line_search)
         if not ok:
             rejections += 1
+            _predictor_off(model)
             dt = max(dt_min, dt * shrink)
             if dt <= dt_min:
                 raise RuntimeError(
@@ -7846,6 +8052,7 @@ def _strategy_derivative_limit(model, *, dt_target, dt_min, dt_max, grow, shrink
                         "metric": metric,
                         "n_iters": model._last_solve_iters}
         rejections += 1
+        _predictor_off(model)
         dt = max(dt_min, dt * shrink)
         if dt <= dt_min:
             raise RuntimeError(
@@ -7890,6 +8097,7 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
         ok = _try_step(model, dt, snap, relaxation, tol, max_iter, line_search)
         if not ok:
             rejections += 1
+            _predictor_off(model)
             dt = max(dt_min, dt * shrink)
             if dt <= dt_min:
                 raise RuntimeError(
@@ -7912,6 +8120,7 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
                         "rejections": rejections, "metric": metric,
                         "n_iters": model._last_solve_iters}
         rejections += 1
+        _predictor_off(model)
         dt = max(dt_min, dt * shrink)
         if dt <= dt_min:
             raise RuntimeError(
@@ -7948,6 +8157,7 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
         ok_full = _try_step(model, dt, snap, relaxation, tol, max_iter, line_search)
         if not ok_full:
             rejections += 1
+            _predictor_off(model)
             dt = max(dt_min, dt * shrink)
             if dt <= dt_min:
                 raise RuntimeError(
@@ -7962,6 +8172,7 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
         ok1 = _try_step(model, dt / 2, snap, relaxation, tol, max_iter, line_search)
         if not ok1:
             rejections += 1
+            _predictor_off(model)
             dt = max(dt_min, dt * shrink)
             continue
         # Manually advance prev_values to current values for the second half.
@@ -7980,6 +8191,7 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
             pass
         if not ok2:
             rejections += 1
+            _predictor_off(model)
             dt = max(dt_min, dt * shrink)
             continue
         x_half_half = model.get_vars_values().copy()
@@ -8002,6 +8214,7 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
             return dt, {"strategy": "richardson", "rejections": rejections,
                         "metric": err, "n_iters": model._last_solve_iters}
         rejections += 1
+        _predictor_off(model)
         dt = max(dt_min, dt_next)              # use the controller's hint
         if dt <= dt_min:
             raise RuntimeError(
@@ -8053,6 +8266,7 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
                     relaxation, tol, max_iter, line_search)
             except NewtonConvergenceFailure:
                 rejections += 1
+                _predictor_off(model)
                 dt = max(dt_min, dt * shrink)
                 if dt <= dt_min:
                     raise RuntimeError(
@@ -8080,6 +8294,7 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
                 return dt, {"strategy": "tr_bdf2", "rejections": rejections,
                             "metric": err, "n_iters": model._last_solve_iters}
             rejections += 1
+            _predictor_off(model)
             dt = max(dt_min, dt_next)           # use the controller's hint
             if dt <= dt_min:
                 raise RuntimeError(

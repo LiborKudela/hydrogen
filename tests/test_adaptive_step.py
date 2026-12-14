@@ -435,18 +435,23 @@ def test_run_fixed_steps_counts_and_advances():
     assert abs(summary["t_end"] - 0.2) < 1e-12
 
 
-def test_run_fixed_matches_manual_loop():
-    """The fixed path must reproduce a hand-rolled solve_dae_step loop exactly."""
-    m_run = _build_test_model()
+def test_run_fixed_matches_manual_loop(monkeypatch):
+    """The fixed path reproduces a hand-rolled solve_dae_step loop: exactly
+    without the Newton start predictor, to Newton's tolerance with it."""
     m_manual = _build_test_model()
-    m_run.run(strategy="fixed", dt=0.03, steps=7)
     for _ in range(7):
         m_manual.solve_dae_step(0.03)
         m_manual.next_step()
-    np.testing.assert_array_equal(
-        np.asarray(m_run.record["state"]),
-        np.asarray(m_manual.record["state"]),
-    )
+    manual = np.asarray(m_manual.record["state"])
+    monkeypatch.setenv("HYDROGEN_PREDICTOR", "0")
+    m_run = _build_test_model()
+    m_run.run(strategy="fixed", dt=0.03, steps=7)
+    np.testing.assert_array_equal(np.asarray(m_run.record["state"]), manual)
+    monkeypatch.delenv("HYDROGEN_PREDICTOR")
+    m_pred = _build_test_model()
+    m_pred.run(strategy="fixed", dt=0.03, steps=7)
+    np.testing.assert_allclose(np.asarray(m_pred.record["state"]), manual,
+                               rtol=1e-6, atol=1e-9)
 
 
 def test_run_requires_a_stop_condition():
@@ -485,3 +490,92 @@ def test_run_resumes_from_current_time():
     assert abs(t_mid - 0.5) < 1e-12
     assert abs(summary["t_end"] - 1.0) < 1e-12
     assert summary["t_start"] == pytest.approx(t_mid)
+
+
+class _FakeModel:
+    """Just what `_StatePredictor` reads: values, n_v, time, parameters."""
+
+    def __init__(self, n_v=2):
+        self.n_v = n_v
+        self.values = np.zeros(2 * n_v)
+        self.t = 0.0
+        self.p = np.array([1.0])
+
+    def get_t_value(self):
+        return self.t
+
+    def get_param_values(self):
+        return self.p
+
+
+def _feed(pred, m, f, times):
+    for t in times:
+        m.t = t
+        m.values[:m.n_v] = f(t)
+        pred.record(m)
+
+
+def test_predictor_extrapolates_a_quadratic_exactly():
+    from hydrogen.model import _StatePredictor
+    f = lambda t: np.array([1.0 + 2.0 * t - 3.0 * t * t, 5.0 - t])
+    m = _FakeModel()
+    pred = _StatePredictor(2)
+    _feed(pred, m, f, [0.0, 0.3, 0.5])            # nonuniform nodes
+    m.t = 0.8                                     # the plain start is x(0.5)
+    plain = pred.apply(m)
+    np.testing.assert_array_equal(plain, f(0.5))
+    np.testing.assert_allclose(m.values[:2], f(0.8), rtol=1e-12)
+    # order 1 is exact for lines only
+    pred1 = _StatePredictor(1)
+    _feed(pred1, m, f, [0.0, 0.3, 0.5])
+    m.t = 0.8
+    pred1.apply(m)
+    assert not np.allclose(m.values[:1], f(0.8)[:1])
+    np.testing.assert_allclose(m.values[1:2], f(0.8)[1:2], rtol=1e-12)
+
+
+def test_predictor_steps_back_from_far_extrapolation_and_restarts():
+    from hydrogen.model import _StatePredictor
+    f = lambda t: np.array([t * t, 1.0])
+    m = _FakeModel()
+    pred = _StatePredictor(2)
+    _feed(pred, m, f, [0.0, 0.1, 0.2])
+    m.t = 10.0                                    # 49 spreads away: no guess
+    assert pred.apply(m) is None
+    np.testing.assert_array_equal(m.values[:2], f(0.2))
+    m.t = 0.3
+    m.p = np.array([2.0])                         # a parameter changed
+    assert pred.apply(m) is None and pred.ts == []
+    _feed(pred, m, f, [0.0, 0.1, 0.2])
+    m.values[0] += 1.0                            # the state was edited
+    m.t = 0.3
+    assert pred.apply(m) is None and pred.ts == []
+
+
+@pytest.mark.parametrize("strategy", ["richardson", "tr_bdf2", "predictor_corrector"])
+def test_predictor_keeps_results_and_saves_iterations(monkeypatch, strategy):
+    import hydrogen.model as M
+    iters = []
+    orig = M.Model._newton
+
+    def spy(self, *a, **k):
+        out = orig(self, *a, **k)
+        iters[-1] += self._last_solve_iters
+        return out
+
+    monkeypatch.setattr(M.Model, "_newton", spy)
+    states = {}
+    for order in ("0", "2"):
+        monkeypatch.setenv("HYDROGEN_PREDICTOR", order)
+        iters.append(0)
+        m = _build_test_model()
+        m.run(strategy=strategy, stop_time=1.0, dt_start=0.02)
+        states[order] = np.asarray(m.record["state"])[-1]
+        if order == "2":
+            assert m.predictor_stats["applied"] > 0
+            assert m.predictor_stats["fallbacks"] == 0
+    np.testing.assert_allclose(states["2"], states["0"], rtol=1e-3, atol=1e-6)
+    if strategy == "predictor_corrector":         # no saving on this model
+        assert iters[1] <= iters[0]
+    else:
+        assert iters[1] < iters[0]
