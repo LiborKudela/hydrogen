@@ -7,7 +7,7 @@ might affect the worked tutorials:
 
     pytest -m tutorials                 # all tutorials
     pytest -m tutorials -k flat_wall    # one tutorial
-    pytest -m tutorials -s              # stream each script's stdout
+    pytest -m tutorials --stream        # stream each script's output
 
 Each tutorial is executed in its own subprocess (exactly how a user runs
 `python tutorials/foo.py`), so module-level state in one tutorial can't leak
@@ -53,9 +53,9 @@ _TIMEOUT_S = 900
     "script", [pytest.param(n, marks=pytest.mark.tutorials, id=n)
                for n in TUTORIAL_SCRIPTS]
 )
-def test_tutorial_runs(script, tmp_path, capsys):
+def test_tutorial_runs(script, tmp_path, capsys, request):
     """Run `tutorials/<script>` to completion with a zero exit code (streamed
-    live with HYDROGEN_LIVE=1)."""
+    live with pytest --stream)."""
     env = dict(os.environ)
     env["HYDROGEN_LOCAL_RESULTS"] = str(tmp_path)
     # Unbuffered so partial output is captured if the script times out.
@@ -64,7 +64,8 @@ def test_tutorial_runs(script, tmp_path, capsys):
     code, out, timed_out = run_script(
         [sys.executable, str(_TUTORIALS_DIR / script)],
         cwd=str(_PROJECT_ROOT), env=env, timeout=_TIMEOUT_S,
-        label=f"tutorials/{script}", capsys=capsys)
+        label=f"tutorials/{script}", capsys=capsys,
+        stream=request.config.getoption("stream"))
 
     if timed_out or code != 0:
         tail = "\n".join(out.splitlines()[-40:])

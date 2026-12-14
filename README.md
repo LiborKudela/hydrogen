@@ -405,22 +405,12 @@ under the git-ignored `local_results/tutorials/`, overridable via
 
 ## Benchmarks
 
-Scaling / simulation-speed / analytical-correctness harnesses in `benchmarks/`
-(less polished than tutorials; artifacts under `local_results/benchmarks/`). The
-analytical ones also assert correctness against closed-form solutions, so they
-double as regression checks. Run with `python benchmarks/<script>.py`:
-
-| Script | What it measures |
-|---|---|
-| `analytical_integrator.py` | Integrator accuracy vs closed form (Crank-Nicolson order check) |
-| `scaling_segmented_pipe.py` | `SegmentedChannel` scaling + straight-vs-segmented engine match |
-| `bench_adaptive.py` | Adaptive vs fixed-step time stepping |
-| `bench_blt.py` | Solve time with vs without BLT |
-| `bench_pipe_tree.py` | Pipe-tree instantiate/solve scaling + correctness fingerprint |
-| `bench_segmented.py` | `SegmentedChannel` vs `StraightPipe` (speed + match) |
-| `bench_feos_vs_coolprop.py` | CoolProp vs feos medium A/B |
-| `bench_line_search.py` | Damped Newton vs backtracking line search |
-| `fem_scaling.py` | FEM block + air pipes: build / instantiate / step vs couplings, mesh size and MPI ranks |
+Scaling / simulation-speed / correctness harnesses in `benchmarks/` (artifacts
+under `local_results/benchmarks/`). The analytical and validation ones also
+assert correctness against closed-form solutions or measured data, so they
+double as regression checks. The list of scripts, how to run them and how to
+compare runs (`benchmarks/compare.py`) are in
+[tests/README.md](tests/README.md#7-benchmarks).
 
 **Measure like a user, profile separately.** `bench_pipe_tree.py` and
 `fem_scaling.py sweep` use `benchmarks/_bench.py`: every configuration runs in
@@ -460,39 +450,18 @@ reference (parameters, flags, domains).
 
 ## Tests
 
+How to run the tests and benchmarks -- setup, live and parallel runs, the
+watchdog for stuck tests, the solver zoo, comparing benchmark runs -- is in
+**[tests/README.md](tests/README.md)**. In short:
+
 ```bash
-pytest                                  # full suite (tutorial + benchmark scripts deselected)
-pytest -m tutorials                     # also run the end-to-end tutorial scripts
-pytest -m benchmarks                    # run the scaling / analytical benchmark scripts
-pytest -v tests/test_integration.py     # CN integrator vs analytical solutions
-pytest -n 4 --dist loadfile             # core suite in 4 processes (pixi run test-par)
-HYDROGEN_LIVE=1 pytest tests            # one coloured line per test: [ %] n/total name STATUS time
-pytest -m zoo                           # stiff test-set problems, full intervals
-python -m benchmarks.solver_zoo --tier full --jobs 7   # same, in parallel processes
-bash benchmarks/zoo/cluster.sh full 30  # same, on the benchmark box (max 30 processes)
+pixi run test-live        # core suite, 4 processes, one coloured line per test
+pixi run test-tutorials   # tutorial scripts, one line each
+pixi run test-bench       # benchmark scripts (add --stream to see their output)
+pixi run test-zoo         # stiff test set, full intervals
 ```
 
-The default `pytest` runs the **solver zoo** quick tier (`tests/test_zoo.py`,
-~10 s): seven stiff ODE / DAE problems from the Bari IVP test set (Robertson,
-HIRES, Pollution, Oregonator, Van der Pol, Akzo Nobel, transistor amplifier)
-over short horizons. Every run there goes through `hydrogen.guard`, which stops
-a simulation at the first sign of trouble -- wall time, Newton at its iteration
-cap, too many Newton iterations per step or in total, rejection streaks, a
-collapsing step size, non-finite values -- and says which limit tripped where,
-instead of letting a test hang. Every test also runs under a watchdog
-(`tests/conftest.py`): past 120 s (`@pytest.mark.timeout(s)` to change, 1500 s
-for tutorials / benchmarks, `HYDROGEN_TEST_TIMEOUT=0` to switch off) it fails
-on its own and the suite carries on; a hang in native code is ended 30 s later
-with every thread's stack printed. With `HYDROGEN_LIVE=1` a test that passed
-last run and fails now shows as REGRESSION (last results in
-`local_results/tests/last_status.json`). Use the guard in your own scripts:
-
-```python
-from hydrogen.guard import Limits, guarded_setup, guarded_run
-lim = Limits(wall_s=30, max_newton_iters=20000)
-guarded_setup(model, lim)                  # instantiate + initialise, time-limited
-res = guarded_run(model, lim, stop_time=10.0, strategy="tr_bdf2")
-```
+(`pixi` not found? It is at `~/.pixi/bin/pixi`; see the setup section there.)
 
 ## Performance & tuning
 

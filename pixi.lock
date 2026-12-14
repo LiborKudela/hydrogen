@@ -5720,6 +5720,7 @@ packages:
   - plotly
   - pyside6>=6.5
   - pytest>=7 ; extra == 'dev'
+  - pytest-xdist>=3.9 ; extra == 'dev'
   - matplotlib>=3.7 ; extra == 'examples'
   - mpi4py>=3.1 ; extra == 'mpi'
   - feos>=0.9 ; extra == 'feos'

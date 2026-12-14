@@ -60,9 +60,9 @@ _TIMEOUT_S = 1200
                             id=n)
                for n in BENCHMARK_SCRIPTS]
 )
-def test_benchmark_runs(script, tmp_path, capsys):
+def test_benchmark_runs(script, tmp_path, capsys, request):
     """Run `benchmarks/<script>` to completion with a zero exit code (streamed
-    live with HYDROGEN_LIVE=1)."""
+    live with pytest --stream)."""
     env = dict(os.environ)
     env["HYDROGEN_LOCAL_RESULTS"] = str(tmp_path)
     env["PYTHONUNBUFFERED"] = "1"
@@ -76,7 +76,7 @@ def test_benchmark_runs(script, tmp_path, capsys):
     code, out, timed_out = run_script(
         cmd, cwd=str(_PROJECT_ROOT), env=env, timeout=_TIMEOUT_S,
         label=f"benchmarks/{script} {' '.join(_SCRIPT_ARGS.get(script, []))}",
-        capsys=capsys)
+        capsys=capsys, stream=request.config.getoption("stream"))
 
     if timed_out or code != 0:
         tail = "\n".join(out.splitlines()[-40:])

@@ -46,6 +46,14 @@ coolprop = "==8.1.0"
 hydrogen = { path = ".", editable = true }
 
 [tasks]
-test = "pytest"
-test-par = "pytest -n 4 --dist loadfile"   # parallel: one worker per file group
-test-fem = "pytest tests/fem"
+# All run pytest with this environment's Python (`python -m pytest`); extra
+# arguments are appended, e.g. `pixi run test-live -k zoo`.
+test = "python -m pytest"
+test-par = "python -m pytest -n 4 --dist loadfile --max-worker-restart 2"   # parallel: one worker per file group
+# one coloured line per test: [ %] n/total name STATUS time
+test-live = { cmd = "python -m pytest --live -n 4 --dist loadfile --max-worker-restart 2", env = { PYTHONUNBUFFERED = "1" } }
+# serial (benchmarks measure speed); add --stream to see each script's output
+test-tutorials = { cmd = "python -m pytest --live -m tutorials", env = { PYTHONUNBUFFERED = "1" } }
+test-bench = { cmd = "python -m pytest --live -m benchmarks", env = { PYTHONUNBUFFERED = "1" } }
+test-zoo = "python -m benchmarks.solver_zoo --tier full --jobs 7"   # stiff test set, full intervals
+test-fem = "python -m pytest tests/fem"

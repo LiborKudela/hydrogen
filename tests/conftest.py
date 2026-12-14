@@ -21,6 +21,10 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+# Qt widgets in tests never need a screen; without this a test that creates a
+# QApplication aborts the whole process where there is no display (ssh, CI).
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 
 @pytest.fixture
 def local_results_path():
@@ -114,10 +118,12 @@ def pytest_runtest_protocol(item, nextitem):
 
 
 # --------------------------------------------------------------------------- #
-#  Live report: one coloured line per test (HYDROGEN_LIVE=1)
+#  Live report: one coloured line per test (pytest --live)
 # --------------------------------------------------------------------------- #
 #
-#     HYDROGEN_LIVE=1 pytest tests
+#     pytest --live            one coloured line per test
+#     pytest --live --stream   ... plus each tutorial / benchmark script's
+#                              own output as it runs (tests/_script_runner.py)
 #
 #     [ 12%]   75/623  tests/test_model.py::test_x          PASS        0.42 s
 #
@@ -127,7 +133,7 @@ def pytest_runtest_protocol(item, nextitem):
 # of every test is kept in `local_results/tests/last_status.json`, so
 # REGRESSION / FIXED compare with the previous run that included the test.
 
-_LIVE = os.environ.get("HYDROGEN_LIVE", "") not in ("", "0")
+_LIVE = False                      # set from --live in pytest_configure
 _LIVE_STATE = {"total": 0, "done": 0, "reports": {}, "now": {}, "shown": {},
                "before": None, "width": 60}
 _LIVE_STYLE = {
@@ -135,6 +141,7 @@ _LIVE_STYLE = {
     "FAIL": {"red": True}, "REGRESSION": {"purple": True, "bold": True},
     "ERROR": {"red": True, "bold": True}, "SKIP": {"yellow": True},
     "XFAIL": {"yellow": True}, "XPASS": {"yellow": True, "bold": True},
+    "CRASH": {"red": True, "bold": True},
 }
 
 
@@ -185,6 +192,13 @@ def pytest_report_teststatus(report, config):
 def pytest_runtest_logreport(report):
     if _LIVE and not _LIVE_WORKER:
         _LIVE_STATE["reports"].setdefault(report.nodeid, []).append(report)
+        if report.when not in ("setup", "call", "teardown") and report.failed:
+            # a pytest-xdist worker died in this test: no logfinish follows.
+            # xdist retries it on a fresh worker; show and count it once.
+            if _LIVE_STATE["now"].get(report.nodeid) == "CRASH":
+                _LIVE_STATE["reports"].pop(report.nodeid, None)
+            else:
+                _live_line(report.nodeid, "CRASH")
 
 
 def _live_status(reports):
@@ -204,14 +218,20 @@ def _live_status(reports):
 def pytest_runtest_logfinish(nodeid, location):
     if not _LIVE or _LIVE_WORKER:
         return
+    if nodeid not in _LIVE_STATE["reports"] and _LIVE_STATE["now"].get(nodeid) == "CRASH":
+        return                           # already shown when the worker died
+    _live_line(nodeid, None)
+
+
+def _live_line(nodeid, forced):
     reports = _LIVE_STATE["reports"].pop(nodeid, [])
-    status = _live_status(reports)
+    status = forced or _live_status(reports)
     _LIVE_STATE["now"][nodeid] = status
     before = _previous_status().get(nodeid)
     shown = status
-    if status in ("FAIL", "ERROR") and before == "PASS":
+    if status in ("FAIL", "ERROR", "CRASH") and before == "PASS":
         shown = "REGRESSION"
-    elif status == "PASS" and before in ("FAIL", "ERROR"):
+    elif status == "PASS" and before in ("FAIL", "ERROR", "CRASH"):
         shown = "FIXED"
     _LIVE_STATE["shown"][shown] = _LIVE_STATE["shown"].get(shown, 0) + 1
     _LIVE_STATE["done"] += 1
@@ -233,8 +253,18 @@ _LIVE_CONFIG = []
 _LIVE_WORKER = False
 
 
+def pytest_addoption(parser):
+    g = parser.getgroup("hydrogen", "hydrogen test output")
+    g.addoption("--live", action="store_true",
+                help="one coloured line per test: [ %%] n/total name STATUS time")
+    g.addoption("--stream", action="store_true",
+                help="stream each tutorial / benchmark script's own output "
+                     "while it runs (default: shown only when it fails)")
+
+
 def pytest_configure(config):
-    global _LIVE_WORKER
+    global _LIVE, _LIVE_WORKER
+    _LIVE = bool(config.getoption("live", False))
     _LIVE_CONFIG[:] = [config]
     _LIVE_WORKER = _is_worker(config)
 
@@ -245,7 +275,8 @@ def pytest_sessionfinish(session, exitstatus):
     tr = session.config.pluginmanager.get_plugin("terminalreporter")
     if tr is not None:
         tr.ensure_newline()
-        order = ("PASS", "FIXED", "REGRESSION", "FAIL", "ERROR", "SKIP", "XFAIL", "XPASS")
+        order = ("PASS", "FIXED", "REGRESSION", "FAIL", "ERROR", "CRASH", "SKIP",
+                 "XFAIL", "XPASS")
         for k in order:
             n = _LIVE_STATE["shown"].get(k)
             if n:
@@ -253,7 +284,7 @@ def pytest_sessionfinish(session, exitstatus):
         tr.write_line("")
     merged = dict(_previous_status())
     for nodeid, status in _LIVE_STATE["now"].items():
-        if status in ("PASS", "FAIL", "ERROR"):     # skips keep the last real result
+        if status in ("PASS", "FAIL", "ERROR", "CRASH"):   # skips keep the last real result
             merged[nodeid] = status
     try:
         path = _status_file()

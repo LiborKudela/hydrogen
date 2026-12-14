@@ -1,6 +1,6 @@
 """Run a script in a subprocess for the tutorial / benchmark smoke tests.
 
-With ``HYDROGEN_LIVE=1`` the child's output is streamed to the terminal as it
+With ``pytest --stream`` the child's output is streamed to the terminal as it
 comes (indented under a header with the script name, pytest's capture
 bypassed), so a minutes-long benchmark shows its progress instead of
 silence; otherwise it is captured.  Either way the full output is returned
@@ -9,21 +9,19 @@ for the failure message, and the child is killed after `timeout`.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import threading
 import time
 
-LIVE = os.environ.get("HYDROGEN_LIVE", "") not in ("", "0")
 _NOISE = ("nanobind: leaked", " - leaked ", " - ... skipped remainder",
           "nanobind: this is likely", "See https://nanobind",
           "[lambda-cache HIT")         # hidden in the live view, kept in the output
 
 
-def run_script(cmd, *, cwd, env, timeout, label, capsys=None):
+def run_script(cmd, *, cwd, env, timeout, label, capsys=None, stream=False):
     """Returns ``(returncode, output, timed_out)``; returncode is None on a
     timeout."""
-    if not (LIVE and capsys is not None):
+    if not (stream and capsys is not None):
         try:
             p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True,
                                text=True, timeout=timeout)
