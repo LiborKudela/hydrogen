@@ -23,11 +23,12 @@ Artifacts are redirected into a per-run temp directory via
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from tests._script_runner import run_script
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _BENCHMARKS_DIR = _PROJECT_ROOT / "benchmarks"
@@ -59,8 +60,9 @@ _TIMEOUT_S = 1200
                             id=n)
                for n in BENCHMARK_SCRIPTS]
 )
-def test_benchmark_runs(script, tmp_path):
-    """Run `benchmarks/<script>` to completion with a zero exit code."""
+def test_benchmark_runs(script, tmp_path, capsys):
+    """Run `benchmarks/<script>` to completion with a zero exit code (streamed
+    live with HYDROGEN_LIVE=1)."""
     env = dict(os.environ)
     env["HYDROGEN_LOCAL_RESULTS"] = str(tmp_path)
     env["PYTHONUNBUFFERED"] = "1"
@@ -71,18 +73,15 @@ def test_benchmark_runs(script, tmp_path):
     cmd = [sys.executable, str(_BENCHMARKS_DIR / script)]
     cmd += _SCRIPT_ARGS.get(script, [])
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(_PROJECT_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=_TIMEOUT_S,
-    )
+    code, out, timed_out = run_script(
+        cmd, cwd=str(_PROJECT_ROOT), env=env, timeout=_TIMEOUT_S,
+        label=f"benchmarks/{script} {' '.join(_SCRIPT_ARGS.get(script, []))}",
+        capsys=capsys)
 
-    if proc.returncode != 0:
-        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-40:])
+    if timed_out or code != 0:
+        tail = "\n".join(out.splitlines()[-40:])
+        what = f"timed out after {_TIMEOUT_S} s" if timed_out else f"exited with code {code}"
         pytest.fail(
-            f"benchmarks/{script} exited with code {proc.returncode}.\n"
+            f"benchmarks/{script} {what}.\n"
             f"--- last 40 lines of output ---\n{tail}"
         )
