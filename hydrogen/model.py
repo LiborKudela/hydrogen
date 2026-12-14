@@ -34,6 +34,7 @@ import sympy as sp
 from sympy.functions.elementary.miscellaneous import MinMaxBase
 
 from .caching import (
+    atomic_write_text,
     lambda_cache_default_dir,
     lambda_cache_key,
     load_lambdified_source,
@@ -4245,8 +4246,8 @@ class Model:
         try:
             save_lambdified_source(self._lambda_cache_dir, key, fn,
                                    self._lambda_modules_sig)
-            (self._lambda_cache_dir / f"{key}.numba.json").write_text(
-                json.dumps({"groups": group_reps, "calls": call_names}))
+            atomic_write_text(self._lambda_cache_dir / f"{key}.numba.json",
+                              json.dumps({"groups": group_reps, "calls": call_names}))
         except Exception:                               # noqa: BLE001 - cache only
             pass
 
@@ -6196,19 +6197,40 @@ class Model:
                   line_search=line_search, ls_beta=ls_beta, ls_c=ls_c,
                   ls_max_backtracks=ls_max_backtracks, ls_grow=ls_grow,
                   error_estimate=error_estimate)
+        st = self.__dict__.get("newton_stats")
+        if st is None:
+            st = self.newton_stats = {"solves": 0, "iterations": 0,
+                                      "failures": 0, "max_iter_hits": 0}
+
+        def newton(raise_flag):
+            # every attempt counts (a predicted start's fallback is two)
+            ok = False
+            try:
+                out = self._newton(raise_on_no_convergence=raise_flag, **kw)
+                ok = self._last_solve_error_norm <= tol
+                return out
+            finally:
+                it = int(getattr(self, "_last_solve_iters", 0) or 0)
+                st["solves"] += 1
+                st["iterations"] += it
+                if not ok:
+                    st["failures"] += 1
+                    if it >= max_iter:
+                        st["max_iter_hits"] += 1
+
         pred = self._predictor
         if pred is None:
-            return self._newton(raise_on_no_convergence=raise_on_no_convergence, **kw)
+            return newton(raise_on_no_convergence)
         x_plain = pred.apply(self)
         if x_plain is None:
-            out = self._newton(raise_on_no_convergence=raise_on_no_convergence, **kw)
+            out = newton(raise_on_no_convergence)
         else:
             try:
-                out = self._newton(raise_on_no_convergence=True, **kw)
+                out = newton(True)
             except NewtonConvergenceFailure:
                 pred.fallbacks += 1
                 self.values[:self.n_v] = x_plain
-                out = self._newton(raise_on_no_convergence=raise_on_no_convergence, **kw)
+                out = newton(raise_on_no_convergence)
         if self._last_solve_error_norm <= tol:
             pred.record(self)
         return out
@@ -7612,7 +7634,9 @@ class Model:
         on_step : callable | None
             Called after every committed step as `on_step(model, info)` where
             `info` carries `{"step", "t", "dt", "rejections", "metric",
-            "strategy"}`.  Return `False` to request a cooperative stop (this is
+            "strategy", "n_iters"}` (`n_iters`: the last Newton solve's
+            iterations; totals in `model.newton_stats`).  Return `False` to
+            request a cooperative stop (this is
             how the service injects streaming / stop / pause).
         raise_on_no_convergence : bool
             If True, a Newton/adaptive failure propagates; if False the loop
@@ -7695,7 +7719,8 @@ class Model:
                     "step": n_steps, "t": self.get_t_value(),
                     "dt": info.get("dt"),
                     "rejections": info.get("rejections", 0),
-                    "metric": info.get("metric", 0.0), "strategy": name})
+                    "metric": info.get("metric", 0.0), "strategy": name,
+                    "n_iters": info.get("n_iters")})
                 if cont is False:
                     reason = "callback"
                     break

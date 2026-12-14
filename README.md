@@ -465,6 +465,33 @@ pytest                                  # full suite (tutorial + benchmark scrip
 pytest -m tutorials                     # also run the end-to-end tutorial scripts
 pytest -m benchmarks                    # run the scaling / analytical benchmark scripts
 pytest -v tests/test_integration.py     # CN integrator vs analytical solutions
+pytest -n 4 --dist loadfile             # core suite in 4 processes (pixi run test-par)
+HYDROGEN_LIVE=1 pytest tests            # one coloured line per test: [ %] n/total name STATUS time
+pytest -m zoo                           # stiff test-set problems, full intervals
+python -m benchmarks.solver_zoo --tier full --jobs 7   # same, in parallel processes
+bash benchmarks/zoo/cluster.sh full 30  # same, on the benchmark box (max 30 processes)
+```
+
+The default `pytest` runs the **solver zoo** quick tier (`tests/test_zoo.py`,
+~10 s): seven stiff ODE / DAE problems from the Bari IVP test set (Robertson,
+HIRES, Pollution, Oregonator, Van der Pol, Akzo Nobel, transistor amplifier)
+over short horizons. Every run there goes through `hydrogen.guard`, which stops
+a simulation at the first sign of trouble -- wall time, Newton at its iteration
+cap, too many Newton iterations per step or in total, rejection streaks, a
+collapsing step size, non-finite values -- and says which limit tripped where,
+instead of letting a test hang. Every test also runs under a watchdog
+(`tests/conftest.py`): past 120 s (`@pytest.mark.timeout(s)` to change, 1500 s
+for tutorials / benchmarks, `HYDROGEN_TEST_TIMEOUT=0` to switch off) it fails
+on its own and the suite carries on; a hang in native code is ended 30 s later
+with every thread's stack printed. With `HYDROGEN_LIVE=1` a test that passed
+last run and fails now shows as REGRESSION (last results in
+`local_results/tests/last_status.json`). Use the guard in your own scripts:
+
+```python
+from hydrogen.guard import Limits, guarded_setup, guarded_run
+lim = Limits(wall_s=30, max_newton_iters=20000)
+guarded_setup(model, lim)                  # instantiate + initialise, time-limited
+res = guarded_run(model, lim, stop_time=10.0, strategy="tr_bdf2")
 ```
 
 ## Performance & tuning

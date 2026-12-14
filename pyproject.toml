@@ -22,7 +22,7 @@ dependencies = [
 hydrogen-ui = "hydrogen.ui.app:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "pytest-xdist>=3.9"]
 examples = ["matplotlib>=3.7"]  # plotting dep for the tutorials/ + benchmarks/ scripts
 mpi = ["mpi4py>=3.1"]
 # Optional feos-backed medium (FeosMedium). CoolProp remains the default
@@ -48,9 +48,11 @@ testpaths = ["tests"]
 # Exclude the (slow) end-to-end tutorial + benchmark runs from the default
 # suite; opt in with `pytest -m tutorials` / `pytest -m benchmarks` when you
 # want to verify those scripts still run and produce correct results.
-addopts = "-q -m 'not tutorials and not benchmarks'"
+addopts = "-q -m 'not tutorials and not benchmarks and not zoo'"
 markers = [
     "tutorials: end-to-end tutorial scripts (deselected by default; run with -m tutorials)",
     "benchmarks: scaling / speed / analytical-correctness benchmark scripts (deselected by default; run with -m benchmarks)",
     "slow: long-running cases (e.g. the benchmark scripts)",
+    "timeout(seconds): per-test watchdog limit (default 120 s; see tests/conftest.py)",
+    "zoo: full-interval stiff test-set problems (deselected by default; run with -m zoo, or python -m benchmarks.solver_zoo --tier full --jobs N)",
 ]

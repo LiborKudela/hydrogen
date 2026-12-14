@@ -38,6 +38,7 @@ adios2 = { version = "*", build = "mpi_mpich*" }
 io4dolfinx = "*"
 python-gmsh = "*"
 gmsh = "*"
+pytest-xdist = ">=3.9.0,<4"
 
 [pypi-dependencies]
 # same CoolProp as the pip venv (conda-forge lags behind for py3.13)
@@ -46,4 +47,5 @@ hydrogen = { path = ".", editable = true }
 
 [tasks]
 test = "pytest"
+test-par = "pytest -n 4 --dist loadfile"   # parallel: one worker per file group
 test-fem = "pytest tests/fem"

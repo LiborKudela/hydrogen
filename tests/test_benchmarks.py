@@ -48,6 +48,7 @@ _SCRIPT_ARGS = {
     "bench_hammer_validation.py": ["--stop", "0.02"],   # first 20 ms (HEOS)
     "fem_scaling.py": ["run", "--bores", "2", "--segments", "4", "--h", "0.08",
                        "--steps", "2", "--medium", "tabulated"],   # tiny FEM block
+    "solver_zoo.py": ["--tier", "full", "--jobs", "4"],   # stiff test set, full intervals
 }
 
 _TIMEOUT_S = 1200

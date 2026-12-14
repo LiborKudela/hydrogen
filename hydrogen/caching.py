@@ -227,6 +227,15 @@ def _pickle_safe(obj):
     return obj
 
 
+def atomic_write_text(path: Path, text: str):
+    """Write `text` to `path` via a temp file + rename, so a concurrent reader
+    (parallel test workers, several app processes) never sees half a file."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def save_lambdified_source(cache_dir: Path, key: str, func, modules_signature: list[str]):
     """Persist the source of a sympy-lambdified function to disk."""
     try:
@@ -239,7 +248,7 @@ def save_lambdified_source(cache_dir: Path, key: str, func, modules_signature: l
         "func_name": func.__name__,
         "source": source,
     }
-    (cache_dir / f"{key}.json").write_text(json.dumps(payload))
+    atomic_write_text(cache_dir / f"{key}.json", json.dumps(payload))
 
 
 def load_lambdified_source(cache_dir: Path, key: str, namespace: dict):
