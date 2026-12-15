@@ -5478,6 +5478,8 @@ class Model:
         # External blocks (FEM) advance their own field history to the state
         # just accepted.
         self._ext_call("_ext_commit")
+        if getattr(self, "_ext_blocks_list", ()):
+            self._committed_params = np.array(_constant_params(self))
 
     # --- recorded-state access (shared with the service layer) ------------
 
@@ -5885,6 +5887,23 @@ class Model:
         if not ok:
             self._restore_state(snap)
         return ok
+
+    def _apply_changed_params(self, **newton):
+        """For models with FEM blocks: when a parameter was changed since the
+        last accepted step, start again from the state that is consistent with
+        it.  A prescribed field value jumps with its parameter; taken as part
+        of a step, the jump is an error that no step size reduces.  True if
+        the model was started again."""
+        old = self.__dict__.get("_committed_params")
+        new = _constant_params(self)
+        if old is None or np.array_equal(old, new):
+            return False
+        self._committed_params = np.array(new)
+        if not self._solve_rates(self.get_t_value(), **newton):
+            return False
+        self.set_prev_vars_values(self.get_vars_values())
+        self._ext_call("_ext_commit", False)
+        return True
 
     def _initial_vectors(self):
         """Start values of the unknowns and the parameter block (from the
@@ -7684,6 +7703,10 @@ class Model:
             adaptive_dt_max = (live_dt_max if live_dt_max is not None
                                else 4.0 * dt_try)
             t_step0 = time.perf_counter()
+            if has_fields and not is_fixed and self._apply_changed_params(
+                    relaxation=live_relaxation, tol=live_tol,
+                    max_iter=live_max_iter, line_search=live_line_search):
+                dt_try = min(dt_try, init_target)
             # The window around an event with FEM blocks: no error control can
             # step over a prescribed field value that jumps, and in so short a
             # step the round-off of the fields' stored heat / dt swamps the

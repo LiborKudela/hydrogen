@@ -97,13 +97,36 @@ def test_a_boundary_value_that_jumps(coupling):
     assert m.kencarp_stats["fallbacks"] <= 2
 
 
-def test_parameter_change_between_runs():
-    m = _ready(SlabPlant(n=(40, 1, 1)))
-    m.run(stop_time=1e6, strategy=KC, dt=500.0)
+ADAPTIVE = ["kencarp4", "tr_bdf2", "predictor_corrector"]
+
+
+@pytest.mark.parametrize("coupling", ["monolithic", "nested"])
+@pytest.mark.parametrize("strategy", ADAPTIVE)
+def test_parameter_change_between_runs(strategy, coupling):
+    """A prescribed temperature changed by hand, long after the start."""
+    m = _ready(SlabPlant(n=(40, 1, 1), coupling=coupling))
+    m.run(stop_time=1e6, strategy=strategy, dt=500.0)
     m["slab"].components["T_hot"].set_value(500.0)
-    m.run(stop_time=2e6, strategy=KC, dt=500.0)          # steady again
+    m.run(stop_time=1e6 + 40000.0, strategy=strategy, dt=500.0)
+    # linear: the old steady state plus the response to 100 K more
     assert m.state_value("cold_side_Q_0") == pytest.approx(
-        2.0 * slab_Q_exact(1e9), rel=1e-4)
+        slab_Q_exact(1e9) + slab_Q_exact(40000.0), rel=5e-3)
+
+
+@pytest.mark.parametrize("strategy", ADAPTIVE)
+def test_parameter_change_during_a_run(strategy):
+    m = _ready(SlabPlant(n=(40, 1, 1)))
+    changed = None
+    for _ in m.iter_run(stop_time=1e6, strategy=strategy, dt=500.0):
+        t = m.get_t_value()
+        if changed is None and t > 2e5:
+            m["slab"].components["T_hot"].set_value(500.0)
+            changed = t
+        if t >= 1e6 - 1e-6:
+            break
+    assert changed is not None
+    assert m.state_value("cold_side_Q_0") == pytest.approx(
+        2.0 * slab_Q_exact(1e9), rel=2e-3)
 
 
 def test_nonlinear_two_field_heater_agrees_with_tr_bdf2():
