@@ -116,7 +116,7 @@ def threads() -> int:
 def _pool(n_helpers):
     global _POOL
     with _POOL_LOCK:
-        if _POOL is None or _POOL[0] != n_helpers:
+        if _POOL is None or _POOL[0] < n_helpers:
             if _POOL is not None:
                 _POOL[1].shutdown(wait=False)
             _POOL = (n_helpers, ThreadPoolExecutor(
@@ -153,3 +153,37 @@ def run_kernels(jobs):
             return
     for fn, n, args in jobs:
         fn(0, n, *args)
+
+
+#: Elements per block of `map_blocks`.
+BLOCK = 16384
+
+
+def map_blocks(fn, n):
+    """``[fn(i0, i1), ...]`` over blocks of `BLOCK` elements of ``n``, on the
+    thread budget.  The blocks never depend on the threads, so a sum over
+    them is the same for every thread count."""
+    k = max(1, -(-n // BLOCK))
+    if k == 1:
+        return [fn(0, n)]
+    return map_parts(lambda b: fn(b * BLOCK, min(n, (b + 1) * BLOCK)), k)
+
+
+def map_parts(fn, n):
+    """``[fn(0), ..., fn(n - 1)]``, spread over the thread budget (``fn``
+    must release the GIL to gain anything).  Exceptions propagate."""
+    t = min(threads(), n)
+    if t < 2:
+        return [fn(k) for k in range(n)]
+    out = [None] * n
+
+    def run(i):
+        for k in range(i, n, t):
+            out[k] = fn(k)
+    futures = [_pool(t - 1).submit(run, i) for i in range(1, t)]
+    try:
+        run(0)
+    finally:
+        for f in futures:
+            f.result()
+    return out

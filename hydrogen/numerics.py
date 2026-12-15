@@ -319,6 +319,10 @@ def equilibrated_splu(A, reuse=None, gather=None):
     factor = None
     prev = getattr(reuse, "factor", None) if reuse is not None else None
     if prev is not None and prev.w is not None and prev.same_pattern(A):
+        if prev.solves >= prev.partition_at:
+            better = _partitioned(prev, A, gather)
+            if better is not None:
+                return better
         ok = (prev.refactor_scaled(*gather) if gather is not None
               else prev.refactor_scaled(A.data))
         if ok:
@@ -339,6 +343,8 @@ def equilibrated_splu(A, reuse=None, gather=None):
     _LU_STATS["superlu"] += 1
     if factor is not None:
         factor.set_scaling(dr, dc)
+        if prev is not None:                  # pivots were lost: wait longer
+            factor.partition_at = max(factor.partition_at, 4 * getattr(prev, "next_try", 0))
         return _factor_solve(factor, dr, dc, fresh=True)
     lu = lu_solver(_spla.splu(A_s))
 
@@ -349,8 +355,50 @@ def equilibrated_splu(A, reuse=None, gather=None):
     return solve
 
 
+def _partitioned(prev, A, gather):
+    """Replace the `RefactorLU` ``prev`` by a partitioned LU
+    (`hydrogen.partitioned_lu`), set up on a spare thread while the run goes
+    on.  Returns the new `solve`, or None: not ready, no thread to spare, or
+    no gain (then not tried again)."""
+    global _SETUP_POOL
+    from . import parallel as _par, sparse_lu as _slu
+    if prev.partition is None and _par.threads() < 2:
+        return None
+    if prev.partition is not None and prev.solves < prev.partition_at + _slu.SETUP_SOLVES:
+        return None
+    if gather is not None:
+        A.data = gather[0][gather[1]]
+    data, dr, dc = _equilibrate_data(A)
+    if prev.partition is None:
+        from .partitioned_lu import try_partition
+        if _SETUP_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _SETUP_POOL = ThreadPoolExecutor(1, thread_name_prefix="hydrogen-lu-setup")
+        A_s = _sp.csc_matrix((data, A.indices, A.indptr), shape=A.shape, copy=False)
+        prev.partition = _SETUP_POOL.submit(try_partition, prev, A_s)
+        return None
+    try:
+        factor = prev.partition.result()
+    except Exception:                                   # noqa: BLE001 - keep the old LU
+        factor = None
+    prev.partition = None
+    at, prev.partition_at = prev.partition_at, float("inf")
+    if factor is None:
+        return None
+    factor.set_scaling(dr, dc)
+    if not factor.refactor_scaled(A.data):
+        return None
+    _LU_STATS["partitioned"] += 1
+    factor.partition_at, factor.next_try = float("inf"), at
+    return _factor_solve(factor, dr, dc, fresh=True)
+
+
+_SETUP_POOL = None
+
+
 def _factor_solve(factor, dr, dc, fresh):
     def solve(b):
+        factor.solves += 1
         return factor.solve(b, dr, dc)
     solve.factor = factor
     solve.fresh = fresh
@@ -359,7 +407,7 @@ def _factor_solve(factor, dr, dc, fresh):
 
 #: Counts of `equilibrated_splu` factorisations: fresh SuperLU ones and
 #: refactorisations with reused pivots (diagnostics; process-wide).
-_LU_STATS = {"superlu": 0, "refactored": 0}
+_LU_STATS = {"superlu": 0, "refactored": 0, "partitioned": 0}
 
 
 def fast_sparse_solve(values, rows, cols, shape, b):
@@ -417,3 +465,18 @@ def fast_sparse_solve_cached(values, perm, indices, indptr, shape, b):
     data = values[perm]
     A = _sp.csc_matrix((data, indices, indptr), shape=shape, copy=False)
     return _equilibrated_splu_solve(A, b)
+
+
+def step_kernel(name):
+    """A numba kernel of `hydrogen.step_kernels`, or None without numba."""
+    global _STEP_KERNELS
+    if _STEP_KERNELS is None:
+        try:
+            from . import step_kernels as _sk
+            _STEP_KERNELS = _sk
+        except Exception:                          # noqa: BLE001 - numpy path
+            _STEP_KERNELS = False
+    return getattr(_STEP_KERNELS, name, None) if _STEP_KERNELS else None
+
+
+_STEP_KERNELS = None

@@ -39,3 +39,33 @@ def same_bits(a, b):
         if a[i] != b[i]:
             return False
     return True
+
+
+@nb.njit(cache=True, nogil=True)
+def weighted_square_sum(i0, i1, v, w):
+    """Sum of ``(v * w)**2`` over ``i0:i1``."""
+    s = 0.0
+    for i in range(i0, i1):
+        a = v[i] * w[i]
+        s += a * a
+    return s
+
+
+@nb.njit(cache=True, nogil=True)
+def weighted_max(i0, i1, v, idx, w):
+    """Largest ``|v[idx[k]] * w[k]|`` over ``i0:i1`` (NaN if any is)."""
+    top = 0.0
+    for k in range(i0, i1):
+        a = abs(v[idx[k]] * w[k])
+        if not a <= top:
+            top = a
+            if a != a:
+                return a
+    return top
+
+
+@nb.njit(cache=True, nogil=True)
+def combine4(i0, i1, a, xa, b, xb, c, xc, d, xd, out):
+    """``out = a xa + b xb + c xc + d xd`` over ``i0:i1``."""
+    for i in range(i0, i1):
+        out[i] = a * xa[i] + b * xb[i] + c * xc[i] + d * xd[i]

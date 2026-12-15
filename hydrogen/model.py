@@ -44,7 +44,7 @@ from . import parallel as _parallel
 from .kencarp import strategy_kencarp4
 from .saveat import SaveAt, record_between
 from .lookahead import INPUT_TOL, InputLookahead
-from .numerics import (equilibrated_splu, fast_error_norm, fast_linear_solve,
+from .numerics import (equilibrated_splu, fast_error_norm, fast_linear_solve, step_kernel,
                         fast_sparse_solve, fast_sparse_solve_cached, lambdify_compat)
 from .paramspec import cache_key_flag_names
 
@@ -821,21 +821,6 @@ class _SolvedValues:
         return self._model.record_columns(cols, [-1])[0]
 
 
-def _step_kernel(name):
-    """A numba kernel of `hydrogen.step_kernels`, or None without numba."""
-    global _STEP_KERNELS
-    if _STEP_KERNELS is None:
-        try:
-            from . import step_kernels as _sk
-            _STEP_KERNELS = _sk
-        except Exception:                          # noqa: BLE001 - numpy path
-            _STEP_KERNELS = False
-    return getattr(_STEP_KERNELS, name, None) if _STEP_KERNELS else None
-
-
-_STEP_KERNELS = None
-
-
 def _same_bits(key, vals):
     """Is the cached value vector ``key`` bit for bit ``vals`` (the
     evaluation-cache test; NaN equal to itself, -0.0 not equal to 0.0)?"""
@@ -845,7 +830,7 @@ def _same_bits(key, vals):
     if key.shape != v.shape:
         return False
     a, b = key.view(np.int64), np.ascontiguousarray(v).view(np.int64)
-    kern = _step_kernel("same_bits")
+    kern = step_kernel("same_bits")
     return bool(kern(a, b)) if kern is not None else np.array_equal(a, b)
 
 
@@ -4765,24 +4750,18 @@ class Model:
         d = getattr(self, "_derived", None)
         if d is None:
             return
-        slots, params, fn = d[:3]
-        used = d[3] if len(d) > 3 else None
+        slots, params, fn, used = d
         base = 2 * self.n_v
         pv = self.values[base:base + self.n_p]
+        read = pv[used]
         last = getattr(self, "_derived_base", None)
-        if last is not None and last[0] is d:
-            keep = last[1]
-            if np.array_equal(pv[keep], last[2]):
-                return
-        else:
-            keep = np.ones(self.n_p, dtype=bool)
-            keep[slots] = False
-        vals = np.asarray(fn(*(pv if used is None else pv[used])),
-                          dtype=float).reshape(-1)
+        if last is not None and last[0] is d and np.array_equal(read, last[1]):
+            return
+        vals = np.asarray(fn(*read), dtype=float).reshape(-1)
         pv[slots] = vals
         for p, v in zip(params, vals):
             p.value = float(v)
-        self._derived_base = (d, keep, pv[keep].copy())
+        self._derived_base = (d, read)
 
     def _setup_inputs_events(self):
         # --- time-dependent Input signals --------------------------------------
@@ -6173,7 +6152,12 @@ class Model:
         if (keep is None or keep["pattern"] is not self._jac_csc_perm
                 or not self._kept_jacobian_usable(keep["h"])):
             return False
-        r = self._residual_only_values()
+        # one buffer for all iterations: a new array of this size is mapped
+        # afresh by the allocator every time
+        buf = getattr(self, "_kept_residual", None)
+        if buf is None or buf.size != self.delta_values.size:
+            buf = self._kept_residual = np.empty(self.delta_values.size)
+        r = self._residual_only_values(out=buf)
         self.delta_values[:] = keep["solve"](r)
         self._jac_fresh = False
         st = self.__dict__.setdefault("jac_stats", {"factorisations": 0, "reuses": 0})
@@ -6216,7 +6200,7 @@ class Model:
         self.delta_values[:] = solve(r)
         return True
 
-    def _residual_only_values(self, numpy_only=False, skip=None):
+    def _residual_only_values(self, numpy_only=False, skip=None, out=None):
         """Residual at the current `values` without the Jacobian entries
         (the kept-Jacobian iterations need only F).  Uses the residual-only
         twins of the numpy templates (`_residual_only_template`), built on
@@ -6224,7 +6208,8 @@ class Model:
         numba-compiled template is called as is, unless ``numpy_only`` (the
         table probe of `_grow_media`, which must see every property call in
         Python).  A residual already in the evaluation cache is returned as
-        is (not with ``numpy_only``)."""
+        is (not with ``numpy_only``).  ``out``: array to write to instead
+        of a new one."""
         vals = self.values
         cache = getattr(self, "_eval_cache", None)
         if not numpy_only and cache is not None and cache["key"] is not None:
@@ -6236,7 +6221,11 @@ class Model:
             self._res_only = [_residual_only_template(f) for f in numpy_lambdas]
             self._res_only_for = numpy_lambdas
         vals_arr = np.asarray(vals, dtype=float)
-        r = np.zeros(self.delta_values.size)
+        if out is None:
+            r = np.zeros(self.delta_values.size)
+        else:
+            r = out
+            r[:] = 0.0
         fused = getattr(self, "_fused", None) if not numpy_only else None
         fplan = self._fused_plan_serial() if fused else None
         jobs = []                      # fused kernels: one batch (`hydrogen.parallel`)
@@ -6733,9 +6722,11 @@ class Model:
             return 1.0
         ilo, lo, ihi, hi = b
         tau = self._BOUND_FRACTION
-        kern = _step_kernel("bound_fraction")
+        kern = step_kernel("bound_fraction")
         if kern is not None and isinstance(x, np.ndarray) and x.dtype == np.float64:
-            return float(kern(x, delta, ilo, lo, ihi, hi, tau))
+            return min(1.0, *_parallel.map_blocks(
+                lambda a, b: kern(x, delta, ilo[a:b], lo[a:b], ihi[a:b], hi[a:b], tau),
+                max(ilo.size, ihi.size)))
         alpha = 1.0
         if ilo.size:
             d = delta[ilo]                    # x_new = x - alpha*d decreases if d > 0
@@ -7656,7 +7647,12 @@ class Model:
         # Components that expose a `runtime_diagnostics(solved)` hook (e.g. the
         # advective SegmentedChannel's cell-Peclet check) are polled after each
         # committed step and dropped once they report they are done.
-        diag = self._collect_runtime_diagnostics()
+        # The tree is fixed per instantiate; the walk visits every variable.
+        cached = getattr(self, "_diag_components", None)
+        if cached is None or cached[0] is not self.active_vars_references:
+            cached = (self.active_vars_references, self._collect_runtime_diagnostics())
+            self._diag_components = cached
+        diag = list(cached[1])
         solved = _SolvedValues(self) if diag else None
         while True:
             ctrl = self._run_ctrl

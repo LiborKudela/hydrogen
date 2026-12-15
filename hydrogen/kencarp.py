@@ -28,6 +28,9 @@ from fractions import Fraction as _F
 
 import numpy as np
 
+from . import parallel as _parallel
+from .numerics import step_kernel
+
 GAMMA = 0.25
 
 #: Rows of the Butcher matrix (stages 2-6, without the diagonal); the last
@@ -149,14 +152,20 @@ def _extrapolate(pts, t):
         if min(abs(ti - t) for ti in ts) <= 3.0 * (max(ts) - min(ts)):
             break
         near.pop()
-    out = None
-    for i, (ti, xi) in enumerate(near):
+    weights = []
+    for i, (ti, _) in enumerate(near):
         w = 1.0
         for j, (tj, _) in enumerate(near):
             if j != i:
                 w *= (t - tj) / (ti - tj)
-        out = w * xi if out is None else out + w * xi
-    return out
+        weights.append(w)
+    kern = step_kernel("combine4")
+    if kern is not None and len(near) == 4:
+        args = [a for w, (_, x) in zip(weights, near) for a in (w, x)]
+        out = np.empty(near[0][1].size)
+        _parallel.map_blocks(lambda i0, i1: kern(i0, i1, *args, out), out.size)
+        return out
+    return sum(w * x for w, (_, x) in zip(weights, near))
 
 
 def _largest(v):
@@ -181,6 +190,15 @@ class _Step:
         self.iters = 0
 
     def _norm(self, delta):
+        square, largest = step_kernel("weighted_square_sum"), step_kernel("weighted_max")
+        if square is not None and largest is not None:
+            n = delta.size
+            total = sum(_parallel.map_blocks(
+                lambda i0, i1: square(i0, i1, delta, self.w_all), n))
+            top = _parallel.map_blocks(
+                lambda i0, i1: largest(i0, i1, delta, self.states, self.w_d), self.states.size)
+            # a NaN may not get lost in max()
+            return float("nan") if total != total else max((total / max(n, 1)) ** 0.5, *top)
         v = delta * self.w_all
         rms = np.sqrt(np.dot(v, v) / max(v.size, 1))
         return max(float(rms), _largest(delta[self.states] * self.w_d))

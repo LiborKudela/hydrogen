@@ -28,6 +28,14 @@ import scipy.sparse.linalg as _spla
 #: factorisation at 160k unknowns for no change in the Newton iterations.
 PIVOT_TOL = 1e-6
 
+#: `hydrogen.partitioned_lu` takes over from this size: after `MIN_SOLVES`
+#: solves with one set of pivots its set-up starts on a spare thread, and the
+#: first refactorisation `SETUP_SOLVES` later uses it (waiting if need be).
+#: Both are counts, not times: a run gives the same numbers every time.
+MIN_UNKNOWNS = 12500
+MIN_SOLVES = 30
+SETUP_SOLVES = 120
+
 
 @nb.njit(cache=True)
 def _symbolic(n, Bp, Bi):
@@ -249,6 +257,9 @@ class RefactorLU:
 
     def __init__(self, A, tau=PIVOT_TOL):
         n = A.shape[0]
+        self.solves = 0             # since these pivots were chosen
+        self.partition_at = MIN_SOLVES if n >= MIN_UNKNOWNS else float("inf")
+        self.partition = None       # its set-up, once started
         lu = _spla.splu(A)
         self.n, self.tau = n, float(tau)
         self.indptr, self.indices = A.indptr, A.indices

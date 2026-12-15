@@ -6,7 +6,8 @@ Runs the water temperature front (``tests/data/water_front_system.json``,
 setting -- after one warm-up process, so both settings find the compiled
 kernels on disk -- and checks that
 
-* both settings take the same steps and reach the same state, bit for bit;
+* both settings take the same steps and reach the same state to Newton's
+  accuracy;
 * the automatic thread count runs faster than one thread (when the machine
   has more than one physical core);
 * threads do not slow instantiate or raise peak memory (within a small
@@ -137,10 +138,13 @@ def main(argv=None):
                    par["instantiate"] / one["instantiate"], "x", "{:.2f}")
         rep.metric("peak memory ratio, threads over 1",
                    par["peak_mb"] / one["peak_mb"], "x", "{:.3f}")
-        ok = rep.check("same steps and bit-identical state",
-                       one["steps"] == par["steps"]
-                       and np.array_equal(states["1"], states["auto"]),
-                       f"steps {one['steps']} / {par['steps']}")
+        # not bit for bit: large systems use another elimination order with
+        # more than one thread (`hydrogen.partitioned_lu`)
+        x, y = states["1"], states["auto"]
+        diff = float(np.max(np.abs(x - y) / np.maximum(np.abs(x), 1.0)))
+        ok = rep.check("same steps, and the same state to Newton's accuracy",
+                       one["steps"] == par["steps"] and diff < 1e-6,
+                       f"steps {one['steps']} / {par['steps']}, largest difference {diff:.1e}")
         if par["threads"] > 1:
             ok &= rep.check("threads run faster than one thread", par["run"] < one["run"],
                             f"{one['run']:.2f} s -> {par['run']:.2f} s")
