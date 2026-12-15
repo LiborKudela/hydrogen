@@ -260,6 +260,8 @@ class RefactorLU:
         self.solves = 0             # since these pivots were chosen
         self.partition_at = MIN_SOLVES if n >= MIN_UNKNOWNS else float("inf")
         self.partition = None       # its set-up, once started
+        self.parked = None          # a partitioned LU that missed a matrix
+        self.next_try = self.misses = 0
         lu = _spla.splu(A)
         self.n, self.tau = n, float(tau)
         self.indptr, self.indices = A.indptr, A.indices

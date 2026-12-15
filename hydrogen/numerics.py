@@ -319,13 +319,28 @@ def equilibrated_splu(A, reuse=None, gather=None):
     factor = None
     prev = getattr(reuse, "factor", None) if reuse is not None else None
     if prev is not None and prev.w is not None and prev.same_pattern(A):
-        if prev.solves >= prev.partition_at:
+        if prev.solves >= prev.partition_at and prev.parked is None:
             better = _partitioned(prev, A, gather)
             if better is not None:
                 return better
+        if prev.parked is not None:
+            # a partitioned LU that did not fit the last matrix (dt = 0 in
+            # `initialise`, a jump): most fit the next one again
+            back = prev.parked
+            if gather is not None:
+                A.data = gather[0][gather[1]]
+            back.set_scaling(prev.dr, prev.dc)
+            if back.refactor_scaled(A.data):
+                back.misses = 0
+                _LU_STATS["refactored"] += 1
+                return _factor_solve(back, back.dr, back.dc, fresh=False)
+            back.misses += 1
+            if back.misses >= MAX_MISSES:
+                prev.parked = None
         ok = (prev.refactor_scaled(*gather) if gather is not None
               else prev.refactor_scaled(A.data))
         if ok:
+            prev.misses = 0
             _LU_STATS["refactored"] += 1
             return _factor_solve(prev, prev.dr, prev.dc, fresh=False)
     if gather is not None:
@@ -343,8 +358,8 @@ def equilibrated_splu(A, reuse=None, gather=None):
     _LU_STATS["superlu"] += 1
     if factor is not None:
         factor.set_scaling(dr, dc)
-        if prev is not None:                  # pivots were lost: wait longer
-            factor.partition_at = max(factor.partition_at, 4 * getattr(prev, "next_try", 0))
+        if prev is not None:
+            _keep_partition(prev, factor)
         return _factor_solve(factor, dr, dc, fresh=True)
     lu = lu_solver(_spla.splu(A_s))
 
@@ -353,6 +368,27 @@ def equilibrated_splu(A, reuse=None, gather=None):
     solve.factor = None
     solve.fresh = True
     return solve
+
+
+#: Factorisations in a row a partitioned LU may miss before it is dropped
+#: (`Model.initialise` alone makes a few at dt = 0; a miss costs milliseconds).
+MAX_MISSES = 10
+
+
+def _keep_partition(prev, factor):
+    """Hand the partitioned LU behind ``prev`` (itself, or parked) on to the
+    fresh `RefactorLU` ``factor`` that stands in for it; one that missed too
+    often is set up anew, later each time."""
+    lu = prev if prev.next_try else prev.parked
+    if lu is prev:
+        lu.misses += 1
+    if lu is not None and lu.misses < MAX_MISSES:
+        factor.parked = lu
+    if lu is not None:
+        factor.partition_at = max(factor.partition_at, 4 * lu.next_try)
+    elif prev.partition is not None:
+        factor.partition, factor.solves = prev.partition, prev.solves
+        factor.partition_at = prev.partition_at
 
 
 def _partitioned(prev, A, gather):

@@ -155,8 +155,11 @@ def run_kernels(jobs):
         fn(0, n, *args)
 
 
-#: Elements per block of `map_blocks`.
+#: Elements per block of `map_blocks`, and the size from which the blocks go
+#: to threads.  Below it waking the threads gains next to nothing and costs
+#: power, which a laptop on a tight budget pays for with its clock speed.
 BLOCK = 16384
+BLOCKS_PAR_MIN = 1_000_000
 
 
 def map_blocks(fn, n):
@@ -166,7 +169,9 @@ def map_blocks(fn, n):
     k = max(1, -(-n // BLOCK))
     if k == 1:
         return [fn(0, n)]
-    return map_parts(lambda b: fn(b * BLOCK, min(n, (b + 1) * BLOCK)), k)
+    def one(b):
+        return fn(b * BLOCK, min(n, (b + 1) * BLOCK))
+    return map_parts(one, k) if n >= BLOCKS_PAR_MIN else [one(b) for b in range(k)]
 
 
 def map_parts(fn, n):

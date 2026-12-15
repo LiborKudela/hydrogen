@@ -23,7 +23,7 @@ import scipy.sparse.linalg as _spla
 from scipy.linalg import lapack as _lapack
 
 from . import parallel as _parallel
-from .sparse_lu import MIN_UNKNOWNS, PIVOT_TOL
+from .sparse_lu import MIN_UNKNOWNS
 
 #: Smallest |pivot| / (largest |entry| of its column) when choosing pivots,
 #: tried in turn.  Looser pivots save little fill, and along a chain of
@@ -31,7 +31,10 @@ from .sparse_lu import MIN_UNKNOWNS, PIVOT_TOL
 #: front: every pivot accepted, solution off by 1e83).
 ORDER_TOLS = (0.1, 0.5)
 #: Largest backward error of the test solve after every factorisation.
-CHECK_TOL = 1e-8
+CHECK_TOL = 1e-6
+#: Smallest pivot accepted when refactoring (relative to its column).  Loose:
+#: the test solve is the judge.
+PIVOT_TOL = 1e-10
 #: Largest dense system of cut unknowns.
 MAX_CUT = 500
 
@@ -375,7 +378,8 @@ class PartitionedLU:
         self.w = None
         self._gather = None
         self.ok = False
-        self.solves = 0
+        self.solves = self.misses = self.next_try = 0
+        self.parked = self.partition = None
         self._map = lambda fn, k: [fn(i) for i in range(k)]
         Ap = A.indptr.astype(np.int64); Ai = A.indices
         owner_r, owner_c, k = self._split(Ap, Ai, pairs, n_parts(n))

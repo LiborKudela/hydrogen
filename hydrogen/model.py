@@ -774,7 +774,7 @@ class _StateRecord(Sequence):
         def flush():
             if run_at:
                 out[run_at] = self._model._raw_columns(
-                    run_slots, np.stack(run_vals), cols)
+                    run_slots, run_vals, cols)
                 run_at.clear()
                 run_vals.clear()
 
@@ -5393,22 +5393,28 @@ class Model:
 
     def _raw_columns(self, slots, compact, cols):
         """Raw columns ``cols`` for a block of recorded rows stored as
-        solver-buffer ``slots`` values (``compact``: rows x slots)."""
-        buf = np.zeros((compact.shape[0], self.values.size))
-        buf[:, slots] = compact
-        out = np.empty((compact.shape[0], cols.size))
+        solver-buffer ``slots`` values (``compact``: the rows).  Only the
+        slots these columns read are touched: a trace of one variable of a
+        large model must not cost a copy of the whole state per step."""
+        n_rows = len(compact)
+
+        def read(want):
+            at = np.searchsorted(slots, want)       # `slots` is sorted
+            return np.array([c[at] for c in compact]).reshape(n_rows, *np.shape(want))
+
+        out = np.empty((n_rows, cols.size))
         src, sub, grp, row = self._raw_column_maps()
         s = src[cols]
         direct = s >= 0
-        out[:, direct] = buf[:, s[direct]]
+        out[:, direct] = read(s[direct])
         need = np.flatnonzero(~direct)
         if not need.size:
             return out
         si = sub[cols[need]]
         groups = getattr(self, "_raw_sub_groups", None)
         if groups is None:
-            for r in range(buf.shape[0]):
-                out[r, need] = self._raw_from_values(buf[r])[cols[need]]
+            for r in range(n_rows):
+                out[r, need] = self._raw_from_slots((slots, compact[r]))[cols[need]]
             return out
         fns = self._get_raw_sub_fns()
         g = grp[si]
@@ -5417,11 +5423,11 @@ class Model:
             _T, n, _pos, idx = groups[k]
             rr = row[si[sel]]
             if n:
-                v = fns[k](*(buf[:, idx[rr, j]] for j in range(n)))
+                v = fns[k](*np.moveaxis(read(idx[rr]), 2, 0))
             else:
                 v = fns[k](0.0)
             out[:, need[sel]] = np.broadcast_to(np.asarray(v, dtype=float),
-                                                (buf.shape[0], sel.size))
+                                                (n_rows, sel.size))
         return out
 
     def _raw_from_slots(self, item):

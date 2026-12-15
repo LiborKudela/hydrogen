@@ -161,6 +161,36 @@ def test_lost_pivots_fall_back_to_superlu(monkeypatch):
     assert np.abs(B @ x - b).max() < 1e-6 * (1.0 + np.abs(x).max())
 
 
+def test_a_missed_matrix_does_not_lose_the_partition(monkeypatch):
+    """`initialise` factors a few matrices without time-step terms; the
+    partitioned LU must be back for the run that follows."""
+    monkeypatch.setattr(sparse_lu, "MIN_SOLVES", 1)
+    monkeypatch.setattr(sparse_lu, "SETUP_SOLVES", 1)
+    parallel.set_threads(2)
+    A, b = _network(), np.ones(N)
+    solve = numerics.equilibrated_splu(A)
+    for _ in range(3):
+        solve(b), solve(b)
+        solve = numerics.equilibrated_splu(_change(A), reuse=solve)
+    lu = solve.factor
+    assert isinstance(lu, PartitionedLU)
+    real = PartitionedLU.refactor_scaled
+    monkeypatch.setattr(PartitionedLU, "refactor_scaled", lambda *a, **k: False)
+    for _ in range(numerics.MAX_MISSES - 2):
+        solve = numerics.equilibrated_splu(_change(A), reuse=solve)
+        assert isinstance(solve.factor, RefactorLU)
+        assert np.abs(_change(A) @ solve(b) - b).max() < 1e-10
+    monkeypatch.setattr(PartitionedLU, "refactor_scaled", real)
+    solve = numerics.equilibrated_splu(A, reuse=solve)
+    assert solve.factor is lu and lu.misses == 0
+    assert np.abs(A @ solve(b) - b).max() < 1e-10
+    # one that never fits again is dropped in the end
+    monkeypatch.setattr(PartitionedLU, "refactor_scaled", lambda *a, **k: False)
+    for _ in range(numerics.MAX_MISSES + 1):
+        solve = numerics.equilibrated_splu(_change(A), reuse=solve)
+    assert solve.factor.parked is None
+
+
 def test_a_failed_set_up_keeps_the_old_lu(monkeypatch):
     from hydrogen import partitioned_lu
 
@@ -179,7 +209,8 @@ def test_a_failed_set_up_keeps_the_old_lu(monkeypatch):
     assert solve.factor.partition_at == float("inf")     # not tried again
 
 
-def test_block_sums_do_not_depend_on_threads():
+def test_block_sums_do_not_depend_on_threads(monkeypatch):
+    monkeypatch.setattr(parallel, "BLOCKS_PAR_MIN", 1)
     v = np.random.default_rng(2).standard_normal(100_001)
     got = []
     for t in (1, 2, 5):
