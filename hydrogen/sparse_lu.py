@@ -20,8 +20,13 @@ import numba as nb
 import scipy.sparse.linalg as _spla
 
 #: Smallest accepted |pivot| / (largest |entry| of its column of L) when
-#: refactoring with the old pivots; below it SuperLU pivots afresh.
-PIVOT_TOL = 1e-3
+#: refactoring with the old pivots; below it SuperLU pivots afresh.  Loose on
+#: purpose: the factors only steer Newton (whose residual is exact), and a
+#: kept-pivot factorisation that misleads it is dropped when the solve fails
+#: (`Model.custom_solve`).  On the water front the rejected pivots sat at
+#: 1e-5..1e-4 of their column, and each rejection cost a ~0.3 s SuperLU
+#: factorisation at 160k unknowns for no change in the Newton iterations.
+PIVOT_TOL = 1e-6
 
 
 @nb.njit(cache=True)

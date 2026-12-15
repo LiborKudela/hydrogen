@@ -1079,7 +1079,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._starting = False
         self._run_worker = None
         self._on_live_run_started()
-        self._set_status("Simulation running — use Pause/Stop to steer it.")
+        if self._session.run_active:            # a short run may be over
+            self._set_status("Simulation running — use Pause/Stop to steer it.")
         self._update_runctl()
 
     def _on_toolbar_run_failed(self, kind: str, message: str):
@@ -1158,7 +1159,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # continue_run is fire-and-forget on the host; poll handles phase.
         def done(_):
             self._starting = False
-            self._set_status("Simulation running — use Pause/Stop to steer it.")
+            if self._session.run_active:            # a short run may be over
+                self._set_status("Simulation running — use Pause/Stop to steer it.")
             self._update_runctl()
 
         worker = _SessionWorker(task)

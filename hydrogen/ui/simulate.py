@@ -76,17 +76,24 @@ _INITIALISE_OPTS = [
 #: the run, and the adaptive controller knobs.  The run length is ALWAYS set by
 #: `stop_time` (model time), never a step count -- the adaptive strategies pick
 #: their own dt and `fixed` just marches `dt` until `stop_time` is reached.
-#: `tol_local` / `atol` only apply to richardson.
+#: `tol_local` / `atol` only apply to the strategies in `_TOL_STRATEGIES`.
 _SIMULATE_OPTS = [
     {"name": "strategy", "type": "choice", "default": "richardson",
-     "choices": ["richardson", "tr_bdf2", "predictor_corrector",
+     "choices": ["richardson", "tr_bdf2", "kencarp4", "predictor_corrector",
                  "derivative_limit", "fixed"],
      "tip": "Time-stepping rule. 'tr_bdf2' is L-stable (robust on stiff "
-            "transients); 'fixed' needs dt; the others self-adapt."},
+            "transients); 'kencarp4' is L-stable too, of higher order: fewer, "
+            "longer steps (use a smaller tol_local and a dt_max that does not "
+            "hold it back); 'fixed' needs dt; the others "
+            "self-adapt."},
     {"name": "stop_time", "type": "float", "default": 1.0,
      "tip": "Integrate until model time reaches this [s]. Drives the run."},
     {"name": "dt", "type": "float", "default": None,
      "tip": "Fixed step (strategy=fixed) or first adaptive target [s]."},
+    {"name": "saveat", "type": "float", "default": None,
+     "tip": "Largest gap between recorded points [s]: longer steps get "
+            "interpolated points in between, at no solver cost. Shorter "
+            "steps are all kept. Empty = the steps only."},
     {"name": "dt_start", "type": "float", "default": 1e-4,
      "tip": "First adaptive dt target [s]."},
     {"name": "dt_min", "type": "float", "default": 1e-9,
@@ -115,13 +122,14 @@ _SIMULATE_OPTS = [
             "contracts fast, and falls back to plain Newton where it does "
             "not; 'newton' rebuilds it every iteration."},
     {"name": "tol_local", "type": "float", "default": 1e-3,
-     "tip": "richardson / tr_bdf2: local error tolerance (relative)."},
+     "tip": "richardson / tr_bdf2 / kencarp4: local error tolerance (relative)."},
     {"name": "atol", "type": "float", "default": 1.0,
-     "tip": "richardson / tr_bdf2: absolute error floor."},
+     "tip": "richardson / tr_bdf2 / kencarp4: absolute error floor."},
 ]
 #: run() top-level kwargs vs. the `adaptive=` controller dict (everything else).
 _RUN_TOPLEVEL = {"stop_time", "dt"}
 _STRATEGY_PARAMS = {"tol_local", "atol"}
+_TOL_STRATEGIES = ("richardson", "tr_bdf2", "kencarp4")
 
 
 def _opts_defaults(fields: list[dict]) -> dict:
@@ -165,7 +173,7 @@ def run_config_patch(options: dict) -> dict:
     for key in ("tol_local", "atol"):
         if key in sim and sim[key] is not None:
             strat_extra[key] = sim[key]
-    if strat_name in ("richardson", "tr_bdf2") and strat_extra:
+    if strat_name in _TOL_STRATEGIES and strat_extra:
         patch["strategy"] = {"name": strat_name, **strat_extra}
     elif strat_extra:
         patch.update(strat_extra)
@@ -199,7 +207,7 @@ def run_kwargs(options: dict) -> dict:
     strat = {"name": sim.pop("strategy", "richardson")}
     for key in _STRATEGY_PARAMS:
         val = sim.pop(key, None)
-        if val is not None and strat["name"] in ("richardson", "tr_bdf2"):
+        if val is not None and strat["name"] in _TOL_STRATEGIES:
             strat[key] = val
     top = {key: sim.pop(key) for key in list(sim) if key in _RUN_TOPLEVEL}
     # Whatever remains are the adaptive controller knobs.

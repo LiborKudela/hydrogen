@@ -1075,13 +1075,7 @@ class _Engine:
         if stream:
             self._reply(req_id, {"streaming": True,
                                  "stop_time": rt.run_stop_time})
-            t0 = time.monotonic()
-            self._run_loop(*cfg, stream=True, continue_from=rt.step)
-            done = {"type": "done",
-                    "elapsed": time.monotonic() - t0 - rt.paused_s}
-            done.update(rt.status())
-            done["type"] = "done"
-            self._bus.emit(done)
+            self._stream_run(cfg, continue_from=rt.step)
         else:
             summary = self._run_loop(*cfg, stream=False, continue_from=rt.step)
             self._reply(req_id, summary)
@@ -1122,18 +1116,27 @@ class _Engine:
             # flow asynchronously while the loop advances.
             self._reply(req_id, {"streaming": True, "steps": steps,
                                  "stop_time": stop_time})
-            t0 = time.monotonic()
-            self._run_loop(*cfg, stream=True)
-            # Carry the final run stats on `done` (step count, sim time, wall
-            # time, last-solve diagnostics) so the client can print a summary.
-            done = {"type": "done",
-                    "elapsed": time.monotonic() - t0 - rt.paused_s}
-            done.update(rt.status())
-            done["type"] = "done"           # status() has no 'type'; keep 'done'
-            self._bus.emit(done)
+            self._stream_run(cfg)
         else:
             summary = self._run_loop(*cfg, stream=False)
             self._reply(req_id, summary)
+
+    def _stream_run(self, cfg, continue_from=None):
+        """A run whose call was already answered.  It always ends with a
+        ``done`` event -- also when it fails outside a solver step -- or the
+        client would show it as running for ever."""
+        rt = cfg[0]
+        t0 = time.monotonic()
+        rt.paused_s = 0.0
+        try:
+            self._run_loop(*cfg, stream=True, continue_from=continue_from)
+        except Exception as exc:  # noqa: BLE001 - the reply is already sent
+            rt.phase = "error"
+            self._emit_error(rt, exc)
+        # The final run stats (step count, sim time, wall time, last-solve
+        # diagnostics) let the client print a summary.
+        self._bus.emit({**rt.status(), "type": "done",
+                        "elapsed": time.monotonic() - t0 - rt.paused_s})
 
     # --- the run loop (cooperative stop + streaming) ----------------------
 
@@ -1163,7 +1166,7 @@ class _Engine:
         dt_start = adaptive.get("dt_start", dt)
         extra = {k: adaptive[k] for k in
                  ("grow", "shrink", "max_retries", "relaxation", "tol",
-                  "max_iter", "line_search", "jacobian")
+                  "max_iter", "line_search", "jacobian", "saveat")
                  if k in adaptive}
         run_kw = dict(stop_time=stop_time, strategy=("fixed" if is_fixed else strategy),
                       dt=dt, dt_min=dt_min, dt_max=dt_max, dt_start=dt_start, **extra)

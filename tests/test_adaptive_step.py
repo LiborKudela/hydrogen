@@ -579,3 +579,24 @@ def test_predictor_keeps_results_and_saves_iterations(monkeypatch, strategy):
         assert iters[1] <= iters[0]
     else:
         assert iters[1] < iters[0]
+
+
+def test_predictor_works_with_a_varying_input():
+    """Inputs live among the parameters; their change is not a parameter
+    change that restarts the history."""
+    from hydrogen.model import DifferentialVariable, Input, Model
+
+    class Lag(Model):
+        def declare_components(self):
+            self.add_component("y", DifferentialVariable(0.0, None))
+            self.add_component("u", Input(lambda t: np.sin(t), None))
+
+        def declare_equations(self):
+            y = self["y"].symbol
+            return [self["der_y"].symbol + y + 0.1 * y ** 3 - self["u"].symbol]
+
+    m = Lag()
+    m.instantiate()
+    m.initialise()
+    out = m.run(strategy="tr_bdf2", stop_time=1.0, dt_start=0.01, dt_max=0.1)
+    assert m.predictor_stats["applied"] >= out["steps"]

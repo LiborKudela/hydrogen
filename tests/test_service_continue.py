@@ -89,3 +89,28 @@ def test_set_dt_max_while_paused():
         system.close()
     finally:
         service.shutdown()
+
+
+def test_saveat_through_the_service():
+    """Interpolated points reach an open stream, also after a continue."""
+    import numpy as np
+    service = hydrogen.start_host(workers=1)
+    try:
+        system = service.load_json(_SPEC)
+        system.instantiate(max_remove_trival_passes=2)
+        system.initialise(n=1)
+        stream = system.vars_stream()
+        trace = stream.series(system.list_vars()[0])
+        system.run(stop_time=2.0, strategy="kencarp4", stream=True,
+                   adaptive={"dt_max": 0.5, "dt_start": 0.01, "saveat": 0.05})
+        done = _wait_done(system)
+        system.update_run_config(stop_time=3.0)
+        system.continue_run(stream=True)
+        _wait_done(system)
+        stream.update()
+        t = np.asarray(stream.time().array)
+        assert len(trace.array) == len(t) > done["step"]
+        assert t[-1] >= 3.0 - 1e-6 and np.diff(t).max() <= 0.05 * (1 + 1e-9)
+        system.close()
+    finally:
+        service.shutdown()

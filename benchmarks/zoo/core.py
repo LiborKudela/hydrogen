@@ -85,7 +85,8 @@ def run_problem(name, tier="quick", strategy="tr_bdf2", limits=None):
             res = guarded_run(m, limits, stop_time=t_stop,
                               strategy={"name": strategy, "tol_local": tol_local,
                                         "atol": 1e-12},
-                              dt_start=p.dt_start, dt_max=t_stop / 10)
+                              dt_start=p.dt_start, dt_max=t_stop / 10,
+                              dt_min=min(1e-9, 1e-4 * p.dt_start))
         out.update({k: res[k] for k in ("steps", "rejections", "newton_iters",
                                         "newton_solves", "newton_failures",
                                         "max_iter_hits", "wall_time")})

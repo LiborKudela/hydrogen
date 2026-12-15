@@ -47,6 +47,7 @@ import itertools
 import os
 import time
 import warnings
+import weakref
 
 import numpy as np
 import scipy.sparse as sps
@@ -306,6 +307,7 @@ class FEMModel(Model):
         if jacobian not in ("newton", "step", "frozen", "adaptive"):
             raise ValueError("jacobian must be 'newton', 'step', 'frozen' or 'adaptive'")
         self._predictor = bool(predictor)
+        self._rk_lag = False         # set during `hydrogen.kencarp`'s iteration
         if linear not in ("auto", True, False):
             raise ValueError("linear must be 'auto', True or False")
         if coupling not in ("monolithic", "nested"):
@@ -940,31 +942,35 @@ class FEMModel(Model):
 
         When the policy keeps the current Jacobian, assembly is skipped and the
         KSP is told to reuse its factorisation (no refactor)."""
-        snes = prob.solver
-        J, P, (func, fargs, fkargs) = snes.getJacobian()
+        J, P, (func, fargs, fkargs) = prob.solver.getJacobian()
         fargs = fargs or ()
         fkargs = fkargs or {}
-        ksp = snes.getKSP()
+        # PETSc keeps the callback where Python's garbage collector cannot see
+        # it: a reference to the model or the solver in here would keep the
+        # whole model, and its MPI communicators (2048 per process), for ever.
+        ref = weakref.ref(self)
 
-        def assemble(x):
+        def assemble_in(snes, x, J, P):
+            self = ref()
             _t0 = time.perf_counter()
             func(snes, x, J, P, *fargs, **fkargs)
             self._jac_version += 1
             self.stats["jacobians"] += 1
             self.stats["t_jacobian"] += time.perf_counter() - _t0
-            ksp.getPC().setReusePreconditioner(False)
+            snes.getKSP().getPC().setReusePreconditioner(False)
             self._jac_valid[mode] = self._cur_jkey
 
-        def callback(_snes, x, _J, _P):
+        def callback(snes, x, J, P):
+            self = ref()
             if self._jac_policy == "newton" or self._jac_want.get(mode, True):
-                assemble(x)
+                assemble_in(snes, x, J, P)
                 self._jac_want[mode] = False
             else:
-                ksp.getPC().setReusePreconditioner(True)
+                snes.getKSP().getPC().setReusePreconditioner(True)
 
-        snes.setJacobian(callback, J, P)
+        prob.solver.setJacobian(callback, J, P)
         self._jac_assemble = getattr(self, "_jac_assemble", {})
-        self._jac_assemble[mode] = assemble
+        self._jac_assemble[mode] = lambda x: assemble_in(prob.solver, x, J, P)
 
     def _quadrature_rate(self, expr):
         """``D(expr)`` for a non-field expression (e.g. enthalpy ``H(T)``):
@@ -2258,6 +2264,14 @@ class FEMModel(Model):
     def _maybe_predict(self, args, mode):
         """Once per solve: move the dynamic fields to the extrapolated state."""
         state, self._pred_state = self._pred_state, None
+        if isinstance(state, np.ndarray):            # handed over by the stepper
+            if self._predictor and mode == "step":
+                self._unpack(state, [u.x.array for u in self._u.values()])
+                self._impose_init_bc_values()
+                self._xver += 1
+                self._memo = None
+                self.stats["predictions"] += 1
+            return
         if not self._predictor or state is None or mode != "step" or not self._uprev:
             return
         n_in = len(self._inputs)
@@ -2528,6 +2542,8 @@ class FEMModel(Model):
         prob.x.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
         jkey = (mode,) + tuple(float(a) for a in args[n_in + 2:])
         pol = self._jac_policy
+        if self._rk_lag and pol == "newton":
+            pol = "step"                 # the stages of a step share one Jacobian
         if pol == "adaptive":
             refreshed = self._adaptive_want(mode, jkey)
         else:
@@ -2838,6 +2854,73 @@ class FEMModel(Model):
             if n_own:
                 err = max(err, float(np.max(np.abs(est[:n_own]) / scale[:n_own])))
         self._trbdf2 = None
+        return self.comm.allreduce(err, op=MPI.MAX)
+
+    # --- Runge-Kutta stages (`hydrogen.kencarp`) ------------------------- #
+    # A stage solves ``u = X + h D(u)``: the closure with the scheme
+    # coefficients (1, 0, 1, 0), dt = h and the stage's known part X in the
+    # history slots.  ``D(expression)`` terms keep their own X and slope at
+    # the quadrature points, so what they conserve stays conserved.
+    @staticmethod
+    def _pack(arrays):
+        return np.concatenate(arrays) if arrays else np.zeros(0)
+
+    @staticmethod
+    def _unpack(vec, arrays):
+        i = 0
+        for a in arrays:
+            a[:] = vec[i:i + a.size]
+            i += a.size
+
+    def _rk_slots(self):
+        return ([f.x.array for f in self._uprev.values()]
+                + [q["prev"].x.array for q in self._qexprs])
+
+    def _ext_rk_fields(self):
+        """All field values, one vector (points of the start-value history)."""
+        return self._pack([u.x.array for u in self._u.values()])
+
+    def _ext_rk_start(self):
+        """``(x_n, slope at t_n)`` of the time-dependent quantities."""
+        return (self._pack(self._rk_slots()),
+                self._pack([f.x.array for f in self._udotprev.values()]
+                           + [q["rate_prev"].x.array for q in self._qexprs]))
+
+    def _ext_rk_stage(self, X, start):
+        """Prepare the stage with the known part ``X``; its solve starts from
+        the field values ``start``."""
+        self._unpack(X, self._rk_slots())
+        self._memo = None
+        self._invalidate_base()
+        self._pred_state = start
+
+    def _ext_rk_refresh(self):
+        """Build a new field Jacobian at the next iteration."""
+        self._jac_valid.clear()
+        self._jac_force = True
+
+    def _ext_rk_slope(self, h):
+        """Slope of the time-dependent quantities at the stage just solved."""
+        self._solve(self._root_args())
+        now = [self._u[name].x.array for name in self._uprev]
+        for q in self._qexprs:
+            H = fem.Function(q["Q"])
+            H.interpolate(q["expr_c"])
+            now.append(H.x.array)
+        return (self._pack(now) - self._pack(self._rk_slots())) / h
+
+    def _ext_rk_error(self, x_n, est):
+        """Largest estimate over the field DOFs, scaled like hydrogen's."""
+        err, i = 0.0, 0
+        for name in self._uprev:
+            x = self._u[name].x.array
+            old, e = x_n[i:i + x.size], est[i:i + x.size]
+            i += x.size
+            imap = self._V[name].dofmap
+            n_own = imap.index_map.size_local * imap.index_map_bs
+            if n_own:
+                scale = np.maximum(np.maximum(np.abs(old), np.abs(x)), self._fields[name].atol)
+                err = max(err, float(np.max(np.abs(e[:n_own]) / scale[:n_own])))
         return self.comm.allreduce(err, op=MPI.MAX)
 
     def _history_functions(self):

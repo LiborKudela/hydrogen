@@ -484,3 +484,82 @@ def test_coarse_grid_raises_cell_peclet_warning():
     with pytest.warns(UserWarning, match="[Pp]eclet"):
         _build_step_pipe(med, p=2.0e5, T0=300.0, dT=20.0, t_step=1.0,
                          m_flow=0.02, D=0.01, L=2.0, N=3)
+
+
+def _runtime_peclet(m_flow, L, N):
+    """Short run of a water pipe: (run-time Peclet warnings, the values the
+    check computed, channel, model)."""
+    med = _water_medium()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sys_ = _build_step_pipe(med, p=2.0e5, T0=300.0, dT=0.0, t_step=1e6,
+                                m_flow=m_flow, D=0.01, L=L, N=N)
+    ch = sys_["pipe"]["pipe"]
+    seen = []
+    orig = ch._max_cell_peclet_runtime
+
+    def spy(solved):
+        seen.append(orig(solved))
+        return seen[-1]
+
+    ch._max_cell_peclet_runtime = spy
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        # no flow seed: the start velocities differ from the solved ones
+        _run(sys_, med, 2.0e5, 300.0, stop=1.0, dt_max=0.5)
+    assert seen and None not in seen
+    return [w for w in got if "run-time cell" in str(w.message)], seen, ch, sys_
+
+
+def test_runtime_peclet_uses_the_solved_velocity():
+    """The check must see the flow the run solved for, not the start values."""
+    # fine at the 1 m/s of the build-time estimate, too coarse at the actual
+    # creeping flow (0.3 mm/s)
+    warned, seen, ch, m = _runtime_peclet(2.4e-5, L=0.04, N=10)
+    assert len(warned) == 1 and seen[-1] > 2.0
+    w = m.series("pipe.pipe.w_5")[-1]
+    assert w == pytest.approx(3e-4, rel=0.1)
+    assert abs(ch["w_5"].value - w) > 0.5 * w        # a start value misleads
+    alpha = ch._k_std / (ch._rho_std * ch._cp_std)
+    nu = ch._mu_std / ch._rho_std
+    pe = w * ch.L / ch.N / ch._dispersion_numeric(w, ch.D, alpha, nu)
+    assert seen[-1] == pytest.approx(pe, rel=0.15)     # std-state properties
+
+    # the other way round: too coarse at 1 m/s, fine at the actual 0.2 m/s
+    warned, seen, _, _ = _runtime_peclet(0.0157, L=2.0, N=3)
+    assert not warned and max(seen) < 2.0
+
+
+def test_runtime_diagnostics_are_polled_by_iter_run():
+    """The UI host steps `iter_run` directly; solved values reach the hook,
+    also of a variable eliminated from the Newton system."""
+    import sympy as sp
+    from hydrogen.model import DifferentialVariable, Variable
+    got = []
+
+    class Probe(Model):
+        def declare_components(self):
+            self.add_component("x", DifferentialVariable(1.0))
+            self.add_component("y", Variable(0.0))
+
+        def declare_equations(self):
+            return [self["der_x"].symbol + self["x"].symbol,
+                    self["y"].symbol - 3 * sp.exp(self["x"].symbol)]
+
+        def runtime_diagnostics(self, solved):
+            got.append(solved.read(self, lambda: [self["x"], self["y"]]))
+            return len(got) == 3
+
+    class Top(Model):
+        def declare_components(self):
+            self.add_component("p", Probe())
+
+    m = Top()
+    m.instantiate()
+    m.initialise()
+    gen = m.iter_run(strategy="fixed", dt=0.1)
+    for _ in range(5):
+        next(gen)
+    assert len(got) == 3                             # dropped once done
+    assert got[-1][0] == pytest.approx(np.exp(-0.3), rel=1e-3)
+    assert got[-1][1] == pytest.approx(3 * np.exp(got[-1][0]), rel=1e-9)

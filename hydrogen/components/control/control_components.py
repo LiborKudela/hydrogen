@@ -150,8 +150,14 @@ class _TimeSource(Block):
     def signal(self, t):  # pragma: no cover - overridden
         raise NotImplementedError
 
+    def signal_samples(self, t0, t1):
+        """``(times, values)`` inside ``(t0, t1)`` that show the signal's
+        shape, for the step-size look-ahead; None: probed at even points."""
+        return None
+
     def declare_components(self):
-        self.add_component('drive', Input(self.signal, self.unit))
+        self.add_component('drive', Input(self.signal, self.unit,
+                                          samples=self.signal_samples))
         self._add_output('y', init=self.signal(0.0), unit=self.unit)
 
     def declare_equations(self):
@@ -255,6 +261,16 @@ class Sine(_TimeSource):
             return self.offset
         return self.offset + self.amplitude * math.sin(
             2.0 * math.pi * self.freq * (t - self.start_time) + self.phase)
+
+    def signal_samples(self, t0, t1):
+        # Even probes of a long step could alias with the period, so resolve
+        # the first periods instead (a step over several never fits).
+        if t1 <= self.start_time or self.freq == 0.0:
+            return None
+        dt = min((t1 - t0) / 64, 1.0 / (16.0 * abs(self.freq)))
+        ts = max(t0, self.start_time) + dt * np.arange(1, 64)
+        ts = ts[ts < t1]
+        return ts, np.array([self.signal(t) for t in ts])
 
     def declare_events(self):
         # Switch-on at `start_time`: a kink (and a value jump if the initial
@@ -418,6 +434,13 @@ class CsvTable(_TimeSource):
                 return self.value_offset
             self._t, self._v = self._load()
         return float(np.interp(float(t), self._t, self._v))
+
+    def signal_samples(self, t0, t1):
+        # The rows are the corners of the signal: exact, however narrow.
+        if self._t is None:
+            return None
+        i, j = np.searchsorted(self._t, t0, "right"), np.searchsorted(self._t, t1, "left")
+        return self._t[i:j], self._v[i:j]
 
 
 # ---------------------------------------------------------------------------

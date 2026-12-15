@@ -41,6 +41,9 @@ from .caching import (
     save_lambdified_source,
 )
 from . import parallel as _parallel
+from .kencarp import strategy_kencarp4
+from .saveat import SaveAt, record_between
+from .lookahead import INPUT_TOL, InputLookahead
 from .numerics import (equilibrated_splu, fast_error_norm, fast_linear_solve,
                         fast_sparse_solve, fast_sparse_solve_cached, lambdify_compat)
 from .paramspec import cache_key_flag_names
@@ -506,18 +509,16 @@ def match_name_index(names, req):
     variable matching, so a convenient suffix (``"wall_0_0.C_1"``) resolves the
     same way everywhere.
     """
-    for i, n in enumerate(names):
-        if n == req:
-            return i
-    for i, n in enumerate(names):
-        if n.endswith("." + req) or n.endswith(req):
-            return i
-    return None
+    found = match_name_indices(names, req)
+    # "y" means tank.y, also where der_y comes first
+    return next((i for i in found if names[i] == req or names[i].endswith("." + req)),
+                found[0] if found else None)
 
 
 def match_name_indices(names, req):
     """All indices in ``names`` matching ``req`` (exact if any exact match
-    exists, otherwise every dotted-/bare-suffix match).
+    exists, otherwise every dotted-/bare-suffix match: ``"y"`` finds both
+    ``tank.y`` and ``tank.der_y``).
 
     Use this to gather a repeated, per-instance quantity -- e.g. every
     ``wall_*.m_dot_a_leak`` across a multi-segment pipe -- in one call.
@@ -525,8 +526,7 @@ def match_name_indices(names, req):
     exact = [i for i, n in enumerate(names) if n == req]
     if exact:
         return exact
-    return [i for i, n in enumerate(names)
-            if n.endswith("." + req) or n.endswith(req)]
+    return [i for i, n in enumerate(names) if n.endswith(req)]
 
 
 
@@ -779,6 +779,7 @@ class _StateRecord(Sequence):
                 run_vals.clear()
 
         for k, i in enumerate(idx):
+            i = i + len(self) if i < 0 else i
             if self._done[i]:
                 out[k] = self._data[i][cols]
                 continue
@@ -793,6 +794,31 @@ class _StateRecord(Sequence):
 
     def __reduce__(self):
         return (list, ([self._row(k) for k in range(len(self))],))
+
+
+class _SolvedValues:
+    """Reader of the last accepted step for `runtime_diagnostics` hooks.
+
+    ``Variable.value`` keeps the start value during a run, and an eliminated
+    variable has no solver slot; the record has both."""
+
+    def __init__(self, model):
+        self._model = model
+        self._index = None       # id(variable) -> raw column, on first use
+        self._cols = {}          # id(component) -> its columns
+
+    def read(self, component, variables):
+        """Solved values (array) of the list ``variables()`` returns; it is
+        called once per ``component`` and run.  Raises KeyError for a
+        variable that is not recorded."""
+        cols = self._cols.get(id(component))
+        if cols is None:
+            if self._index is None:
+                self._index = {id(v): i for i, v in
+                               enumerate(self._model.raw_vars_references)}
+            cols = self._cols[id(component)] = np.array(
+                [self._index[id(v)] for v in variables()], dtype=np.int64)
+        return self._model.record_columns(cols, [-1])[0]
 
 
 def _step_kernel(name):
@@ -5832,6 +5858,34 @@ class Model:
             self.set_t_values([0.0, 0.0, 0.0])
             self.next_step()
 
+    def _solve_rates(self, t, **newton):
+        """For models with FEM blocks: carry every state over to time ``t``
+        and solve for what may jump there -- rates, algebraic unknowns,
+        prescribed boundary values -- with the ``dt = 0`` solve of
+        :meth:`initialise`.  False, and the model unchanged, if that fails."""
+        snap = self._snapshot_state()
+        states = self._get_diff_state_indices()
+        # a nested block reports no convergence at dt = 0 (see `initialise`)
+        nested = any(b._coupling == "nested" for b in self._ext_blocks_list)
+        predictor, self._predictor = self._predictor, None
+        self.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)
+        self.values[self.n_v + states] = self.values[states]
+        self.set_dt(0.0)
+        self.set_t(t)
+        ok = False
+        try:
+            self.custom_solve(**newton)
+            ok = bool(np.all(np.isfinite(self.values[:self.n_v]))
+                      and (nested or self._last_solve_error_norm <= newton["tol"]))
+        except (*PropertyEvaluationError, ExternalSolveError, NewtonConvergenceFailure):
+            pass
+        finally:
+            self._predictor = predictor
+            self.set_scheme_coeffs(*_CN_COEFFS)
+        if not ok:
+            self._restore_state(snap)
+        return ok
+
     def _initial_vectors(self):
         """Start values of the unknowns and the parameter block (from the
         tree's `Variable` / `Parameter` objects)."""
@@ -6058,6 +6112,13 @@ class Model:
     _FLOOR_RMS = 0.1
     #: Newton start predictor while `iter_run` steps (`_StatePredictor`).
     _predictor = None
+    #: Step-size look-ahead on the inputs while `iter_run` steps.
+    _lookahead = None
+    #: `hydrogen.kencarp` state carried between steps.
+    _kencarp = None
+    #: ``saveat`` runs: ``(t, unknowns)`` at the inner stages of the last step
+    #: (`hydrogen.saveat`); None = not wanted.
+    _stage_nodes = None
 
     def _jac_step_h(self):
         """Effective implicit step ``a*dt`` the Jacobian's derivative rows
@@ -6217,6 +6278,10 @@ class Model:
                     st["failures"] += 1
                     if it >= max_iter:
                         st["max_iter_hits"] += 1
+                    # the next factorisation picks new pivots (SuperLU)
+                    # instead of refactoring with the kept ones, which may
+                    # have grown poor (`hydrogen.sparse_lu.PIVOT_TOL`)
+                    self._lu_last = None
 
         pred = self._predictor
         if pred is None:
@@ -6569,6 +6634,18 @@ class Model:
         _walk(self)
         self._diff_var_index_pairs_cache = pairs
         return pairs
+
+    def _get_diff_pair_arrays(self):
+        """`_get_diff_var_index_pairs` as two index arrays ``(state_idx,
+        der_idx)``; cached (the step strategies ask once per step).  Callers
+        must not modify them."""
+        pairs = self._get_diff_var_index_pairs()
+        cached = getattr(self, "_diff_pair_arrays_cache", None)
+        if cached is None or cached[0] is not pairs:
+            cached = (pairs, np.array([p[0] for p in pairs], dtype=int),
+                      np.array([p[1] for p in pairs], dtype=int))
+            self._diff_pair_arrays_cache = cached
+        return cached[1], cached[2]
 
     def _get_diff_state_indices(self):
         """Returns the state-vector indices of EVERY `DifferentialVariable`
@@ -7238,6 +7315,8 @@ class Model:
                             max_iter=max_iter, raise_on_no_convergence=True,
                             line_search=line_search)
         x_gamma = self.values[diff_state_idx].copy()
+        if self._stage_nodes is not None:
+            self._stage_nodes = [(float(self.get_t_value()), self.values[:nv].copy())]
         # Capture the trapezoidal-stage slope for the embedded estimate (only
         # for diff vars whose derivative companion survived reduction).
         f_gamma = (self.values[pair_der_idx].copy()
@@ -7385,7 +7464,7 @@ class Model:
             dt you'd accept, not a conservative one.
         strategy : str | dict | None
             One of `"predictor_corrector"` (default), `"derivative_limit"`,
-            `"richardson"`, or `"fixed"`.  Pass a dict to also set tuning
+            `"richardson"`, `"tr_bdf2"`, `"kencarp4"`, or `"fixed"`.  Pass a dict to also set tuning
             params, e.g. `{"name": "richardson", "tol_local": 1e-5}`.
         dt_min, dt_max : float
             Hard floor / ceiling.  `dt_max` defaults to `4 * dt_target`.
@@ -7436,7 +7515,8 @@ class Model:
                  dt_min=1e-9, dt_max=None, dt_start=None,
                  grow=1.5, shrink=0.5, max_retries=20,
                  relaxation=1.0, tol=1e-6, max_iter=100, line_search=False,
-                 event_eps=1e-6, jacobian=None):
+                 event_eps=1e-6, jacobian=None,
+                 input_tol=INPUT_TOL, saveat=None):
         """Generator kernel shared by `Model.run` and the service run loop.
 
         Each `next()` selects this step's `dt` (the adaptive `_dt_hint` clipped
@@ -7453,6 +7533,12 @@ class Model:
         those two boundaries spans only ``~2*event_eps`` of the jump, which is
         negligible.  Event clipping applies to the adaptive strategies only;
         `"fixed"` stepping keeps its constant `dt`.
+
+        Input changes that are NOT declared as events shorten the step too:
+        see ``input_tol`` in :meth:`run`.
+
+        ``saveat`` (see :meth:`run`) adds interpolated records inside long
+        steps; a yield is still one accepted step.
 
         The generator is intentionally OPEN-ended: it never decides when to stop.
         The driver loop owns ALL stop conditions (stop_time / steps / max_steps /
@@ -7514,12 +7600,25 @@ class Model:
         if order > 0 and getattr(self, "_ext_newton", None) is None:
             self._predictor = _StatePredictor(order)
             self._predictor.reset(self)
+        inputs = [ref[0] for ref in getattr(self, "_input_refs", None) or ()]
+        if inputs and input_tol and not is_fixed:
+            self._lookahead = InputLookahead(inputs, input_tol, event_eps,
+                                             t_start, stop_time)
+        save = None
+        if saveat is not None:
+            save = SaveAt(saveat)
+            save.warn_if_large(t_start, stop_time, 8 * len(self._record_slots()))
+            self._stage_nodes = []
         try:
             yield from self._iter_steps(is_fixed, dt, stop_time, dt_max, dt_min,
                                         grow, shrink, max_retries, relaxation,
                                         tol, max_iter, line_search, strategy,
-                                        init_target, boundaries, bptr, guard)
+                                        init_target, boundaries, bptr, guard,
+                                        2.0 * event_eps + guard, save)
         finally:
+            self._stage_nodes = None
+            look = self.__dict__.pop("_lookahead", None)
+            self.lookahead_stats = {"limited": look.limited if look else 0}
             pred = self.__dict__.pop("_predictor", None)
             if pred is not None:
                 self.predictor_stats = {"order": pred.order, "applied": pred.applied,
@@ -7527,8 +7626,19 @@ class Model:
 
     def _iter_steps(self, is_fixed, dt, stop_time, dt_max, dt_min, grow, shrink,
                     max_retries, relaxation, tol, max_iter, line_search,
-                    strategy, init_target, boundaries, bptr, guard):
+                    strategy, init_target, boundaries, bptr, guard, window,
+                    save):
         """The step loop of :meth:`iter_run`."""
+        # save points: FEM models step onto them, others interpolate
+        has_fields = bool(getattr(self, "_ext_blocks_list", ()))
+        land = save is not None and has_fields
+        fill = save is not None and not land
+        previous = None                  # (t, unknowns) before the last step
+        # Components that expose a `runtime_diagnostics(solved)` hook (e.g. the
+        # advective SegmentedChannel's cell-Peclet check) are polled after each
+        # committed step and dropped once they report they are done.
+        diag = self._collect_runtime_diagnostics()
+        solved = _SolvedValues(self) if diag else None
         while True:
             ctrl = self._run_ctrl
             live_stop = ctrl.get("stop_time", stop_time)
@@ -7559,28 +7669,64 @@ class Model:
                 bptr += 1
             if bptr < len(boundaries):
                 dt_try = min(dt_try, boundaries[bptr] - t)
+            if self._lookahead is not None:
+                dt_try = self._lookahead.limit(
+                    t, dt_try, _normalise_adaptive_strategy(live_strategy)[0])
+
+            if land:
+                points = save.between(t, t + dt_try)
+                if len(points):
+                    dt_try = points[0] - t
+            if fill:
+                start = (float(t), self.values[:self.n_v].copy())
+                self._stage_nodes = []
 
             adaptive_dt_max = (live_dt_max if live_dt_max is not None
                                else 4.0 * dt_try)
             t_step0 = time.perf_counter()
-            dt_used, info = self.solve_adaptive_step(
-                dt_try, strategy=live_strategy, dt_min=live_dt_min,
-                dt_max=adaptive_dt_max, grow=live_grow, shrink=live_shrink,
-                max_retries=live_max_retries, relaxation=live_relaxation,
-                tol=live_tol, max_iter=live_max_iter,
-                line_search=live_line_search)
+            # The window around an event with FEM blocks: no error control can
+            # step over a prescribed field value that jumps, and in so short a
+            # step the round-off of the fields' stored heat / dt swamps the
+            # interface flows.  Nothing but jumps happens in it, so go across.
+            crossed = (has_fields and bptr < len(boundaries)
+                       and boundaries[bptr] - t <= window
+                       and self._solve_rates(
+                           boundaries[bptr], relaxation=live_relaxation, tol=live_tol,
+                           max_iter=live_max_iter, line_search=live_line_search))
+            if crossed:
+                dt_used = boundaries[bptr] - t
+                info = {"strategy": "event", "rejections": 0, "metric": 0.0,
+                        "n_iters": self._last_solve_iters}
+                self._dt_hint = min(getattr(self, "_dt_hint", init_target), init_target)
+            else:
+                dt_used, info = self.solve_adaptive_step(
+                    dt_try, strategy=live_strategy, dt_min=live_dt_min,
+                    dt_max=adaptive_dt_max, grow=live_grow, shrink=live_shrink,
+                    max_retries=live_max_retries, relaxation=live_relaxation,
+                    tol=live_tol, max_iter=live_max_iter,
+                    line_search=live_line_search)
             step_wall_time = time.perf_counter() - t_step0
+            if fill:
+                points = save.between(t, float(self.get_t_value()))
+                if len(points):
+                    record_between(self, points, start, previous)
+                previous = start
             self.next_step(step_wall_time=step_wall_time,
                            step_error=info.get("metric", np.nan))
+            if diag:
+                diag = [c for c in diag if not c.runtime_diagnostics(solved)]
             # Extendable property tables grow to the accepted state (no-op
             # without them); the next step then evaluates inside the table.
             self._grow_media()
             pred = self._predictor
+            t_new = self.get_t_value()
+            at_event = any(abs(b - t_new) <= guard for b in boundaries[bptr:bptr + 1])
+            if at_event:
+                self._kencarp = previous = None  # no history across an event
             if pred is not None:
                 pred.paused = False
-                t_new = self.get_t_value()
-                if any(abs(b - t_new) <= guard for b in boundaries[bptr:bptr + 1]):
-                    pred.reset(self)            # an event: no history across it
+                if at_event:
+                    pred.reset(self)
                 else:
                     pred.prune(t_new)
             info = dict(info)
@@ -7593,7 +7739,8 @@ class Model:
             grow=1.5, shrink=0.5, max_retries=20,
             relaxation=1.0, tol=1e-6, max_iter=100, line_search=False,
             max_steps=None, wall_budget=None, on_step=None,
-            raise_on_no_convergence=True, event_eps=1e-6, jacobian=None):
+            raise_on_no_convergence=True, event_eps=1e-6, jacobian=None,
+            input_tol=INPUT_TOL, saveat=None):
         """Integrate from the current time, owning the whole step loop.
 
         This is the high-level driver for scripts/examples: it pulls steps from
@@ -7645,6 +7792,20 @@ class Model:
             Half-width of the crossing step forced around each explicit time
             event (see :meth:`iter_run`); the stepper lands at `te +/- event_eps`
             so it never integrates across a declared discontinuity.
+        input_tol : float
+            Look-ahead on the time-dependent inputs (adaptive strategies): a
+            step is shortened until each `Input` stays within this fraction of
+            its range of the curve through the points the step solves at, so a
+            short pulse is not stepped over (`hydrogen.lookahead`).  0 = off.
+            `model.lookahead_stats` counts the shortened steps.
+        saveat : float | sequence of float | None
+            Largest gap in the record: where a step is longer, the state is
+            also recorded at the multiples of this interval inside it (or at
+            the given times), interpolated through the step's stages without
+            extra solves (`hydrogen.saveat`).  Every accepted step stays in
+            the record, so short steps (events) are kept.  The added records
+            have ``step_wall_time`` nan.  Models with FEM blocks step onto the
+            save points instead.  None: the accepted steps only.
         jacobian : {"adaptive", "newton"} | None
             Newton Jacobian policy (sets `jacobian_policy`; None keeps it).
             ``"adaptive"`` (default) keeps the sparse factorisation across
@@ -7673,16 +7834,13 @@ class Model:
             dt_max=dt_max, dt_start=dt_start, grow=grow, shrink=shrink,
             max_retries=max_retries, relaxation=relaxation, tol=tol,
             max_iter=max_iter, line_search=line_search, event_eps=event_eps,
+            input_tol=input_tol, saveat=saveat,
             jacobian=jacobian)
 
         n_steps = 0
         n_rej = 0
         reason = "stop_time"
         err = None
-        # Components that expose a `runtime_diagnostics()` hook (e.g. the
-        # advective SegmentedChannel's cell-Peclet check) are polled after each
-        # committed step and dropped once they report they are done.
-        diag_components = self._collect_runtime_diagnostics()
         t_wall0 = time.perf_counter()
         while True:
             t = self.get_t_value()
@@ -7711,9 +7869,6 @@ class Model:
 
             n_steps += 1
             n_rej += int(info.get("rejections", 0))
-            if diag_components:
-                diag_components = [c for c in diag_components
-                                  if not c.runtime_diagnostics()]
             if on_step is not None:
                 cont = on_step(self, {
                     "step": n_steps, "t": self.get_t_value(),
@@ -7742,8 +7897,9 @@ class Model:
                 c.set_initial_time(t)
 
     def _collect_runtime_diagnostics(self):
-        """Recursively gather sub-components exposing a ``runtime_diagnostics()``
-        hook (polled by `run` after every committed step)."""
+        """Recursively gather sub-components exposing a
+        ``runtime_diagnostics(solved)`` hook (polled by `iter_run` after every
+        committed step; ``solved``: `_SolvedValues`)."""
         found = []
         for c in self.components.values():
             if hasattr(c, "runtime_diagnostics") and callable(
@@ -7830,6 +7986,8 @@ _DEFAULT_STRATEGY_PARAMS = {
     # ~2 implicit solves/step instead of 3, and without CN's trapezoidal ringing
     # on stiff/discontinuous transients.
     "tr_bdf2":            {"tol_local": 1e-4, "atol": 1e-8, "safety": 0.9, "order": 2},
+    # `kencarp4`: L-stable, stiffly accurate, fourth order (`hydrogen.kencarp`).
+    "kencarp4":           {"tol_local": 1e-4, "atol": 1e-8, "safety": 0.9},
 }
 
 
@@ -7885,6 +8043,34 @@ def predictor_order():
         return _PREDICTOR_ORDER
 
 
+def _constant_params(model):
+    """The parameter values that stay constant during a run unless somebody
+    sets them: a copy with the slots of time-varying inputs, and of the
+    parameters derived from others, zeroed."""
+    p = model.get_param_values().copy()
+    for _, i_cur, i_prev in getattr(model, "_input_refs", None) or ():
+        p[i_cur] = p[i_prev] = 0.0
+    derived = getattr(model, "_derived", None)
+    if derived is not None:
+        p[derived[0]] = 0.0
+    return p
+
+
+def _keep_within_bounds(model, x_plain):
+    """A predicted start past a physical bound keeps the value of ``x_plain``
+    there: Newton's bounded step only stops iterates moving towards a bound,
+    it does not pull back one that starts beyond it."""
+    b = getattr(model, "_var_bounds", None)
+    if b is None:
+        return
+    x = model.values[:model.n_v]
+    ilo, lo, ihi, hi = b
+    bad = ilo[x[ilo] < lo]
+    x[bad] = x_plain[bad]
+    bad = ihi[x[ihi] > hi]
+    x[bad] = x_plain[bad]
+
+
 class _StatePredictor:
     """Newton start values from the recently solved states.
 
@@ -7935,7 +8121,7 @@ class _StatePredictor:
     def record(self, model):
         t = float(model.get_t_value())
         x = model.values[:model.n_v].copy()
-        self.params = model.get_param_values().copy()
+        self.params = _constant_params(model)
         for k, tk in enumerate(self.ts):
             if abs(tk - t) <= 1e-12 * max(1.0, abs(t)):
                 self.ts[k], self.xs[k] = t, x
@@ -7961,8 +8147,7 @@ class _StatePredictor:
         if self.order <= 0 or self.paused or len(self.ts) < 2:
             return None
         x_plain = model.values[:model.n_v]
-        p = model.get_param_values()
-        if self.params is None or not np.array_equal(p, self.params):
+        if self.params is None or not np.array_equal(_constant_params(model), self.params):
             self.reset()
             return None
         t = float(model.get_t_value())
@@ -7994,16 +8179,7 @@ class _StatePredictor:
             return None
         x_new = model.values[:model.n_v]
         x_new[:] = guess
-        # A prediction past a physical bound keeps the plain value there:
-        # Newton's bounded step only stops iterates moving towards a bound,
-        # it does not pull back one that starts beyond it.
-        b = getattr(model, "_var_bounds", None)
-        if b is not None:
-            ilo, lo, ihi, hi = b
-            bad = ilo[x_new[ilo] < lo]
-            x_new[bad] = x_plain[bad]
-            bad = ihi[x_new[ihi] > hi]
-            x_new[bad] = x_plain[bad]
+        _keep_within_bounds(model, x_plain)
         self.applied += 1
         return x_plain
 
@@ -8107,8 +8283,7 @@ def _strategy_predictor_corrector(model, *, dt_target, dt_min, dt_max, grow, shr
             relaxation=relaxation, tol=tol, max_iter=max_iter,
             line_search=line_search,
             params={"rel_tol": params["tol_local"], "atol": params["atol"]})
-    state_idx = np.array([p[0] for p in pairs], dtype=int)
-    der_idx = np.array([p[1] for p in pairs], dtype=int)
+    state_idx, der_idx = model._get_diff_pair_arrays()
     tol_local = params["tol_local"]
     atol_global = params["atol"]
     atols = model._get_var_atols(atol_global)
@@ -8236,6 +8411,8 @@ def _strategy_richardson(model, *, dt_target, dt_min, dt_max, grow, shrink,
             model.set_prev_vars_values(snap["prev_values"])
             model.set_t_prev(snap["t_prev"])
             model._dt_hint = dt_next
+            if model._stage_nodes is not None:
+                model._stage_nodes = [(float(mid_snap["t"]), mid_snap["values"])]
             return dt, {"strategy": "richardson", "rejections": rejections,
                         "metric": err, "n_iters": model._last_solve_iters}
         rejections += 1
@@ -8272,8 +8449,7 @@ def _strategy_tr_bdf2(model, *, dt_target, dt_min, dt_max, grow, shrink,
             "set; use 'predictor_corrector' or 'richardson' for purely "
             "algebraic / derivative-limited control")
     pairs = model._get_diff_var_index_pairs()
-    pair_state_idx = np.array([p[0] for p in pairs], dtype=int)
-    pair_der_idx = np.array([p[1] for p in pairs], dtype=int)
+    pair_state_idx, pair_der_idx = model._get_diff_pair_arrays()
     tol_local = params["tol_local"]
     atol_global = params["atol"]
     safety = params["safety"]
@@ -8338,6 +8514,7 @@ _ADAPTIVE_STRATEGIES = {
     "predictor_corrector": _strategy_predictor_corrector,
     "richardson":          _strategy_richardson,
     "tr_bdf2":             _strategy_tr_bdf2,
+    "kencarp4":            strategy_kencarp4,
 }
 
 
@@ -8753,10 +8930,15 @@ class Input(Model):
                 return [C * der_T - G * (T_amb - T)]
     """
 
-    def __init__(self, func, unit=None, value=None):
+    def __init__(self, func, unit=None, value=None, samples=None):
+        """``samples(t0, t1) -> (times, values)``, optional: the points of the
+        signal inside ``(t0, t1)`` that show its shape (the step-size
+        look-ahead, `hydrogen.lookahead`, checks them; None, or returning
+        None: probed at even points)."""
         if not callable(func):
             raise TypeError("Input(func, ...) expects a callable t -> float")
         self.func = func
+        self.samples = samples
         self._unit = unit
         if value is None:
             v0 = float(func(0.0))

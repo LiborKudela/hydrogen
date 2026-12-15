@@ -247,8 +247,8 @@ each iteration solves one bordered linear system
 
 so there is no inner FEM Newton loop and no sensitivity solve -- the cost per
 iteration does not grow with the number of couplings.  hydrogen's reducers,
-lambdify and all time steppers (CN, Richardson, TR-BDF2, predictor-corrector)
-apply unchanged; TR-BDF2 / predictor-corrector also control the error on the
+lambdify and all time steppers (CN, Richardson, TR-BDF2, KenCarp4,
+predictor-corrector) apply unchanged; all but Richardson also control the error on the
 field DOFs.  Models without any FEM block never touch this path.
 `coupling="nested"` keeps the older scheme (field converged per evaluation,
 coupled through Schur sensitivities `dOut/du = L A^-1 dR/du`).
@@ -488,6 +488,26 @@ needle, roughly in impact order:
 - **Newton knobs** (shared by `initialise` / `solve_dae_step`): `relaxation` (drop
   to `0.5` for hard `t=0` solves), `tol`, `max_iter`,
   `raise_on_no_convergence`.
+- **`strategy={"name": "kencarp4", "tol_local": 1e-4}`**: an L-stable,
+  fourth-order method (KenCarp4, `hydrogen/kencarp.py`) that takes fewer, longer
+  steps than `"tr_bdf2"`.  About 3x faster at equal accuracy on an advective
+  temperature front (10,000 cells) and 2x on water hammer, where `dt_max` must
+  not hold it at the wave time; no gain on a boiling pipe.  Its longer steps
+  leave a larger error at the same `tol_local`, so use one about 10x smaller
+  than for `"tr_bdf2"`.  Works with FEM blocks too: fourth order in the fields,
+  one field Jacobian per step (20 -> 6 s against `"tr_bdf2"` on a 3-D slab with
+  the default `jacobian="newton"`; about equal with `"adaptive"` and Krylov).
+- **Dense output: `run(saveat=0.1)`** (also in the UI): no gap in the record is
+  longer than `saveat`.  Every accepted step stays in the record, so the short
+  steps at events are kept; inside a longer step the state is also recorded at
+  the multiples of `saveat` (or at the times of a list), interpolated through
+  the step's own stages.  No extra solves, and the steps do not change.  Models
+  with FEM blocks step onto the points instead.
+- **Inputs are never stepped over**: `run(...)` checks every time-dependent
+  input over the whole coming step and shortens it when the method would miss a
+  change (`input_tol=0.01`: 1 % of the input's range; 0 = off).  Table rows
+  are checked exactly; for a plain `Input(func)` declare very short pulses as
+  events (`declare_events`).
 - **Jacobian reuse: `run(jacobian="adaptive")`** (the default; also
   `Model.jacobian_policy`, and the *jacobian* option in the UI). The sparse LU of
   the Jacobian is kept across Newton iterations, TR-BDF2 stages and steps while

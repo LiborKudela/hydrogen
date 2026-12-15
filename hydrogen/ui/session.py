@@ -127,6 +127,7 @@ class SimulationSession:
         self._run_wall_base = 0.0
         self._run_phase_v: str | None = None
         self._run_phase: str | None = None
+        self._run_serial = 0              # launches so far (runs + continues)
         self._stopping = False            # a stop was requested; label the finish
         # Latest run status (from the host's throttled status/done events), for
         # the table's step / progress rows.
@@ -154,6 +155,10 @@ class SimulationSession:
         # log events (see :meth:`_forward_events`); read by the GUI to badge the
         # offending canvas nodes.
         self._warn_lock = threading.Lock()
+        # Taking events off the queue and folding them into the run phase is
+        # one operation: the live pump, the Simulate window and a launching
+        # worker all drain, and an older "running" must not land after "done".
+        self._event_lock = threading.RLock()
         self._component_warnings: dict[str, list[str]] = {}
         self._warnings_version = 0
 
@@ -213,6 +218,12 @@ class SimulationSession:
     def run_phase(self) -> str | None:
         """Host phase of the streaming run on the current model, or ``None``."""
         return self._run_phase
+
+    @property
+    def run_serial(self) -> int:
+        """Counts launches, so that a poller notices a run that started and
+        finished between two of its looks at :attr:`run_phase`."""
+        return self._run_serial
 
     @property
     def run_active(self) -> bool:
@@ -568,6 +579,7 @@ class SimulationSession:
         self._reset_run_wall()
         self._run_wall_t0 = time.monotonic()
         self._run_phase = "running"
+        self._run_serial += 1
         self._last_error = None
         # Reset run-status tracking so step/progress restart for this run.
         self._run_step = 0
@@ -577,9 +589,17 @@ class SimulationSession:
         self._run_stop_time = float(st) if st is not None else None
         log(f"starting run with {run_kw} … (streaming; keeps running in the "
             f"background)", "status")
-        ack = self._sysp.run(**stream_kw)
+        try:
+            ack = self._sysp.run(**stream_kw)
+        except Exception:
+            self._launch_failed()           # nothing runs: no event will come
+            raise
         self._drain(log)
         return ack
+
+    def _launch_failed(self):
+        self._run_phase = "stopped"
+        self._continuable = False
 
     def _dispatch_run_cmd(self, name: str):
         """Send a run-control command (``pause`` / ``resume`` / ``stop``) off the
@@ -642,13 +662,15 @@ class SimulationSession:
             self._run_wall_t0 = time.monotonic()
         self._run_wall_base = self.run_wall_time or 0.0
         self._run_phase = "running"
+        self._run_serial += 1
         self._continuable = False
 
         def go():
             try:
                 sysp.continue_run(stream=True, status_interval=status_interval)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._launch_failed()
+                self._last_error = {"kind": type(exc).__name__, "message": str(exc)}
 
         threading.Thread(target=go, name="hydrogen-run-continue",
                          daemon=True).start()
@@ -762,62 +784,71 @@ class SimulationSession:
         and fold streaming-run ``status`` / ``done`` events into
         :attr:`run_phase` as a side effect (so the phase stays fresh no matter
         which poller drains the queue)."""
-        for ev in sysp.poll_events():
-            etype = ev.get("type")
-            if etype == "log":
-                message = ev.get("message", "")
-                level = ev.get("level") or ""
-                is_warning = ("warn" in level.lower()
-                              or "warning" in message.lower())
-                if is_warning:
-                    comp = ev.get("component")
-                    where = ev.get("where")
-                    full = message + (f" ({where})" if where else "")
-                    tag = f" [{comp}]" if comp else ""
-                    log(f"  [warning{tag}] {full}", "warning")
-                    if comp:
-                        self._record_warning(comp, full)
-                else:
-                    log(f"  [host] {message}", "host")
-            elif etype == "error":
-                log(f"  [host error] {ev.get('kind')}: {ev.get('message')}",
-                    "error")
-                self._run_phase = "error"
-                self._last_error = {
-                    "kind": ev.get("kind"),
-                    "message": ev.get("message"),
-                    "diagnostic_summary": ev.get("diagnostic_summary"),
-                    "diagnostic_components": ev.get("diagnostic_components"),
-                    "has_diagnostic": bool(ev.get("has_diagnostic")),
-                }
-                summary = ev.get("diagnostic_summary")
-                if summary:
-                    log(f"  [diagnosis] {summary}", "error")
-                    log("  [diagnosis] Open Diagnostics (or the toolbar "
-                        "'Diagnose' button) for the full Jacobian post-mortem.",
-                        "host")
-            elif etype == "status":
-                phase = ev.get("phase")
-                if phase:
+        with self._event_lock:
+            for ev in sysp.poll_events():
+                etype = ev.get("type")
+                if etype == "log":
+                    message = ev.get("message", "")
+                    level = ev.get("level") or ""
+                    is_warning = ("warn" in level.lower()
+                                  or "warning" in message.lower())
+                    if is_warning:
+                        comp = ev.get("component")
+                        where = ev.get("where")
+                        full = message + (f" ({where})" if where else "")
+                        tag = f" [{comp}]" if comp else ""
+                        log(f"  [warning{tag}] {full}", "warning")
+                        if comp:
+                            self._record_warning(comp, full)
+                    else:
+                        log(f"  [host] {message}", "host")
+                elif etype == "error":
+                    log(f"  [host error] {ev.get('kind')}: {ev.get('message')}",
+                        "error")
+                    self._run_phase = "error"
+                    self._last_error = {
+                        "kind": ev.get("kind"),
+                        "message": ev.get("message"),
+                        "diagnostic_summary": ev.get("diagnostic_summary"),
+                        "diagnostic_components": ev.get("diagnostic_components"),
+                        "has_diagnostic": bool(ev.get("has_diagnostic")),
+                    }
+                    summary = ev.get("diagnostic_summary")
+                    if summary:
+                        log(f"  [diagnosis] {summary}", "error")
+                        log("  [diagnosis] Open Diagnostics (or the toolbar "
+                            "'Diagnose' button) for the full Jacobian post-mortem.",
+                            "host")
+                elif etype == "status":
+                    phase = ev.get("phase")
+                    if phase:
+                        self._run_phase = phase
+                    if "continuable" in ev:
+                        self._continuable = bool(ev["continuable"])
+                    if ev.get("stop_time") is not None:
+                        self._run_stop_time = float(ev["stop_time"])
+                    self._capture_run_stats(ev)
+                elif etype == "done":
+                    self._capture_run_stats(ev)
+                    # Prefer the phase the host reports; fall back to inferring a
+                    # user-requested stop vs. a natural finish.
+                    phase = ev.get("phase") or (
+                        "stopped" if self._stopping else "finished")
                     self._run_phase = phase
-                if "continuable" in ev:
-                    self._continuable = bool(ev["continuable"])
-                if ev.get("stop_time") is not None:
-                    self._run_stop_time = float(ev["stop_time"])
-                self._capture_run_stats(ev)
-            elif etype == "done":
-                self._capture_run_stats(ev)
-                # Prefer the phase the host reports; fall back to inferring a
-                # user-requested stop vs. a natural finish.
-                phase = ev.get("phase") or (
-                    "stopped" if self._stopping else "finished")
-                self._run_phase = phase
-                if "continuable" in ev:
-                    self._continuable = bool(ev["continuable"])
-                if ev.get("stop_time") is not None:
-                    self._run_stop_time = float(ev["stop_time"])
-                self._stopping = False
-                self._log_run_summary(ev, phase, log)
+                    if "continuable" in ev:
+                        self._continuable = bool(ev["continuable"])
+                    if ev.get("stop_time") is not None:
+                        self._run_stop_time = float(ev["stop_time"])
+                    self._stopping = False
+                    self._log_run_summary(ev, phase, log)
+                elif etype == "closed":         # the host is gone: no "done" follows
+                    if self.run_active:
+                        self._run_phase = "error"
+                        self._continuable = False
+                        self._last_error = {"kind": "HostConnectionError",
+                                            "message": "the host process ended"}
+                        log("  [host error] the host process ended during the run",
+                            "error")
 
     def _capture_run_stats(self, ev: dict):
         """Fold a host status/done event's step / total / time into the tracked

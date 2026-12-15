@@ -32,13 +32,22 @@ def test_fixed_step_cn_matches_analytic_and_probe():
     assert m.state_value("SlabPlant.slab.T_cold_avg") == pytest.approx(300.0, abs=1e-8)
 
 
-@pytest.mark.parametrize("strategy", ["richardson", "tr_bdf2", "predictor_corrector"])
+@pytest.mark.parametrize("strategy", ["richardson", "tr_bdf2", "predictor_corrector",
+                                      "kencarp4"])
 def test_adaptive_strategies(strategy):
     m = _plant()
     m.run(stop_time=40000.0, strategy=strategy, dt=500.0)
     t = m.get_t_value()
     assert t == pytest.approx(40000.0)
     assert m.state_value(Q) == pytest.approx(slab_Q_exact(t), rel=5e-3)
+
+
+def test_saveat_steps_onto_the_points():
+    m = _plant()
+    m.run(stop_time=20000.0, strategy="tr_bdf2", dt=500.0, saveat=3000.0)
+    t = [float(x) for x in m.record["time"]]
+    assert all(min(abs(x - k * 3000.0) for x in t) < 1e-6 for k in range(1, 7))
+    assert m.state_value(Q) == pytest.approx(slab_Q_exact(t[-1]), rel=5e-3)
 
 
 @pytest.mark.parametrize("coupling", ["monolithic", "nested"])
@@ -99,3 +108,16 @@ def test_predictor_and_fast_math_do_not_change_the_answer(coupling):
         assert m.state_value(PROBE) == pytest.approx(ref.state_value(PROBE), rel=1e-9)
     assert runs["pred"]["slab"].stats["predictions"] > 0
     assert runs["plain"]["slab"].stats["predictions"] == 0
+
+
+@pytest.mark.parametrize("coupling", ["monolithic", "nested"])
+def test_a_dropped_model_is_freed(coupling):
+    """Each FEM model holds about 20 of a process's 2048 MPI communicators."""
+    import gc
+    import weakref
+    m = _plant(coupling=coupling)
+    m.run(stop_time=2000.0, strategy="kencarp4", dt=500.0)
+    slab = weakref.ref(m["slab"])
+    del m
+    gc.collect()
+    assert slab() is None

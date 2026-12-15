@@ -77,6 +77,7 @@ class LiveController(QtCore.QObject):
         self._log_sink = None                # optional callable(msg, level)
         self._force_reconnect = False        # set by notify_model_ready (GUI thread)
         self._last_phase = None              # last phase we announced
+        self._last_serial = 0                # ... and the run it belonged to
         self._last_warn_ver = 0              # last session.warnings_version seen
         # Charts show only the *current run*: `_start_index` is where that run's
         # samples begin in the accumulated stream buffer (a re-run appends a
@@ -275,10 +276,16 @@ class LiveController(QtCore.QObject):
         if ver != self._last_warn_ver:
             self._last_warn_ver = ver
             self.warningsChanged.emit()
+        # Read the serial first: a launch between the two reads is then
+        # announced again on the next cycle rather than missed.
+        serial = getattr(self._session, "run_serial", 0)
         phase = self._session.run_phase
-        if phase != self._last_phase:
+        launched, self._last_serial = serial != self._last_serial, serial
+        # A short run can start and end between two cycles; its phase then
+        # equals the last one announced, but the buttons must hear of it.
+        if launched or phase != self._last_phase:
             prev, self._last_phase = self._last_phase, phase
-            if phase == "running" and prev != "paused":
+            if launched or (phase == "running" and prev != "paused"):
                 # New run: drop the previous run's samples, but keep this run's
                 # own t=0.  `initialise` records that t=0 (and the first step or
                 # two often stream in) *before* we observe the "running" phase,

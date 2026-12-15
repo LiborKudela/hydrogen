@@ -133,7 +133,8 @@ def main(argv):
         m = SlabPlant(n=(24, 3, 3), **kw)
         m.instantiate(lambda_cache_dir=False)
         m.initialise()
-        m.run(stop_time=30000.0, strategy="tr_bdf2", dt=500.0)
+        m.run(stop_time=30000.0, dt=500.0,
+              strategy=argv[2] if len(argv) > 2 else "tr_bdf2")
         out = {"Q": m.state_value("SlabPlant.slab.cold_side_Q_0"),
                "probe": m.state_value("SlabPlant.slab.T_probe"),
                "steps": len(m.record["time"])}

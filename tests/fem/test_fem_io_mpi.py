@@ -68,9 +68,10 @@ def test_field_store_and_checkpoint_roundtrip(tmp_path):
 
 
 @pytest.mark.slow
-def test_mpi_matches_serial():
-    s1 = _run(1, "slab")
-    s3 = _run(3, "slab")
+@pytest.mark.parametrize("strategy", ["tr_bdf2", "kencarp4"])
+def test_mpi_matches_serial(strategy):
+    s1 = _run(1, "slab", "direct", strategy)
+    s3 = _run(3, "slab", "direct", strategy)
     assert s3["steps"] == s1["steps"]
     assert s3["Q"] == pytest.approx(s1["Q"], rel=1e-9)
     assert s3["probe"] == pytest.approx(s1["probe"], rel=1e-9)
