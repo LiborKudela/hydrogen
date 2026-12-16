@@ -57,3 +57,5 @@ test-tutorials = { cmd = "python -m pytest --live -m tutorials", env = { PYTHONU
 test-bench = { cmd = "python -m pytest --live -m benchmarks", env = { PYTHONUNBUFFERED = "1" } }
 test-zoo = "python -m benchmarks.solver_zoo --tier full --jobs 7"   # stiff test set, full intervals
 test-fem = "python -m pytest tests/fem"
+# lines of code over the git history -> docs/plots/loc_history.png and .csv
+loc-history = "python tools/loc_history.py"
