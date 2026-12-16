@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 import hydrogen
+from hydrogen.service.host import STREAM_INTERVAL_S
 
 _SPEC = (
     Path(__file__).resolve().parent.parent
@@ -193,6 +194,32 @@ def test_vars_stream_independence_and_close():
 
         s1.close()
         system.stop()
+        system.close()
+    finally:
+        service.shutdown()
+
+
+def test_a_fast_run_sends_its_rows_in_batches():
+    """Rows of a fast run travel together, and none is missing at the end."""
+    service = hydrogen.start_host(workers=1)
+    try:
+        system = service.load_json(_SPEC)
+        system.instantiate(max_remove_trival_passes=2)
+        system.initialise(n=1)
+        stream = system.vars_stream()
+        stream.series("lag.y")
+        stream.update()                  # the t = 0 row sent on opening
+        t0 = time.monotonic()
+        system.run(dt=0.02, steps=400, stream=True)
+        while not any(ev.get("type") == "done" for ev in system.poll_events()):
+            assert time.monotonic() - t0 < 60.0
+            time.sleep(0.005)
+        elapsed = time.monotonic() - t0
+        # `done` follows the last rows, so everything is here now
+        chunks = [c for c in stream.poll() if c.get("type") == "stream_data"]
+        times = [t for c in chunks for t in c["time"]]
+        np.testing.assert_allclose(times, 0.02 * np.arange(1, 401), atol=1e-9)
+        assert len(chunks) <= elapsed / STREAM_INTERVAL_S + 4
         system.close()
     finally:
         service.shutdown()

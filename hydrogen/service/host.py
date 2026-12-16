@@ -278,15 +278,23 @@ class _capture_warnings:
 # ---------------------------------------------------------------------------
 
 
+#: Wall seconds between two sends of stream data while a run steps.  A send
+#: costs about as much whether it carries one row or fifty, so a fast model
+#: would otherwise spend a good part of its run on them.
+STREAM_INTERVAL_S = 0.05
+
+
 class _StreamState:
     """One open variable stream over a system's recorded history.
 
     A stream watches a fixed set of variables (resolved once to column indices)
     and ships their values + matching time points to the client in chunks.
     ``sent`` is the number of recorded rows already examined; the run loop
-    flushes everything appended since the last flush.  ``every`` subsamples on a
-    *global* record index (row ``i`` is emitted iff ``i % every == 0``) so the
-    sampling stays consistent across chunk boundaries.
+    flushes everything appended since the last flush, at most every
+    `STREAM_INTERVAL_S`, and whatever is left when it pauses or ends.
+    ``every`` subsamples on a *global* record index (row ``i`` is emitted iff
+    ``i % every == 0``) so the sampling stays consistent across chunk
+    boundaries.
 
     The ``scope`` chosen at open time only decides the initial ``sent`` cursor:
     ``"all"`` starts at 0 (backfills the whole history, then streams live data),
@@ -331,7 +339,7 @@ class _SystemRuntime:
         # it even after the model has moved on.
         self.last_diagnostic: dict | None = None
         # Open variable streams, keyed by stream id (see `_StreamState`). Each
-        # is flushed after every committed step in the run loop.
+        # is flushed at step boundaries of the run loop.
         self.streams: dict[str, _StreamState] = {}
         self._stream_counter = 0
 
@@ -989,7 +997,10 @@ class _Engine:
 
     def _handle_close_stream(self, rt, req_id, args):
         stid = args.get("stream_id")
-        existed = rt.streams.pop(stid, None) is not None
+        st = rt.streams.pop(stid, None)
+        existed = st is not None
+        if existed:
+            self._flush_stream(rt, st)           # rows since the last send
         self._reply(req_id, {"closed": stid, "existed": existed})
         if existed:
             self._bus.emit({"type": "stream_closed", "system_id": rt.id,
@@ -1201,11 +1212,13 @@ class _Engine:
             rt.paused_s = 0.0
             interval = rt.run_status_interval
             last_status = time.monotonic()
+            last_flush = float("-inf")           # the first step goes out at once
             while not _done(k):
                 self._drain_during_run(sel, rt)
                 # Honour a pause request at this step boundary: park here (still
                 # servicing resume/stop/status) until the UI resumes or stops.
                 if rt.pause_requested and not rt.stop_requested:
+                    self._flush_streams(rt)
                     self._wait_while_paused(sel, rt)
                 go = self._broadcast_control(not rt.stop_requested)
                 if not go:
@@ -1219,6 +1232,7 @@ class _Engine:
                     break
                 except Exception as exc:  # noqa: BLE001
                     rt.phase = "error"
+                    self._flush_streams(rt)      # the steps before the failure
                     # Capture a solver post-mortem at the failing state (best
                     # fidelity here -- later commands may have moved the model).
                     try:
@@ -1233,7 +1247,11 @@ class _Engine:
                 k += 1
                 rt.step = k
                 # Push any open variable streams (the live data channel).
-                self._flush_streams(rt)
+                if rt.streams:
+                    now = time.monotonic()
+                    if now - last_flush >= STREAM_INTERVAL_S:
+                        last_flush = now
+                        self._flush_streams(rt)
                 if stream:
                     if interval:
                         # real-time cadence, whatever the model's speed
@@ -1250,6 +1268,7 @@ class _Engine:
                     remaining = delay - (time.monotonic() - step_start)
                     if remaining > 0:
                         time.sleep(remaining)
+            self._flush_streams(rt)              # rows since the last send
 
         sel.close()
         model.clear_run_control()

@@ -600,3 +600,21 @@ def test_predictor_works_with_a_varying_input():
     m.initialise()
     out = m.run(strategy="tr_bdf2", stop_time=1.0, dt_start=0.01, dt_max=0.1)
     assert m.predictor_stats["applied"] >= out["steps"]
+
+
+@pytest.mark.parametrize("strategy", ["tr_bdf2", "kencarp4", "richardson"])
+def test_a_repeated_run_takes_the_same_steps(strategy):
+    """`initialise` forgets the step size the previous run ended with: the next
+    run starts from its own ``dt_start``."""
+    model = _build_decay_model()
+
+    def steps():
+        model.initialise()
+        dts = []
+        model.run(stop_time=2.0, strategy=strategy, dt_start=1e-3, dt_max=0.5,
+                  on_step=lambda m, info: dts.append(info["dt"]))
+        return dts
+
+    first = steps()
+    assert first[0] == pytest.approx(1e-3) and max(first) > 2e-3
+    assert steps() == first

@@ -5837,6 +5837,10 @@ class Model:
         self.set_t_values([0.0, 0.0, 0.0])
         self._ext_call("_ext_reset")
         self._drop_kept_lu()
+        # a run from here starts at its own `dt_start`, not at the step size
+        # (and step history) the previous run ended with
+        self.__dict__.pop("_dt_hint", None)
+        self._kencarp = None
         init_values, init_params = self._initial_vectors()
         self.set_vars_values(init_values)
         self.set_prev_vars_values(init_values)
