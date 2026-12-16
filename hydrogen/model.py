@@ -3982,8 +3982,13 @@ class Model:
         # medium ships scalar callables that don't tolerate broadcasting).
         try:
             min_vec = int(os.environ.get("HYDROGEN_VECTORISE_MIN", "8"))
+            # templates below the cutoff are still worth a compiled kernel
+            # (`_numba_jit_templates`), unless the cutoff was set by hand
+            self._compile_rare = "HYDROGEN_VECTORISE_MIN" not in os.environ
         except ValueError:
             min_vec = 8
+            self._compile_rare = True
+        self._rare_fused = set()
         # Per-template strategy: True -> vectorised, False -> per-instance loop.
         self._vec_template_use = [int(eqr.size) >= min_vec
                                   for eqr in self._vec_template_eq_rows]
@@ -4017,7 +4022,7 @@ class Model:
         # numba typing, silently keep the numpy path.
         if numba:
             _t0_numba = time.time()
-            if n_vec:
+            if n_vec or self._compile_rare:
                 self._numba_jit_templates(
                     prep_per_template, aditional_modules, cse)
             else:
@@ -4304,6 +4309,13 @@ class Model:
         instantiate.  Anything else (a property callback without a table, a
         numba typing failure) keeps the numpy path.  The numpy lambdas stay
         available (`_template_lambdas_numpy`) for the growth probe.
+
+        Rare templates (fewer instances than the vectorisation cutoff:
+        junctions, boundaries) get fused kernels too; one that cannot be
+        fused, e.g. because it calls CoolProp, stays per-instance, which is
+        faster than an array template at so few instances.  Their kernels
+        divide by numpy's rules, as the per-instance evaluation does: a valve
+        formula may divide by zero in a branch it then does not use.
         """
         try:
             import numba as _nb
@@ -4333,8 +4345,22 @@ class Model:
         from . import fused as _fused
         use_fused = _fused.enabled()
         deferred = {}
+
+        def no_table(name):
+            """Why property call ``name`` cannot be compiled (None: it can)."""
+            spec = getattr(medium_fns[name], "_hydrogen_numba_table", None)
+            if spec is None or kernel is None:
+                return f"{name} has no numba table"
+            med, prop, _comp = spec
+            if med.numba_table(prop) is None:
+                return f"{name}: {type(med).__name__} has no numba form (dome window?)"
+            return None
+
+        rare = {tid for tid, use_vec in enumerate(self._vec_template_use)
+                if not use_vec and self._vec_template_eq_rows[tid].size
+                } if use_fused and self._compile_rare else set()
         for tid, use_vec in enumerate(self._vec_template_use):
-            if not use_vec:
+            if not use_vec and tid not in rare:
                 continue
             prep = prep_per_template[tid]
             hit = self._numba_source_cached(prep, medium_fns, kernel)
@@ -4358,6 +4384,15 @@ class Model:
                     continue
                 except Exception:                     # noqa: BLE001 - rebuild below
                     pass
+            # asked of the residual first: its derivatives are the slow part
+            # of a template that then turns out not to compile
+            names = sorted({type(f).__name__ for f in prep["template"].atoms(sp.Function)}
+                           & set(medium_fns))
+            missing = next(filter(None, map(no_table, names)), None)
+            if missing is not None:
+                if tid not in rare:
+                    skipped.append((prep["label"], missing))
+                continue
             if prep["block"] is None:
                 ph = list(prep["args_mat"])
                 prep["block"] = [prep["template"]] + [sp.diff(prep["template"], p)
@@ -4372,14 +4407,10 @@ class Model:
             missing = None
             for call in sorted(calls, key=str):
                 name = type(call).__name__
-                spec = getattr(medium_fns[name], "_hydrogen_numba_table", None)
-                if spec is None or kernel is None:
-                    missing = f"{name} has no numba table"
+                missing = no_table(name)
+                if missing is not None:
                     break
-                med, prop, comp = spec
-                if med.numba_table(prop) is None:
-                    missing = f"{name}: {type(med).__name__} has no numba form (dome window?)"
-                    break
+                med, prop, comp = medium_fns[name]._hydrogen_numba_table
                 key = (id(med), prop)
                 if key not in tables:
                     g = len(tables)
@@ -4388,7 +4419,8 @@ class Model:
                 sub[call] = sp.Function(name)(*call.args, *tables[key][2],
                                               sp.Integer(comp))
             if missing is not None:
-                skipped.append((prep["label"], missing))
+                if tid not in rare:
+                    skipped.append((prep["label"], missing))
                 continue
             block = tuple(expr.xreplace(sub) for expr in prep["block"]) if sub \
                 else tuple(prep["block"])
@@ -4408,7 +4440,8 @@ class Model:
                     _numba_warm(jit, fetch, prep["n_ph"])  # eager compile / cache load
                     from_disk = _fused.cache_hits(jit)
             except Exception as exc:                  # typing/lowering error
-                skipped.append((prep["label"], f"{type(exc).__name__}: {exc}"))
+                if tid not in rare:
+                    skipped.append((prep["label"], f"{type(exc).__name__}: {exc}"))
                 continue
             self._template_lambdas[tid] = _with_tables(jit, fetch) if groups else jit
             n_ok += 1
@@ -4421,11 +4454,21 @@ class Model:
             call_names = sorted({type(c).__name__ for c in calls})
             self._save_numba_source(prep, fn, group_names, call_names)
             self._numba_export[tid] = (*self._function_source(fn), group_names, call_names)
-        n_fused, n_fcached = self._setup_fused(deferred, skipped)
+        n_fused, n_fcached = self._setup_fused(deferred, skipped, rare)
+        self._rare_fused = rare & set(self._fused)
+        for tid in self._rare_fused:
+            self._vec_template_use[tid] = True
+        for tid in rare - self._rare_fused:             # per-instance, as before
+            self._template_lambdas[tid] = self._template_lambdas_numpy[tid]
+            self._numba_export.pop(tid, None)
+        if self._rare_fused:                            # their numpy twins now take arrays
+            self._patch_vectorised_globals(self._template_lambdas_numpy, aditional_modules)
         n_ok = len(self._numba_export)
         n_cached += n_fcached
         n_vec = sum(self._vec_template_use)
         print(f"  [numba: {n_ok}/{n_vec} vectorised templates jitted"
+              + (f", {len(self._rare_fused)} of them below the cutoff"
+                 if self._rare_fused else "")
               + (f" ({n_fused} fused)" if use_fused else "")
               + f" in {time.time() - t0:.1f} s ({n_cached} from the disk cache)"
               + (f"; {len(skipped)} kept numpy path" if skipped else "")
@@ -4475,7 +4518,10 @@ class Model:
         elif self._raw_sub_dst.size:
             raw_sub = self._function_source(self._get_lambdified_raw_subs())
         return {
-            "plain": {k: getattr(self, k) for k in self._PLAN_ATTRS},
+            "plain": {**{k: getattr(self, k) for k in self._PLAN_ATTRS},
+                      # the other ranks have no fused kernels
+                      "_vec_template_use": [u and tid not in self._rare_fused for tid, u
+                                            in enumerate(self._vec_template_use)]},
             "improved": [raw_index[s] for s in self.improved_vars],
             "templates": [self._function_source(fn) for fn in
                           (getattr(self, "_template_lambdas_numpy", None)
@@ -4559,14 +4605,15 @@ class Model:
             setattr(self, attr, None)
         return all_modules
 
-    def _setup_fused(self, deferred, skipped):
+    def _setup_fused(self, deferred, skipped, rare=()):
         """Build the fused kernels (`hydrogen.fused`) of every numba template
         in `_numba_export` into one generated module and compile them now,
         with representative argument types.  ``deferred``: ``{tid: (jit,
         fetch, n_ph)}`` of array templates whose warm-up compile was left for
         here -- a template whose fused kernels fail is warmed (compiled) as an
         array template instead, and one that fails that too goes back to its
-        numpy lambda (appended to ``skipped``).  Returns ``(n_fused,
+        numpy lambda (appended to ``skipped``).  ``rare`` ones are only
+        tried as fused kernels.  Returns ``(n_fused,
         n_from_disk)``."""
         from . import fused as _fused
         self._fused = {}
@@ -4579,7 +4626,9 @@ class Model:
                     continue
                 try:
                     parts[tid] = _fused.kernel_sources(
-                        tid, src, calls, getattr(self, "_numba_inline", None))
+                        tid, src, calls, getattr(self, "_numba_inline", None),
+                        # as in the per-instance evaluation these replace
+                        numpy_division=tid in rare)
                 except Exception as exc:              # noqa: BLE001 - array template
                     why[tid] = f"fused: {type(exc).__name__}: {exc}"
         mod = None
@@ -4638,9 +4687,11 @@ class Model:
             self._fused[tid] = (full, res, fetch, probe)
         self._fused_refused = {tid: w for tid, w in why.items() if tid not in self._fused}
         for tid, w in sorted(self._fused_refused.items()):
+            if tid in rare:
+                continue
             print(f"    - template {tid} not fused (array template kept): {w[:200]}")
         for tid, (jit, fetch, n_ph) in deferred.items():
-            if tid in self._fused:
+            if tid in self._fused or tid in rare:
                 continue
             try:
                 _numba_warm(jit, fetch, n_ph)

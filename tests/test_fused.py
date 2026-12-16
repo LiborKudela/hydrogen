@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import sympy as sp
 
 import hydrogen as hd
 from hydrogen import fused
@@ -210,6 +211,9 @@ def _run(m, so, stop=2.0):
 
 def test_fused_model_is_bit_identical_to_array_templates(cache_dir, monkeypatch):
     monkeypatch.setenv("HYDROGEN_FUSED_POW", "0")      # rounding-level rewrite off
+    # rare templates replace per-instance numpy scalars, not array templates
+    # (equal to rounding: the test below)
+    monkeypatch.setenv("HYDROGEN_VECTORISE_MIN", "8")
     m_f, so = _fill_model(monkeypatch, True)
     assert m_f._fused and set(m_f._fused) == set(m_f._numba_export)
     assert not m_f._fused_refused
@@ -224,6 +228,22 @@ def test_fused_model_is_bit_identical_to_array_templates(cache_dir, monkeypatch)
     assert m_f["pipe_1"].medium.n_extensions >= 1
     assert s_f["steps"] == s_a["steps"]
     np.testing.assert_array_equal(v_f, v_a)
+
+
+def test_rare_templates_of_a_real_model_agree_to_rounding(cache_dir, monkeypatch):
+    _no_cutoff(monkeypatch)
+    m, so = _fill_model(monkeypatch, True)
+    assert m._rare_fused and not m._fused_refused
+    monkeypatch.setenv("HYDROGEN_VECTORISE_MIN", "8")
+    ref, _ = _fill_model(monkeypatch, True)
+    v = np.asarray(ref.values, dtype=float)
+    a, b = m._lambdified_jac_values(v), ref._lambdified_jac_values(v)
+    np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-300)
+    (s, x), (s0, x0) = _run(m, so), _run(ref, so)
+    assert s["steps"] == s0["steps"]
+    n = m.n_v
+    np.testing.assert_allclose(x[:n] / m.var_scales, x0[:n] / m.var_scales,
+                               rtol=1e-6, atol=1e-7)
 
 
 def test_fused_kernels_load_from_the_disk_cache(cache_dir, monkeypatch):
@@ -438,3 +458,82 @@ def test_run_kernels_covers_every_item_once_and_propagates_errors():
     finally:
         parallel.PAR_ITEMS_PER_THREAD = items
         parallel.set_threads(1)
+
+
+class _Rare(hd.Model):
+    """Every equation occurs once: far below the vectorisation cutoff."""
+
+    def __init__(self, rhs):
+        self.rhs = rhs
+        super().__init__()
+
+    def declare_components(self):
+        self.add_component("x", hd.DifferentialVariable(1.0))
+        self.add_component("y", hd.Variable(0.5))
+
+    def declare_equations(self):
+        x, y, dx = self["x"].symbol, self["y"].symbol, self["der_x"].symbol
+        return [y - self.rhs(x) + 0.1 * y ** 3, dx + y * x ** 2]
+
+
+def _rare(rhs, fns=None):
+    m = _Rare(rhs)
+    with contextlib.redirect_stdout(io.StringIO()):
+        m.instantiate(numba=True, aditional_modules=[fns] if fns else [])
+        m.initialise()
+        m.run(stop_time=1.0, dt=0.05, strategy={"name": "kencarp4"})
+    return m
+
+
+def _no_cutoff(monkeypatch):
+    monkeypatch.delenv("HYDROGEN_VECTORISE_MIN", raising=False)
+
+
+def test_rare_templates_get_fused_kernels(cache_dir, monkeypatch):
+    _no_cutoff(monkeypatch)
+    m = _rare(lambda x: sp.exp(-x))
+    assert m._rare_fused and m._rare_fused == set(m._fused)
+    assert all(m._vec_template_use[t] for t in m._rare_fused)
+    monkeypatch.setenv("HYDROGEN_VECTORISE_MIN", "8")      # set by hand: obeyed
+    old = _rare(lambda x: sp.exp(-x))
+    assert not old._rare_fused and not old._fused
+    np.testing.assert_allclose(m.values, old.values, rtol=1e-10, atol=1e-12)
+    v = np.array(old.values)
+    for a, b in zip((m.lambdified_eqs(v), m._lambdified_jac_values(v)),
+                    (old.lambdified_eqs(v), old._lambdified_jac_values(v))):
+        np.testing.assert_allclose(a, b, rtol=1e-14, atol=1e-15)
+
+
+def test_rare_kernels_divide_like_the_per_instance_path(cache_dir, monkeypatch):
+    """``1 / 0`` in a branch that is not used must not stop the solve."""
+    _no_cutoff(monkeypatch)
+    m = _rare(lambda x: sp.Piecewise((1 / (x - 2), x > 3), (sp.exp(-x), True)))
+    assert m._rare_fused
+    v = np.array(m.values)
+    v[[a.name for a in m.active_vars_references].index("x")] = 2.0
+    with np.errstate(all="ignore"):
+        r, j = m.lambdified_eqs(v), m._lambdified_jac_values(v)
+    assert np.isfinite(r).all() and np.isfinite(j).all()
+
+
+def test_rare_templates_calling_python_stay_per_instance(cache_dir, monkeypatch):
+    """A property function without a table cannot be compiled: its callback
+    must go on seeing plain numbers."""
+    _no_cutoff(monkeypatch)
+    seen = set()
+
+    class slow(sp.Function):
+        def fdiff(self, argindex=1):
+            return -slow(self.args[0])
+
+    def value(x):
+        seen.add(np.ndim(x))
+        return np.exp(-x)
+    m = _rare(slow, {"slow": value})
+    kept = [t for t, use in enumerate(m._vec_template_use) if not use]
+    assert kept and m._rare_fused and not set(kept) & set(m._fused)
+    assert all(m._template_lambdas[t] is m._template_lambdas_numpy[t] for t in kept)
+    assert not set(kept) & set(m._numba_export)
+    assert seen == {0}
+    ref = _rare(lambda x: sp.exp(-x))
+    np.testing.assert_allclose(m.values, ref.values, rtol=1e-9, atol=1e-12)

@@ -598,18 +598,23 @@ def _apply_inline(text, mode):
     return text
 
 
-def kernel_sources(tid, src, call_names, inline=None):
+def kernel_sources(tid, src, call_names, inline=None, numpy_division=False):
     """``(full, residual, probe, free names)``: the sources of template
     ``tid``'s fused kernels, from its numba template source
     (`Model._numba_export`).  ``inline``: an `INLINE_MODES` key (None: the
-    default).  Raises ValueError when the source does not have the expected
-    shape."""
+    default).  ``numpy_division``: ``x / 0`` gives inf or NaN, as in the
+    numpy template, instead of raising.  Raises ValueError when the source
+    does not have the expected shape."""
     inline = check_inline(inline)
     call_names = set(call_names)
     full, f1 = _kernel(f"fused_full_{tid}", src, call_names, "full")
     res, f2 = _kernel(f"fused_res_{tid}", src, call_names, "res")
     probe, f3 = _kernel(f"fused_probe_{tid}", src, call_names, "probe")
-    return _apply_inline(full, inline), _apply_inline(res, inline), probe, f1 | f2 | f3
+    srcs = [_apply_inline(full, inline), _apply_inline(res, inline), probe]
+    if numpy_division:
+        srcs = [t.replace("@njit(cache=True, nogil=True)",
+                          '@njit(cache=True, nogil=True, error_model="numpy")', 1) for t in srcs]
+    return *srcs, f1 | f2 | f3
 
 
 def _free_name_line(name):

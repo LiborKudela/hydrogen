@@ -530,7 +530,8 @@ needle, roughly in impact order:
 - **Env vars**: `HYDROGEN_LAMBDA_CACHE` (cache dir; `""`/`"0"` disables),
   `HYDROGEN_PARALLEL_LAMBDIFY` (worker count for parallel codegen),
   `HYDROGEN_VECTORISE_MIN` (min instances/template before the vectorised evaluator
-  engages, default 8).
+  engages, default 8; with numba, rarer templates still get a compiled kernel
+  where possible, unless this is set).
 
 ## Notes & limitations
 
