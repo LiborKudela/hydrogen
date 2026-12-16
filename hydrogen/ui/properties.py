@@ -35,6 +35,12 @@ class PropertiesDialog(QtWidgets.QDialog):
         header.setWordWrap(True)
         outer.addWidget(header)
 
+        if self._spec.get("note"):
+            note = QtWidgets.QLabel(self._spec["note"])
+            note.setWordWrap(True)
+            note.setOpenExternalLinks(True)
+            outer.addWidget(note)
+
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         body = QtWidgets.QWidget()

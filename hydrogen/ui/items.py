@@ -73,6 +73,8 @@ def nearest_on_rect(rect: QtCore.QRectF, p: QtCore.QPointF) -> QtCore.QPointF:
     whichever of the four edges is nearest the cursor)."""
     x = min(max(p.x(), rect.left()), rect.right())
     y = min(max(p.y(), rect.top()), rect.bottom())
+    if not rect.contains(p):
+        return QtCore.QPointF(x, y)
     d = {"l": abs(p.x() - rect.left()), "r": abs(p.x() - rect.right()),
          "t": abs(p.y() - rect.top()), "b": abs(p.y() - rect.bottom())}
     edge = min(d, key=d.get)
@@ -110,11 +112,15 @@ class PortItem(QtWidgets.QGraphicsEllipseItem):
         self._update_tooltip()
 
         self._label = QtWidgets.QGraphicsSimpleTextItem(name, self)
-        lf = self._label.font()
-        lf.setPointSize(7)
-        self._label.setFont(lf)
+        self._label.setFont(self.name_font())
         self._label.setBrush(QtGui.QColor(theme.current().port_label))
         self._reposition_label()
+
+    @staticmethod
+    def name_font() -> QtGui.QFont:
+        font = QtGui.QFont(QtWidgets.QApplication.font())
+        font.setPointSize(7)
+        return font
 
     def restyle(self):
         """Re-apply the port label colour for the active theme."""
@@ -126,27 +132,40 @@ class PortItem(QtWidgets.QGraphicsEllipseItem):
             hint = "port position locked"
         else:
             hint = "Ctrl+drag to reposition"
-        self.setToolTip(f"{self.pname}  ·  {self.kind}  ({hint})")
+        what = (self.node.entry.get("port_hints") or {}).get(self.pname)
+        self.setToolTip(f"{self.pname}  ·  {self.kind}  ({hint})"
+                        + (f"\n{what}" if what else ""))
 
-    def _reposition_label(self):
-        """Anchor the label outside whichever edge the port sits on, so it never
-        overlaps the block: above on top, below on bottom, beside on sides."""
-        rect = self.node.rect()
-        p = self.pos()
-        br = self._label.boundingRect()
-        eps = 0.5
-        if abs(p.y() - rect.top()) < eps:          # top edge -> above the dot
-            self._label.setPos(-br.width() / 2, -br.height() - 8)
-        elif abs(p.y() - rect.bottom()) < eps:     # bottom edge -> below the dot
-            self._label.setPos(-br.width() / 2, 8)
-        elif self.node._icon_only and (abs(p.x() - rect.right()) < eps or self.side == 1):
-            self._label.setPos(10, -br.height() / 2)  # right edge -> outside right
-        elif self.node._icon_only:
-            self._label.setPos(-10 - br.width(), -br.height() / 2)  # left -> outside left
-        elif abs(p.x() - rect.right()) < eps or self.side == 1:
-            self._label.setPos(-10 - br.width(), -br.height() / 2)  # right -> left
-        else:                                      # left edge -> right of the dot
-            self._label.setPos(10, -br.height() / 2)
+    def _reposition_label(self, taken=()) -> QtCore.QRectF:
+        """Put the name inside the block, upright, beside the dot, whichever way
+        the block is turned; a line further in where it would cover a name in
+        ``taken``, and outside a block too narrow for it.  Gives the place, in
+        scene coordinates."""
+        box = self._label.boundingRect()
+        inward = -self.out_dir()
+        sideways = abs(inward.x()) > 0.5
+        width = self.node.sceneTransform().mapRect(self.node.rect()).width()
+        self.name_inside = not sideways or box.width() + 16.0 < 0.45 * width
+        if not self.name_inside:
+            inward = -inward
+        reach = 10.0 + (box.width() if sideways else box.height()) / 2
+        for _line in range(4):
+            middle = self.scenePos() + inward * reach
+            place = QtCore.QRectF(0, 0, box.width(), box.height())
+            place.moveCenter(middle)
+            if sideways or not any(place.intersects(t) for t in taken):
+                break
+            reach += box.height()
+        self._room = reach + (box.width() if sideways else box.height()) / 2 + 4.0
+        turn, ok = self.sceneTransform().inverted()
+        if ok:    # (the text is turned upright about its own middle)
+            self._label.setPos(turn.map(middle) - box.center())
+        return place
+
+    def name_room(self) -> float:
+        """How far the name reaches into the block from the edge."""
+        shown = self.node._port_labels_visible and self.name_inside
+        return self._room if shown else 10.0
 
     def move_to_cursor(self, scene_pos: QtCore.QPointF):
         """Drag the port along the node's edge, following the cursor."""
@@ -157,7 +176,8 @@ class PortItem(QtWidgets.QGraphicsEllipseItem):
         self.setPos(pt)
         self.side = 1 if pt.x() >= rect.center().x() else -1
         self._reposition_label()
-        node._keep_text_upright()                 # keep label upright if rotated
+        node._keep_text_upright()                 # place the names anew
+        node.update()                             # the symbol makes room for them
         node._canvas.refresh_connections(node)
 
     def scene_center(self) -> QtCore.QPointF:
@@ -328,13 +348,14 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         self._fill = domain_color(entry["domain"])
         self._icon = icon_renderer(entry.get("icon"))   # None -> generic box render
         self._is_control = entry.get("domain") == "control"
-        # ``icon_only`` is declared on the component class as ``UI_ICON_ONLY``
-        # and surfaced through the catalog; control blocks are icon-only by
-        # convention whenever they ship a symbol.
-        self._icon_only = self._icon is not None and (
-            bool(entry.get("icon_only")) or self._is_control
-        )
-        self._ports_locked = self._icon_only
+        self._right_ports = frozenset(entry.get("right_ports") or ())
+        # A component that names its ``UI_RIGHT_PORTS`` gets a tall card with a
+        # header; any other with a symbol a small one, with the symbol between
+        # the port names.  ``UI_ICON_ONLY`` there puts signal and heat ports on
+        # the top edge, as P&ID symbols have them.
+        self._icon_only = self._icon is not None and not self._right_ports
+        self._ports_on_top = bool(entry.get("icon_only"))
+        self._ports_locked = False
         self._hovered = False
         self._hover_corner: str | None = None
         self._resize_corner: str | None = None
@@ -429,6 +450,10 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             port._update_tooltip()
 
     # --- ports -------------------------------------------------------------- #
+    def _on_right(self, port_name: str) -> bool:
+        return (port_name in self._right_ports or "*" in self._right_ports
+                or port_on_right(port_name))
+
     def rebuild_ports(self, specs: list[tuple[str, str]] | None = None):
         self.refresh_param_labels()
         scene = self.scene()
@@ -447,27 +472,46 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             # for two introspection builds.
             _ok, specs, is_dyn, diffs = introspect(self.type_name, self.medium, self.params)
             self._set_dynamics(is_dyn, diffs)
-        left = [s for s in specs if not port_on_right(s[0])]
-        right = [s for s in specs if port_on_right(s[0])]
+        left = [s for s in specs if not self._on_right(s[0])]
+        right = [s for s in specs if self._on_right(s[0])]
 
         rows = max(len(left), len(right), 1)
         if self._icon_only:
-            width = 150.0
-            height = 78.0
+            width, height = 150.0, 78.0
+            if not self._ports_on_top:
+                height = max(height, self.ROW_H * (rows + 1))
         else:
             width = max(190.0, self._title.boundingRect().width() + 28)
             height = self.HEADER_H + rows * self.ROW_H + 6
             if self._icon is not None:           # give the symbol room to breathe
                 height = max(height, self.HEADER_H + self.ICON_BODY_H)
+            if self._right_ports:                # long names beside the symbol
+                names = QtGui.QFontMetricsF(PortItem.name_font())
+                width = max(width, 280.0, 130.0 + sum(
+                    max((names.horizontalAdvance(s[0]) for s in side), default=0.0)
+                    for side in (left, right)))
         if self._custom_size is not None:
             width = max(width, self._custom_size[0], self.MIN_W)
             height = max(height, self._custom_size[1], self.MIN_H)
         self.setRect(0, 0, width, height)
         if self._icon_only:
             self._place_icon_ports(specs)
+            # long names: keep room for the symbol between them
+            need = 74.0 + sum(max((p._label.boundingRect().width() + 16.0
+                                   for p in self.port_items
+                                   if p._edge_dir_local().x() == side), default=10.0)
+                              for side in (-1.0, 1.0))
+            if self._custom_size is None and need > width:
+                for port in self.port_items:
+                    if port.pname not in self._port_layout:
+                        port.setX(port.x() * need / width)
+                self.setRect(0, 0, need, height)
         else:
             self._place_side(left, x=0.0, align_left=True)
             self._place_side(right, x=width, align_left=False)
+        for port in self.port_items:     # moved when the block had another size
+            if port.pname in self._port_layout:
+                port.setPos(nearest_on_rect(self.rect(), port.pos()))
         # Freshly built ports default to a visible label; honour the toggle.
         if not self._port_labels_visible:
             for port in self.port_items:
@@ -493,7 +537,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             self.port_items.append(port)
 
     def _place_icon_ports(self, specs):
-        if self._is_control:
+        if not self._ports_on_top:
             self._place_control_icon_ports(specs)
             return
 
@@ -545,8 +589,8 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
 
     def _place_control_icon_ports(self, specs):
         rect = self.rect()
-        left = [s for s in specs if not port_on_right(s[0])]
-        right = [s for s in specs if port_on_right(s[0])]
+        left = [s for s in specs if not self._on_right(s[0])]
+        right = [s for s in specs if self._on_right(s[0])]
 
         for i, (name, kind) in enumerate(left):
             y = rect.top() + rect.height() * (i + 1) / (len(left) + 1)
@@ -684,7 +728,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             else:
                 value_text = f"{value}"
             unit = field.get("unit")
-            if unit:
+            if unit and unit != "1":            # "1" = dimensionless
                 value_text += f" {unit}"
             name_item.setText(f"{name} =")
             value_item.setText(value_text)
@@ -711,7 +755,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             texts.append(name_item)
             texts.append(value_item)
         for pi in self.port_items:
-            texts.extend(pi.childItems())
+            texts.append(pi._label)
         for it in texts:
             tc = it.boundingRect().center()
             tt = QtGui.QTransform()
@@ -720,6 +764,9 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             tt.rotate(-self._rot)
             tt.translate(-tc.x(), -tc.y())
             it.setTransform(tt)
+        names = []
+        for pi in self.port_items:
+            names.append(pi._reposition_label(names))
         self._place_title_text()
         self._place_param_labels()
         self._sync_label_hover_brushes()
@@ -885,15 +932,21 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         if not ok:
             return None
         bbox = self.sceneTransform().mapRect(self.rect())
-        if self._icon_only:
-            body = bbox.adjusted(4.0, 4.0, -4.0, -4.0)
-        else:
-            body = QtCore.QRectF(
-                bbox.left() + 12.0,
-                bbox.top() + self.HEADER_H + 8.0,
-                max(1.0, bbox.width() - 24.0),
-                max(1.0, bbox.height() - self.HEADER_H - 18.0),
-            )
+        free = bbox.adjusted(10.0, 6.0, -10.0, -6.0) if self._icon_only else (
+            bbox.adjusted(12.0, self.HEADER_H + 8.0, -12.0, -10.0))
+        body = QtCore.QRectF(free)             # what the port names leave
+        for port in self.port_items:
+            out, room = port.out_dir(), port.name_room()
+            if out.x() < -0.5:
+                body.setLeft(max(body.left(), bbox.left() + room))
+            elif out.x() > 0.5:
+                body.setRight(min(body.right(), bbox.right() - room))
+            elif out.y() < -0.5:
+                body.setTop(max(body.top(), bbox.top() + room))
+            else:
+                body.setBottom(min(body.bottom(), bbox.bottom() - room))
+        if body.width() < 12.0 or body.height() < 12.0:
+            body = free
         # The icon still rotates with the block. For quarter-turns, local width
         # becomes visual height and local height becomes visual width.
         if self._rot % 180:
@@ -901,40 +954,20 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         else:
             available = QtCore.QRectF(0.0, 0.0, body.width(), body.height())
         fitted = self._fit(icon_size, available)
-        center = inv.map(body.center())
+        # in the middle of the block as far as the names allow
+        wide, high = fitted.width(), fitted.height()
+        if self._rot % 180:
+            wide, high = high, wide
+        middle = QtCore.QPointF(
+            min(max(free.center().x(), body.left() + wide / 2), body.right() - wide / 2),
+            min(max(free.center().y(), body.top() + high / 2), body.bottom() - high / 2))
+        center = inv.map(middle)
         return QtCore.QRectF(
             center.x() - fitted.width() / 2.0,
             center.y() - fitted.height() / 2.0,
             fitted.width(),
             fitted.height(),
         )
-
-    #: Source symbols whose control signal enters the reservoir circle on the
-    #: left: ``{type_name: control-port name}``.  Both icons share the same
-    #: viewBox (0 0 120 60) with a circle at x=40, r=20 -> left tangent x=20.
-    _CONTROL_GUIDE_SOURCES = {
-        "hydrogen.thermofluid.PressureSource": "p_set",
-        "hydrogen.thermofluid.MassSource": "m_set",
-    }
-
-    def _draw_source_control_guide(self, painter, icon_rect: QtCore.QRectF):
-        port_name = self._CONTROL_GUIDE_SOURCES.get(self.type_name)
-        if port_name is None:
-            return
-        port = next((p for p in self.port_items if p.pname == port_name), None)
-        if port is None:
-            return
-        pen = QtGui.QPen(kind_color("signal_real"), 1.6)
-        pen.setStyle(QtCore.Qt.DashLine)
-        pen.setCapStyle(QtCore.Qt.RoundCap)
-        painter.setPen(pen)
-        # The icon uses viewBox 0 0 120 60 and a circle at x=40, r=20; the left
-        # tangent is x=20, on the vertical centreline.
-        target = QtCore.QPointF(
-            icon_rect.left() + icon_rect.width() * (20.0 / 120.0),
-            icon_rect.center().y(),
-        )
-        painter.drawLine(port.pos(), target)
 
     def rotate_by(self, degrees: int):
         self._rot = (self._rot + degrees) % 360
@@ -1172,6 +1205,40 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         painter.drawEllipse(QtCore.QPointF(cx, cy + r * 0.52), 0.9, 0.9)
         painter.restore()
 
+    _progress = None
+
+    def set_progress(self, progress):
+        """Work on this component to show in its lower edge: ``(text, part
+        done 0..1, failed)``, or None."""
+        if progress != self._progress:
+            self._progress = progress
+            self.update()
+
+    def _draw_progress(self, painter, rect):
+        if self._progress is None:
+            return
+        text, part, failed = self._progress
+        c = theme.current()
+        strip = QtCore.QRectF(rect.left() + 8, rect.bottom() - 24, rect.width() - 16, 20)
+        painter.save()
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor(c.node_card))
+        painter.drawRect(strip)
+        bar = QtCore.QRectF(strip.left(), strip.bottom() - 6, strip.width(), 5)
+        painter.setBrush(QtGui.QColor(c.grid))
+        painter.drawRoundedRect(bar, 2.5, 2.5)
+        painter.setBrush(QtGui.QColor("#c0392b" if failed else c.badge_dynamic))
+        if failed or part > 0:
+            painter.drawRoundedRect(QtCore.QRectF(
+                bar.left(), bar.top(), bar.width() * (1.0 if failed else part), 5), 2.5, 2.5)
+        font = painter.font()
+        font.setPointSizeF(7.0)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor("#334155"))
+        painter.drawText(QtCore.QRectF(strip.left(), strip.top(), strip.width(), 13),
+                         QtCore.Qt.AlignCenter, text)
+        painter.restore()
+
     def _draw_resize_handles(self, painter):
         if self._hover_corner is None and self._resize_corner is None:
             return
@@ -1207,17 +1274,16 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
 
         if self._icon is not None:
             if self._icon_only:
-                if self._is_control or selected or self._hovered:
-                    border = color if selected else QtGui.QColor(c.node_icon_border)
-                    painter.setPen(QtGui.QPen(border, w))
-                    painter.setBrush(QtCore.Qt.NoBrush)
-                    painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 8, 8)
+                painter.setPen(QtGui.QPen(color, w))
+                painter.setBrush(QtGui.QColor(c.node_card_hover if self._hovered
+                                              else c.node_card))
+                painter.drawRoundedRect(rect, 9, 9)
                 body = self._visual_icon_rect(self._icon.defaultSize())
                 if body is not None:
                     self._icon.render(painter, body)
-                    self._draw_source_control_guide(painter, body)
                 self._draw_dynamic_badge(painter, rect)
                 self._draw_warning_badge(painter, rect)
+                self._draw_progress(painter, rect)
                 self._draw_resize_handles(painter)
                 return
 
@@ -1236,6 +1302,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
                 self._icon.render(painter, body)
             self._draw_dynamic_badge(painter, rect)
             self._draw_warning_badge(painter, rect)
+            self._draw_progress(painter, rect)
             self._draw_resize_handles(painter)
             return
 
@@ -1244,6 +1311,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         painter.drawRoundedRect(rect, 9, 9)
         self._draw_dynamic_badge(painter, rect)
         self._draw_warning_badge(painter, rect)
+        self._draw_progress(painter, rect)
         self._draw_resize_handles(painter)
 
 

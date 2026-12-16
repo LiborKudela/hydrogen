@@ -377,6 +377,13 @@ class Battery(FEMModel):
 * **Install**: dolfinx is not pip-installable -- use the project-local pixi env
   (`pixi install`, `pixi run test-fem`).  Core hydrogen does not import it.
 
+In the UI: `SandBattery` (catalogue domain *power*) is a ready component with a
+FEM block. *Plots → Add 3-D view* shows the mesh and fields of any FEM block of
+the running model, with a cut plane and a time slider; *Show mesh…* in the
+component's right-click menu shows the mesh before a run. The same data is
+available from a client: `fem_blocks`, `fem_mesh`, `fem_snapshots`, `fem_field` and
+`fem_history` on a loaded system, also during a run. Worked guide: `tutorials/sand_battery/`.
+
 See `tutorials/fem_sand_battery.py` (sand battery + air pipe + PID heater) and
 `tests/fem/` (analytic, energy-conservation, MPI and restart checks).
 
@@ -402,6 +409,7 @@ under the git-ignored `local_results/tutorials/`, overridable via
 | `host_client/run_client.py` | Drive a host from a separate (UI) process, live chart |
 | `h2_permeation_pressurize/` | Author a model, save JSON, run it locally and via a host |
 | `fem_sand_battery.py` | 3-D FEM sand battery coupled to a 1-D air pipe and a PID heater (pixi env) |
+| `sand_battery/` | A sand battery charged by photovoltaics, in the UI: geometry, mesh, power limiter, 3-D view (pixi env, internet once) |
 
 ## Benchmarks
 

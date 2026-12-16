@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mixed volume in a loop. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="20" y="7" width="40" height="46" rx="10" fill="#cfe2f3"/>
+  <path d="M5 30H16M12 26L16 30L12 34" stroke="#2f6db5" stroke-width="2.4"/>
+  <path d="M64 30H75M71 26L75 30L71 34" stroke="#2f6db5" stroke-width="2.4"/>
+  <path d="M50 25a11 11 0 1 0 1 9M51 18v7h-7" stroke="#2f6db5"/>
+</svg>

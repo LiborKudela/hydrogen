@@ -47,15 +47,18 @@ Design (actor / request-reply over one socket):
 from __future__ import annotations
 
 import itertools
+import os
 import queue
 import socket
+import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
 from typing import Iterator
 
-from .protocol import ProtocolError, recv_msg, send_msg
+from .protocol import ProtocolError, recv_msg, send_msg, unpack_array
 
 # Sentinel pushed onto every per-system event queue when the connection drops,
 # so a blocked `events()` generator wakes up instead of hanging forever.
@@ -694,6 +697,12 @@ class Stream:
         return False
 
 
+def _unpacked(d: dict) -> dict:
+    """A reply with its packed arrays as NumPy arrays."""
+    return {k: unpack_array(v) if isinstance(v, dict) and "base64" in v else v
+            for k, v in d.items()}
+
+
 class SystemProxy:
     """A handle to one model loaded on the host (keyed by ``system_id``)."""
 
@@ -853,6 +862,46 @@ class SystemProxy:
     def status(self) -> dict:
         """Lifecycle phase + last-solve diagnostics."""
         return self._conn.call("status", system_id=self.system_id)
+
+    # --- FEM blocks: meshes and fields to look at -------------------------
+    # All of these also work while a run is going on.
+
+    def fem_blocks(self) -> dict:
+        """The model's FEM blocks: ``{path: {"fields": {name: {"unit", "mesh",
+        "components"}}, "meshes": {id: {"regions", "points", "cells"}},
+        "surfaces": [...]}}``.  Available once instantiated."""
+        return self._conn.call("fem_blocks", system_id=self.system_id)
+
+    def fem_mesh(self, block: str, mesh: str = "") -> dict:
+        """A block's mesh: arrays ``points`` (n x 3), ``cells`` (VTK node
+        order) and ``region`` (index into ``regions``) per cell, the tagged
+        ``facets`` with ``surface`` (index into ``surfaces``) and ``patch``
+        (index into ``patches``, the parts coupled to one 1-D segment each, or
+        -1), ``dofs`` per field, and ``cell_type``.  ``mesh`` is the id a field names in
+        `fem_blocks`."""
+        return _unpacked(self._conn.call("fem_mesh", system_id=self.system_id,
+                                         block=block, mesh=mesh))
+
+    def fem_snapshots(self, block: str) -> dict:
+        """``{"times": [...], "version": n}`` of the stored fields; ``version``
+        changes when a new run starts the history again."""
+        return self._conn.call("fem_snapshots", system_id=self.system_id, block=block)
+
+    def fem_field(self, block: str, field: str, index: int = -1) -> dict:
+        """One field at the stored time ``index`` (-1: the latest): its
+        ``time``, ``index`` and ``values``, one row per mesh point."""
+        return _unpacked(self._conn.call("fem_field", system_id=self.system_id,
+                                         block=block, field=field, index=index))
+
+    def fem_history(self, block: str, field: str, version=None, after=None, times=()) -> dict:
+        """What a viewer that keeps its own copy of a field still lacks:
+        `fem_snapshots` with ``got``, the times sent, and ``values``, one row per
+        time (None: nothing).  ``version`` and ``after`` are the history and the
+        last time it knows, ``times`` older ones it wants.  The answer is limited
+        in size, so ask again until nothing is missing."""
+        return _unpacked(self._conn.call("fem_history", system_id=self.system_id,
+                                         block=block, field=field, version=version,
+                                         after=after, times=list(times)))
 
     def diagnose(self, top_k: int = 12, fresh: bool = False) -> dict:
         """Solver post-mortem: why aren't the residuals converging?
@@ -1066,9 +1115,9 @@ def start_host(
     program with ``launcher`` / add flags with ``launcher_args``); rank 0 owns
     the socket and the other ranks follow it.
 
-    The host binds an ephemeral localhost port that we pick here and pass in,
-    then we poll-connect until it is accepting (or the process dies / we time
-    out).
+    The host binds a free localhost port and writes its number to a file, which
+    we wait for (or the process dies / we time out).  Were the port picked
+    here, another program could take it before the host is up.
 
     ``quiet`` (default) sends the host's own stdout to ``/dev/null`` -- its
     ``print`` diagnostics still reach the client as ``log`` events, so this just
@@ -1078,13 +1127,10 @@ def start_host(
     """
     python = python or sys.executable
 
-    # Reserve a free localhost port, then release it for the host to bind.
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.bind((host, 0))
-    port = probe.getsockname()[1]
-    probe.close()
-
-    base = [python, "-m", "hydrogen.service", "--host", host, "--port", str(port)]
+    folder = tempfile.mkdtemp(prefix="hydrogen-host-")
+    port_file = os.path.join(folder, "port")
+    base = [python, "-m", "hydrogen.service", "--host", host, "--port", "0",
+            "--port-file", port_file]
     if workers > 1:
         if launcher == "mpirun":
             # the launcher of this Python's MPI: a system `mpirun` earlier on
@@ -1098,25 +1144,34 @@ def start_host(
         cmd = base
 
     stdout = subprocess.DEVNULL if quiet else None
-    proc = subprocess.Popen(cmd, env=env, stdout=stdout)
-
-    deadline = time.time() + connect_timeout
-    while True:
-        try:
-            sock = socket.create_connection((host, port), timeout=2.0)
-            break
-        except OSError:
-            if proc.poll() is not None:
-                raise HostConnectionError(
-                    f"hydrogen host exited (code {proc.returncode}) before "
-                    f"accepting a connection; command was: {' '.join(cmd)}"
-                )
-            if time.time() > deadline:
-                proc.kill()
-                raise TimeoutError(
-                    f"hydrogen host did not start within {connect_timeout}s"
-                )
-            time.sleep(0.1)
+    if workers > 1:
+        # the ranks share the cores: without this every rank's BLAS starts a
+        # thread per core (FEM solves then run many times slower)
+        env = dict(os.environ if env is None else env)
+        env.setdefault("OMP_NUM_THREADS", "1")
+    try:
+        proc = subprocess.Popen(cmd, env=env, stdout=stdout)
+        deadline = time.time() + connect_timeout
+        while True:
+            try:
+                with open(port_file) as f:
+                    port = int(f.read())
+                sock = socket.create_connection((host, port), timeout=2.0)
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    raise HostConnectionError(
+                        f"hydrogen host exited (code {proc.returncode}) before "
+                        f"accepting a connection; command was: {' '.join(cmd)}"
+                    )
+                if time.time() > deadline:
+                    proc.kill()
+                    raise TimeoutError(
+                        f"hydrogen host did not start within {connect_timeout}s"
+                    )
+                time.sleep(0.05)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
     # `create_connection` leaves its connect timeout (2s) on the socket. Clear
     # it so the long-lived connection blocks indefinitely: the background reader

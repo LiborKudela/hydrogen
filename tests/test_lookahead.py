@@ -128,3 +128,29 @@ def test_limit_is_close_to_the_feature_and_never_zero():
     assert 10.0 <= h < 11.0                       # just past the kink
     jump = InputLookahead([Input(lambda t: float(t >= 1.0))], 0.01, 1e-6, 0.0, 20.0)
     assert jump.limit(1.0 - 1e-9, 5.0, "tr_bdf2") == 1e-6
+
+
+def test_round_off_of_a_ramp_after_the_stop_time_does_not_hold_the_run():
+    # its value is 0 but for round-off, which no step represents
+    late = SmoothRamp(height=1.0, duration=300.0, start_time=5400.0)
+    assert 0 < np.ptp([late.signal(t) for t in np.linspace(0, 3600, 500)]) < 1e-12
+    ts, ys, _, _ = _run(late, stop=3600.0, dt_max=900.0)
+    assert len(ts) < 60 and np.abs(ys).max() < 1e-9
+
+
+def test_a_pulse_is_seen_through_noise():
+    rng = np.random.default_rng(0)
+    noise = dict()
+
+    def f(t):
+        pulse = 1.0 if 50.0 <= t <= 51.0 else 0.0
+        return pulse + 1e-3 * noise.setdefault(t, rng.uniform(-1, 1))
+
+    look = InputLookahead([Input(f)], 1e-4, 1e-6, 0.0, 100.0)
+    t, steps, sizes = 0.0, 0, []
+    while t < 100.0 and steps < 500:
+        dt = look.limit(t, min(20.0, 100.0 - t), "tr_bdf2")
+        sizes.append((t, dt))
+        t, steps = t + dt, steps + 1
+    assert t == pytest.approx(100.0)
+    assert any(50.0 <= a <= 51.0 for a, _ in sizes), "stepped over the pulse"

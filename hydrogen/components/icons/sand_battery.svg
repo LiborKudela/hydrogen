@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Sand battery: insulated drum, two gas pipes through it, a heater rod. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" fill="none"
+     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round"
+     stroke-linejoin="round">
+  <rect x="8" y="10" width="64" height="60" rx="5"/>
+  <rect x="16" y="18" width="48" height="44" fill="#e8d3a2"/>
+  <line x1="27" y1="10" x2="27" y2="70"/>
+  <line x1="53" y1="10" x2="53" y2="70"/>
+  <polyline points="40,25 35,31 45,37 35,43 45,49 40,55" stroke="#c0392b"/>
+</svg>

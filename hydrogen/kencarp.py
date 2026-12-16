@@ -59,6 +59,10 @@ KAPPA = 0.05
 THETA_REFRESH = 0.2
 #: Iterations before a stage is handed to the full Newton solve.
 MAX_ITER = 5
+#: iterations of the damped Newton that a stage falls back to: after so many a
+#: shorter step is cheaper than going on (far from a solution it can wander for
+#: all of `max_iter`)
+MAX_FALLBACK_ITER = 25
 #: Length of the Euler step that gives the first slope, as a fraction of dt.
 SLOPE_STEP = 1e-4
 #: Start values: polynomial through at most this many solved states.
@@ -188,6 +192,7 @@ class _Step:
         scales = getattr(model, "var_scales", None)
         self.w_all = 1.0 / np.maximum(np.abs(x), 1.0 if scales is None else scales)
         self.iters = 0
+        self.measuring = False     # in `slope`
 
     def _norm(self, delta):
         square, largest = step_kernel("weighted_square_sum"), step_kernel("weighted_max")
@@ -234,7 +239,10 @@ class _Step:
             self._set_fields(X, start)
         m._drop_kept_lu()
         self.hist.theta = None
-        m.custom_solve(raise_on_no_convergence=True, **self.newton)
+        newton = dict(self.newton)
+        if not self.measuring:
+            newton["max_iter"] = min(newton["max_iter"], MAX_FALLBACK_ITER)
+        m.custom_solve(raise_on_no_convergence=True, **newton)
         self.iters += m._last_solve_iters
         return _with_fields(m, m.values[:nv].copy())
 
@@ -309,10 +317,12 @@ class _Step:
         t, e = self.snap["t"], SLOPE_STEP * h
         # the division by e magnifies what Newton leaves
         target, self.target = self.target, self.target * SLOPE_STEP
+        self.measuring = True
         try:
             y = self.solve(self.x0, e, t, self.hist.pts[-1][1])
         finally:
             self.target = target
+            self.measuring = False
         self.m._drop_kept_lu()
         return self._slopes(y, self.x0, e)
 

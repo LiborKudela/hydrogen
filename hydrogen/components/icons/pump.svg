@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pump. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="40" cy="30" r="22" fill="#cfe2f3"/>
+  <path d="M32 17v26l22-13z" fill="#2f6db5"/>
+</svg>

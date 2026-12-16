@@ -1,0 +1,433 @@
+{
+ "format": "hydrogen-ui-project",
+ "version": 2,
+ "hydrogen_version": "0.1.0",
+ "canvas": {
+  "nodes": [
+   {
+    "comp_id": "air_supply",
+    "type": "hydrogen.thermofluid.PressureSource",
+    "x": -900,
+    "y": 60,
+    "medium": "Air",
+    "params": {
+     "p_source": 104325.0,
+     "T_source": 293.15,
+     "A": 0.005
+    }
+   },
+   {
+    "comp_id": "valve",
+    "type": "hydrogen.thermofluid.Valve",
+    "x": -560,
+    "y": 60,
+    "medium": "Air",
+    "params": {
+     "D": 0.03,
+     "Kv": 10.0,
+     "flow_law": "gas",
+     "opening": 0.0
+    }
+   },
+   {
+    "comp_id": "battery",
+    "type": "hydrogen.power.SandBattery",
+    "x": -170,
+    "y": -60,
+    "medium": "Air",
+    "params": {
+     "d_sand": 0.7,
+     "h_sand": 1.0,
+     "t_insulation": 0.2,
+     "n_pipes": 8,
+     "d_pipe": 0.025,
+     "pipe_ring": 0.65,
+     "n_rods": 6,
+     "d_rod": 0.03,
+     "rod_ring": 0.35,
+     "mesh_around": 6,
+     "probes": [
+      {
+       "__type__": "ProbePoint",
+       "name": "core",
+       "r": 0.0,
+       "angle": 0.0,
+       "z": 0.5
+      },
+      {
+       "__type__": "ProbePoint",
+       "name": "edge",
+       "r": 0.3,
+       "angle": 0.0,
+       "z": 0.5
+      }
+     ]
+    }
+   },
+   {
+    "comp_id": "ambient",
+    "type": "hydrogen.thermofluid.PressureOutlet",
+    "x": 230,
+    "y": 60,
+    "medium": "Air",
+    "params": {
+     "p_ambient": 101325.0,
+     "T_ambient": 293.15
+    }
+   },
+   {
+    "comp_id": "pv",
+    "type": "hydrogen.power.PhotovoltaicsPVGIS",
+    "x": -900,
+    "y": -440,
+    "medium": null,
+    "params": {
+     "latitude": 49.2247,
+     "longitude": 16.5746,
+     "start": "2020-06-30 03:00",
+     "peak_power": 5000.0
+    }
+   },
+   {
+    "comp_id": "T_limit",
+    "type": "hydrogen.control.Constant",
+    "x": -900,
+    "y": -190,
+    "medium": null,
+    "params": {
+     "k": 773.15,
+     "unit": "K"
+    }
+   },
+   {
+    "comp_id": "limiter",
+    "type": "hydrogen.control.PID",
+    "x": -660,
+    "y": -190,
+    "medium": null,
+    "params": {
+     "kp": 0.02,
+     "ki": 0.0001,
+     "Tf": 60.0,
+     "y_start": 1.0,
+     "limited": true,
+     "y_min": 0.0,
+     "y_max": 1.0,
+     "Ni": 50.0
+    }
+   },
+   {
+    "comp_id": "heater_power",
+    "type": "hydrogen.control.Product",
+    "x": -420,
+    "y": -330,
+    "medium": null,
+    "params": {
+     "unit": "W"
+    }
+   },
+   {
+    "comp_id": "valve_opening",
+    "type": "hydrogen.control.Ramp",
+    "x": -900,
+    "y": 200,
+    "medium": null,
+    "params": {
+     "height": 1.0,
+     "duration": 5.0,
+     "start_time": 61200.0,
+     "offset": 0.0
+    }
+   }
+  ],
+  "connections": [
+   {
+    "from": "air_supply.outlet",
+    "to": "valve.inlet"
+   },
+   {
+    "from": "valve.outlet",
+    "to": "battery.inlet"
+   },
+   {
+    "from": "battery.outlet",
+    "to": "ambient.inlet"
+   },
+   {
+    "from": "pv.P",
+    "to": "heater_power.u1"
+   },
+   {
+    "from": "T_limit.y",
+    "to": "limiter.reference"
+   },
+   {
+    "from": "battery.T_heater",
+    "to": "limiter.feedback"
+   },
+   {
+    "from": "limiter.y",
+    "to": "heater_power.u2"
+   },
+   {
+    "from": "heater_power.y",
+    "to": "battery.P_heat"
+   },
+   {
+    "from": "valve_opening.y",
+    "to": "valve.opening"
+   }
+  ],
+  "objects": [
+   {
+    "kind": "timeseries",
+    "x": -900,
+    "y": 360,
+    "w": 440,
+    "h": 330,
+    "content": {
+     "title": "Temperatures",
+     "traces": [
+      {
+       "full": "battery.T_heater",
+       "label": "T_heater",
+       "color": "#d62728",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.T_sand",
+       "label": "T_sand",
+       "color": "#8c564b",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.T_core",
+       "label": "T_core",
+       "color": "#ff7f0e",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.T_edge",
+       "label": "T_edge",
+       "color": "#7f7f7f",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.T_out",
+       "label": "T_out",
+       "color": "#1f77b4",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      }
+     ],
+     "settings": {
+      "title": "Temperatures",
+      "legend": true,
+      "legend_pos": "bottom",
+      "title_size": 12,
+      "axis_size": 9,
+      "x_title": "time [s]",
+      "y_title": "K"
+     }
+    }
+   },
+   {
+    "kind": "timeseries",
+    "x": -450,
+    "y": 360,
+    "w": 440,
+    "h": 330,
+    "content": {
+     "title": "Power",
+     "traces": [
+      {
+       "full": "pv.P",
+       "label": "PV, available",
+       "color": "#e0a100",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.P_heat",
+       "label": "P_heat",
+       "color": "#d62728",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.Q_gas",
+       "label": "Q_gas",
+       "color": "#1f77b4",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      },
+      {
+       "full": "battery.Q_loss",
+       "label": "Q_loss",
+       "color": "#7f7f7f",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true
+      }
+     ],
+     "settings": {
+      "title": "Power",
+      "legend": true,
+      "legend_pos": "bottom",
+      "title_size": 12,
+      "axis_size": 9,
+      "x_title": "time [s]",
+      "y_title": "W"
+     }
+    }
+   },
+   {
+    "kind": "timeseries",
+    "x": 0,
+    "y": 360,
+    "w": 440,
+    "h": 330,
+    "content": {
+     "title": "Stored energy",
+     "traces": [
+      {
+       "full": "__derived__:battery_E_stored",
+       "label": "E_stored",
+       "color": "#8c564b",
+       "width": 2.0,
+       "dash": "solid",
+       "visible": true,
+       "agg": {
+        "op": "formula",
+        "axis": "formula",
+        "expr": "e/3.6e6",
+        "variables": {
+         "e": "battery.E_stored"
+        }
+       }
+      }
+     ],
+     "settings": {
+      "title": "Stored energy",
+      "legend": true,
+      "legend_pos": "bottom",
+      "title_size": 12,
+      "axis_size": 9,
+      "x_title": "time [s]",
+      "y_title": "kWh"
+     }
+    }
+   },
+   {
+    "kind": "field3d",
+    "x": 480,
+    "y": -190,
+    "w": 620,
+    "h": 770,
+    "content": {
+     "title": "Sand battery",
+     "field": "T",
+     "block": "battery.solid",
+     "cut": "x"
+    }
+   },
+   {
+    "kind": "table",
+    "x": -170,
+    "y": -360,
+    "w": 560,
+    "h": 215,
+    "content": {
+     "title": "Run",
+     "rows": [
+      {
+       "full": "__sim_time__",
+       "label": "time",
+       "unit": "s",
+       "description": "simulation time",
+       "value": null
+      },
+      {
+       "full": "__run_wall__",
+       "label": "wall time",
+       "unit": "s",
+       "description": "run wall-clock time",
+       "value": null
+      },
+      {
+       "full": "__sim_progress__",
+       "label": "progress",
+       "unit": "%",
+       "description": "run progress",
+       "value": null
+      },
+      {
+       "full": "__sim_dt__",
+       "label": "step size",
+       "unit": "s",
+       "description": "last time step size (dt)",
+       "value": null
+      }
+     ]
+    }
+   }
+  ],
+  "system_derived": []
+ },
+ "sim_options": {
+  "instantiate": {
+   "cse": true,
+   "enable_blt": true,
+   "enable_var_scaling": true,
+   "max_remove_trival_passes": 5,
+   "max_remove_duplicate_passes": 5,
+   "max_remove_linear_block_passes": 3,
+   "numba": true
+  },
+  "initialise": {
+   "n": 1,
+   "relaxation": 1.0,
+   "tol": 1e-06,
+   "max_iter": 200,
+   "line_search": false
+  },
+  "simulate": {
+   "strategy": "kencarp4",
+   "stop_time": 172800.0,
+   "dt_start": 10.0,
+   "dt_min": 1e-09,
+   "dt_max": 1800.0,
+   "grow": 3.0,
+   "shrink": 0.5,
+   "max_retries": 20,
+   "relaxation": 1.0,
+   "tol": 1e-06,
+   "max_iter": 200,
+   "line_search": false,
+   "tol_local": 0.001,
+   "atol": 1.0
+  }
+ },
+ "media": {
+  "Air": {
+   "fluid": "air",
+   "disable_warnings": true,
+   "backend": "BICUBIC&HEOS",
+   "scalar_cache_maxsize": 1000,
+   "batch": true,
+   "tabulated": true
+  }
+ }
+}

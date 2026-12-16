@@ -23,6 +23,8 @@ union of their members' tags, so ``dx("solid")`` integrates over both.
 
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -57,13 +59,30 @@ _MPI_ENV_PREFIXES = ("PMI_", "PMIX_", "HYDRA_", "HYDI_", "MPIR_", "MPICH_",
                      "OMPI_", "I_MPI_", "MPI_LOCAL", "SLURM_STEP")
 
 
+#: in the folder of a cached mesh: what its mesher reported, and the lock that
+#: is held while it is made
+_LOG, _LOCK = "mesh.log", "mesh.lock"
+
+
 def _mesh_worker(fn, args, kwargs, path, gdim, key, conn):
     """Child process of `FEMMesh.from_gmsh`: build, mesh, save (serial)."""
+    import multiprocessing
+    import threading
+
+    def end_with_parent(parent=multiprocessing.parent_process()):
+        parent.join()                # killed: nobody wants this mesh any more
+        os._exit(1)
+
+    threading.Thread(target=end_with_parent, daemon=True).start()
+    log = os.open(Path(path) / _LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.dup2(log, 1)                  # gmsh writes there from C
     try:
         import gmsh
         gmsh.initialize()
-        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("General.Terminal", 1)
+        os.write(1, b"Making the geometry\n")
         fn(gmsh.model, *args, **kwargs)
+        os.write(1, b"Saving the mesh\n")
         fm = FEMMesh.from_gmsh_model(gmsh.model, MPI.COMM_SELF, 0, gdim=gdim)
         gmsh.finalize()
         fm.save(path, meta={"key": key})
@@ -73,6 +92,62 @@ def _mesh_worker(fn, args, kwargs, path, gdim, key, conn):
         conn.send(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:
         conn.close()
+
+
+def _reports_progress():
+    return bool(os.environ.get("HYDROGEN_MESH_PROGRESS"))
+
+
+@contextmanager
+def _mesher_lock(path: Path):
+    """Held by the one process that fills ``path``; the system releases it when
+    that process dies.  Repeats the mesher's log on stdout if asked to."""
+    import fcntl
+    import threading
+    path.mkdir(parents=True, exist_ok=True)
+    log, stop = path / _LOG, threading.Event()
+
+    def repeat():
+        seen = 0
+        while True:
+            last = stop.is_set()
+            try:
+                with open(log, "rb") as f:
+                    if os.fstat(f.fileno()).st_size < seen:
+                        seen = 0             # another mesher began
+                    f.seek(seen)
+                    new = f.read()
+            except OSError:
+                new = b""
+            # whole lines only (gmsh ends some with a carriage return)
+            new = new[:max(new.rfind(b"\n"), new.rfind(b"\r")) + 1]
+            seen += len(new)
+            if new:
+                print(new.decode(errors="replace").replace("\r", "\n"), end="", flush=True)
+            if last:
+                return
+            stop.wait(0.1)
+
+    with open(path / _LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            waiting = False
+            log.unlink(missing_ok=True)      # of an earlier mesh
+        except BlockingIOError:
+            waiting = True
+        thread = threading.Thread(target=repeat, daemon=True)
+        if _reports_progress():
+            if waiting:
+                print("Waiting for another process that makes this mesh", flush=True)
+            thread.start()
+        try:
+            if waiting:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+        finally:
+            stop.set()
+            if thread.is_alive():
+                thread.join()
 
 
 def release_heap() -> None:
@@ -178,6 +253,10 @@ class FEMMesh:
         ``path`` (`save`).  Every rank then reads its own part (`load`): no
         rank holds the whole mesh or gmsh's working memory.
 
+        Two processes that want the same mesh make it once: the second waits.
+        gmsh's messages go to ``mesh.log`` in ``path``, and with
+        ``HYDROGEN_MESH_PROGRESS`` set in the environment also to stdout.
+
         The cache is reused while ``key`` (default: the function's qualified
         name with ``args`` / ``kwargs``) matches what is stored; pass
         ``rebuild=True`` to force meshing.
@@ -192,19 +271,25 @@ class FEMMesh:
         err = None
         if comm.rank == 0:
             meta = path / "names.json"
-            fresh = (not rebuild and meta.exists()
-                     and json.loads(meta.read_text()).get("meta", {}).get("key") == key)
-            if not fresh:
-                err = cls._run_mesher(build, args, kwargs, path, gdim, key)
+
+            def fresh():
+                return (not rebuild and meta.exists() and json.loads(
+                    meta.read_text()).get("meta", {}).get("key") == key)
+
+            if not fresh():
+                with _mesher_lock(path):
+                    if not fresh():          # another process made it meanwhile?
+                        err = cls._run_mesher(build, args, kwargs, path, gdim, key)
         err = comm.bcast(err, root=0)
         if err:
             raise RuntimeError(f"FEMMesh.from_gmsh: meshing failed:\n{err}")
+        if comm.rank == 0 and _reports_progress():
+            print("Reading the mesh", flush=True)
         return cls.load(path, comm, ghost_mode=ghost_mode)
 
     @staticmethod
     def _run_mesher(build, args, kwargs, path, gdim, key):
         import multiprocessing as mp
-        import os
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe(duplex=False)
         saved = {k: os.environ.pop(k) for k in list(os.environ)

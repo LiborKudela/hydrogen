@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ramp with rounded corners. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="5" width="60" height="50" rx="5" fill="#eef3f7"/>
+  <path d="M19 12v36h43" stroke="#9aa0a6" stroke-width="1.6"/>
+  <path d="M21 42h4c14 0 12-24 26-24h8" stroke="#2f8f46" stroke-width="3"/>
+</svg>

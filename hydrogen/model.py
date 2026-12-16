@@ -6169,6 +6169,9 @@ class Model:
     #: iterate is as converged as double precision allows.
     _FLOOR_THETA = 0.5
     _FLOOR_RMS = 0.1
+    #: With an FEM block: after this many such steps in a row an RMS of tol
+    #: itself will do.
+    _FLOOR_LONG = 6
     #: Newton start predictor while `iter_run` steps (`_StatePredictor`).
     _predictor = None
     #: Step-size look-ahead on the inputs while `iter_run` steps.
@@ -6452,12 +6455,14 @@ class Model:
         # 1e-6 however often the Jacobian is refreshed, and every attempt
         # would run to `max_iter` and be rejected.  Full Newton contracts
         # quadratically, so fresh-Jacobian steps that stop shrinking while
-        # already tiny per unknown are noise: accept the iterate.  Not with
-        # an external (FEM) block, whose step has its own convergence.
-        floor_on = _ext is None and os.environ.get("HYDROGEN_NEWTON_FLOOR", "1") != "0"
+        # already tiny per unknown are noise: accept the iterate.  With an
+        # external (FEM) block only while its own step is within `tol`: then
+        # what is left is noise of the 1-D unknowns (typically rates, whose
+        # round-off grows as 1/dt, so that a smaller dt would never help).
+        floor_on = os.environ.get("HYDROGEN_NEWTON_FLOOR", "1") != "0"
         floor_cap = self._FLOOR_RMS * tol * np.sqrt(max(int(getattr(self, "n_v", 1)), 1))
         prev_fresh_norm = None
-        stalls = 0
+        stalls, stall_norm = 0, np.inf
         floor_hit = False
         while error_norm > tol and i < max_iter:
             try:
@@ -6520,8 +6525,16 @@ class Model:
                     stalls += 1
                 else:
                     stalls = 0
+                    stall_norm = full_step_norm
                 prev_fresh_norm = full_step_norm
-                floor_hit = stalls >= 2 and full_step_norm <= floor_cap
+                # beside a converged FEM block, noise seen for longer that did
+                # not shrink at all may be larger
+                noisy = (ext is not None and stalls >= self._FLOOR_LONG
+                         and full_step_norm > 0.3 * stall_norm)
+                floor_hit = (stalls >= 2
+                             and full_step_norm <= floor_cap * (
+                                 1.0 / self._FLOOR_RMS if noisy else 1.0)
+                             and (ext is None or ext.step_norm() <= tol))
             # Kept (lagged) Jacobian: the chord iteration must contract fast.
             # theta = ||delta_k|| / ||delta_k-1|| measures how well the last
             # step worked; a lagged step has converged when the error it

@@ -105,6 +105,8 @@ class FixedTemperature(Model):
         T_port - T_set == 0
     """
 
+    UI_ICON = "fixed_temperature.svg"
+
     def __init__(self, T_set: Annotated[float, ParamSpec("Boundary "
                 "temperature held at the port.", unit="K")] = 293.15):
         self.T_set = T_set
@@ -144,6 +146,8 @@ class FixedHeatFlow(Model):
     Equation:
         Q_dot_port + Q_flow == 0
     """
+
+    UI_ICON = "fixed_heat_flow.svg"
 
     def __init__(
         self,
@@ -191,6 +195,8 @@ class ConvectiveBoundary(Model):
     Equation:
         Q_dot_port - h * A * (T_port - T_inf) == 0
     """
+
+    UI_ICON = "convective_boundary.svg"
 
     def __init__(
         self,
@@ -266,6 +272,8 @@ class ThermalConductor(Model):
         Q_dot_a - G * (T_a - T_b) == 0      (conduction law)
         Q_dot_a + Q_dot_b        == 0       (no storage)
     """
+
+    UI_ICON = "thermal_conductor.svg"
 
     def __init__(
         self,
@@ -414,6 +422,8 @@ class TwoNodeWall(Model):
         (a fresh local `Parameter` is created) or an existing
         `Parameter`/`ParameterAlias` to share a parent's symbol.
     """
+
+    UI_ICON = "two_node_wall.svg"
 
     #: The shared material + permeation params (`rho`/`cp`/`k`/`T_init`/
     #: `dynamic`/`leaky`/`permeation_flux`/`p_*_init`) are annotated directly in
@@ -621,6 +631,8 @@ class FlatWall(TwoNodeWall):
     `Phi/t * A * (p_in**(1/n) - p_out**(1/n))` slab law.
     """
 
+    UI_ICON = "flat_wall.svg"
+
     def __init__(
         self,
         rho: Annotated[float, _SPEC_RHO],
@@ -723,6 +735,8 @@ class CylindricalWall(TwoNodeWall):
     * (p_in**(1/n) - p_out**(1/n))` -- the exact radial Richardson rate, scaled
     by the swept fraction.
     """
+
+    UI_ICON = "cylindrical_wall.svg"
 
     def __init__(
         self,
@@ -911,6 +925,8 @@ class SphericalWall(TwoNodeWall):
     so the steady molar leak is `f * 4*pi*Phi(T)*r_in*r_out/(r_out-r_in)
     * (p_in**(1/n) - p_out**(1/n))`, scaled by the covered fraction.
     """
+
+    UI_ICON = "spherical_wall.svg"
 
     def __init__(
         self,

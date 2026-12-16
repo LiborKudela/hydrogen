@@ -15,6 +15,7 @@ import json
 import sys
 
 import hydrogen as hd
+from hydrogen.describe import describe_only
 from hydrogen.serialization import SCHEMA_VERSION
 
 from .forms import FieldsForm
@@ -84,7 +85,8 @@ class SpecWindow(QtWidgets.QMainWindow):
             "connections": [],
         }
         try:
-            hd.from_dict(system)
+            with describe_only():        # check the spec, do not load dolfinx
+                hd.from_dict(system)
             status = "OK -- from_dict() accepted the spec."
         except Exception as exc:  # surface validation feedback in the UI
             status = f"from_dict() rejected the spec:\n{exc}"

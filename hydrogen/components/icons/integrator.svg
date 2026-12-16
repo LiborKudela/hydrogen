@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Control continuous: integrator (1/s). -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" fill="none"
-     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round"
-     stroke-linejoin="round">
-  <text x="60" y="40" font-family="sans-serif" font-size="26" font-weight="bold"
-        text-anchor="middle" fill="#1b1b1b" stroke="none">1/s</text>
+<!-- Time integral. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="5" width="60" height="50" rx="5" fill="#eef3f7"/>
+  <path d="M50 17c0-6-9-7-9.5 2l-1 22c-.5 9-9.5 8-9.5 2" stroke="#2f8f46" stroke-width="3"/>
 </svg>

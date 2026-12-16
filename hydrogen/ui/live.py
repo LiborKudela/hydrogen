@@ -99,6 +99,10 @@ class LiveController(QtCore.QObject):
         self._refreshRequested.connect(self._refresh_contents)
         self._logsCollected.connect(self._forward_logs)
 
+    @property
+    def session(self):
+        return self._session
+
     # --- registration (GUI thread) ---------------------------------------- #
     def set_contents(self, contents: list):
         """Register the current set of canvas object content widgets."""

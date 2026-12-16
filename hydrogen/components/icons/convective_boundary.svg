@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Heat to a moving fluid. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="11" y="6" width="14" height="48" fill="#e0b48a"/>
+  <path d="M34 17c7-7 11 7 18 0s9-2 15 0M34 45c7-7 11 7 18 0s9-2 15 0" stroke="#2f6db5" stroke-width="3"/>
+  <path d="M29 31H68M63 26L68 31L63 36" stroke="#c0392b" stroke-width="3"/>
+</svg>

@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Control continuous: PID controller. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" fill="none"
-     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round"
-     stroke-linejoin="round">
-  <text x="60" y="39" font-family="sans-serif" font-size="24" font-weight="bold"
-        text-anchor="middle" fill="#1b1b1b" stroke="none">PID</text>
+<!-- PID controller. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="5" width="60" height="50" rx="5" fill="#eef3f7"/>
+  <text x="40" y="27" font-family="sans-serif" font-size="19" font-weight="bold" text-anchor="middle" fill="#1b1b1b" stroke="none">PID</text>
+  <path d="M18 37h44" stroke="#9aa0a6" stroke-width="1.6" stroke-dasharray="3 3.5"/>
+  <path d="M18 49c5 0 5-16 10-16s4 8 9 8 4-4 9-4h16" stroke="#2f8f46" stroke-width="2.6"/>
 </svg>

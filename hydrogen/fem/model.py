@@ -95,13 +95,16 @@ class Field:
     """
 
     def __init__(self, element=("Lagrange", 1), *, dynamic: bool = True,
-                 initial=0.0, region: str | None = None, atol: float = 1e-6):
+                 initial=0.0, region: str | None = None, atol: float = 1e-6,
+                 unit: str | None = None):
         self.element = element
         self.dynamic = bool(dynamic)
         self.initial = initial
         self.region = region
         #: absolute tolerance used by adaptive step control on this field
         self.atol = float(atol)
+        #: shown by viewers; not used in the equations
+        self.unit = unit
 
     def __repr__(self):
         kind = "dynamic" if self.dynamic else "algebraic"
@@ -349,6 +352,7 @@ class FEMModel(Model):
         self._fem_modules: dict = {}
         self._root = None
         self._store = None
+        self._recorder = None          # `hydrogen.fem.view.FieldRecorder`
         self.reset_stats()
         self._built = False
         self.build_stats: dict = {}
@@ -446,6 +450,12 @@ class FEMModel(Model):
         self.add_component(name, Parameter(value, unit, description))
         self._inputs.append((name, self.components[name]))
         return self.components[name]
+
+    def use_parameter(self, name, parameter):
+        """Make a `Parameter` of another component (usually the one that holds
+        this block) visible to the FEM forms as ``p.<name>``."""
+        self._inputs.append((name, parameter))
+        return parameter
 
     def add_input(self, name, value=0.0, unit=None, require_connection=True):
         """An input signal (``RealSignal`` port ``name``) visible as ``p.<name>``."""
@@ -1078,7 +1088,8 @@ class FEMModel(Model):
             raise ValueError(f"bundle {b['name']!r}: patch {i} has zero area "
                              "(partition too fine for the mesh?)")
         b.update(sub=sub, emap=emap, Qf=Qf, qf=fem.Function(Qf, name=f"q_{b['name']}"),
-                 dof_patch=dof_patch, A=A, areas=[float(a) for a in A], cell_patch=cell_patch)
+                 dof_patch=dof_patch, A=A, areas=[float(a) for a in A], cell_patch=cell_patch,
+                 facet_patch=(parent, cell_patch))
         self._bundle_emaps.append(emap)
 
     def _bundle_operator(self, b):
@@ -2749,6 +2760,8 @@ class FEMModel(Model):
 
     def _ext_reset(self):
         self._apply_initial()
+        if self._recorder is not None:
+            self._recorder.restart()
 
     def _ext_commit(self, record=True):
         """Advance the field history to the state hydrogen just accepted.
@@ -2794,6 +2807,8 @@ class FEMModel(Model):
         self._pred_state = "fresh"
         if record and self._store is not None:
             self._store.maybe_write(tc["t"], len(self._root.record["time"]) - 1)
+        if record and self._recorder is not None:
+            self._recorder.record(tc["t"])
 
     def _ext_fold(self, c2, c1):
         """TR-BDF2 stage 2: prev := c2 * x_n + c1 * x_gamma (x_gamma = current).
@@ -2997,6 +3012,14 @@ class FEMModel(Model):
             fem.assemble_scalar(self._form(self._specialise_regions(expr * self._dx(region)),
                                          entity_maps=self._entity_maps or None)),
             op=MPI.SUM)
+
+    def region_volume(self, name):
+        """Meshed volume of a region (area in 2-D); collective.  A coarse mesh
+        turns round bodies into polygons, so this is less than the exact
+        volume: use it for sources and averages that must add up."""
+        one = fem.Constant(self.mesh, _SCALAR(1.0))
+        return self.comm.allreduce(
+            np.real(fem.assemble_scalar(fem.form(one * self._dx(name)))), op=MPI.SUM)
 
     def attach_field_store(self, store):
         self._store = store

@@ -49,7 +49,7 @@ import queue as _queue
 import numpy as np
 
 from ..model import Model, match_name_index, match_name_indices
-from .protocol import ProtocolError, recv_msg, send_msg
+from .protocol import ProtocolError, pack_array, recv_msg, send_msg
 
 # --- optional MPI ----------------------------------------------------------
 try:  # pragma: no cover - exercised only under mpirun
@@ -342,6 +342,8 @@ class _SystemRuntime:
         # is flushed at step boundaries of the run loop.
         self.streams: dict[str, _StreamState] = {}
         self._stream_counter = 0
+        #: ``{path: hydrogen.fem.view.FieldRecorder}`` of the FEM blocks
+        self.recorders: dict = {}
 
     def new_stream_id(self) -> str:
         self._stream_counter += 1
@@ -704,6 +706,7 @@ class _Engine:
         self._sock = sock
         self._rank = rank
         self._systems: dict[str, _SystemRuntime] = {}
+        self._fem_started = False
         self._counter = 0
         self._shutdown = False
 
@@ -752,9 +755,20 @@ class _Engine:
 
     # --- commands ---------------------------------------------------------
 
+    def _start_fem(self, spec):
+        """MPI host, first model with an FEM block: load PETSc on every rank at
+        once.  Its start-up is collective, so rank 0 building such a model
+        alone (the followers build at ``instantiate``) would wait forever."""
+        from ..serialization.registry import has_external_blocks
+        if _SIZE > 1 and not self._fem_started and has_external_blocks(spec):
+            self._fem_started = True
+            self._broadcast({"op": "start_fem"})
+            _import_fem()
+
     def _cmd_load_json(self, req_id, args):
         from ..serialization import from_json
 
+        self._start_fem(json.loads(args["spec"]))
         sid = self._new_id()
         holder: dict = {}
         with _capture_logs(self._bus, sid, self._rank), \
@@ -769,6 +783,7 @@ class _Engine:
     def _cmd_load_dict(self, req_id, args):
         from ..serialization import from_dict
 
+        self._start_fem(args["spec"])
         model = from_dict(args["spec"])
         sid = self._new_id()
         self._systems[sid] = _SystemRuntime(sid, model)
@@ -793,6 +808,7 @@ class _Engine:
                 _capture_warnings(self._bus, rt.id, self._rank,
                                   lambda: rt.model):
             rt.model.instantiate(**opts)
+            rt.recorders = _attach_recorders(rt.model)
         rt.phase = "instantiated"
         self._reply(req_id, {"n_vars": int(getattr(rt.model, "n_v", 0)),
                              "n_recorded": len(rt.var_names())})
@@ -805,6 +821,7 @@ class _Engine:
         self._broadcast({"op": "initialise", "sid": rt.id, "n": n, "kw": kw})
         with _capture_logs(self._bus, rt.id, self._rank):
             rt.model.initialise(n=n, **kw)
+            _record_start(rt.model, rt.recorders)
         rt.phase = "initialised"
         rt.step = 0
         self._reply(req_id, rt.status())
@@ -1030,6 +1047,21 @@ class _Engine:
     def _flush_streams(self, rt):
         for st in list(rt.streams.values()):
             self._flush_stream(rt, st)
+
+    def _cmd_fem_blocks(self, req_id, args, cmd="fem_blocks"):
+        self._reply(req_id, _fem_view(self._require(args["system_id"]), cmd, args))
+
+    def _cmd_fem_snapshots(self, req_id, args):
+        self._cmd_fem_blocks(req_id, args, "fem_snapshots")
+
+    def _cmd_fem_mesh(self, req_id, args):
+        self._cmd_fem_blocks(req_id, args, "fem_mesh")
+
+    def _cmd_fem_history(self, req_id, args):
+        self._cmd_fem_blocks(req_id, args, "fem_history")
+
+    def _cmd_fem_field(self, req_id, args):
+        self._cmd_fem_blocks(req_id, args, "fem_field")
 
     def _cmd_list_systems(self, req_id, args):
         self._reply(req_id, [
@@ -1325,6 +1357,11 @@ class _Engine:
                 self._reply(req_id, rt.var_names())
             elif cmd == "list_params":
                 self._reply(req_id, rt.param_names())
+            elif cmd in _FEM_VIEW_COMMANDS:
+                try:
+                    self._reply(req_id, _fem_view(rt, cmd, msg.get("args", {}) or {}))
+                except Exception as exc:  # noqa: BLE001 - surface to the UI
+                    self._reply_error(req_id, exc, kind=type(exc).__name__)
             elif cmd == "vars_stream":
                 self._handle_open_stream(rt, req_id, msg.get("args", {}) or {})
             elif cmd == "add_stream_vars":
@@ -1358,7 +1395,7 @@ class _Engine:
                     f"system {rt.id} is running; only 'stop'/'pause'/'resume'/"
                     f"'status'/'diagnose'/'list_vars'/'list_params'/'set_param'/"
                     f"'update_run_config'/'vars_stream'/'add_stream_vars'/"
-                    f"'close_stream' are accepted until it finishes",
+                    f"'close_stream' and the 'fem_*' reads are accepted until it finishes",
                     kind="Busy",
                 )
 
@@ -1467,6 +1504,7 @@ class _FollowerSpec:
         self.spec = spec
         self.params = []
         self.model = None
+        self.recorders = {}
 
     def tree(self):
         """The full model, built from the spec on first use."""
@@ -1478,13 +1516,64 @@ class _FollowerSpec:
         return self.model
 
 
+def _attach_recorders(model) -> dict:
+    """Keep the fields of the model's FEM blocks for viewers.  Collective."""
+    if not _external_blocks(model):
+        return {}
+    from ..fem.view import attach_recorders
+    return attach_recorders(model)
+
+
+def _record_start(model, recorders):
+    """The initial state is the first snapshot of a run.  Collective."""
+    for rec in recorders.values():
+        rec.record(model.get_t_value())
+
+
+def _fem_view(rt, cmd, args):
+    """Answer a viewer.  Only reads what rank 0 already holds, so this works
+    at any time, between the steps of a run too, with any number of ranks."""
+    if cmd == "fem_blocks":
+        return {path: rec.describe() for path, rec in rt.recorders.items()}
+    rec = rt.recorders.get(args.get("block"))
+    if rec is None:
+        raise ValueError(f"no FEM block {args.get('block')!r} in this model; "
+                         f"it has {sorted(rt.recorders)}")
+    if cmd == "fem_snapshots":
+        return rec.snapshots()
+    if cmd == "fem_history":
+        return _packed(rec.read_new(args["field"], args.get("version"), args.get("after"),
+                                    args.get("times") or ()))
+    if cmd == "fem_mesh":
+        return _packed(rec.meshes[args.get("mesh") or ""])
+    return _packed(rec.read(args["field"], int(args.get("index", -1))))
+
+
+_FEM_VIEW_COMMANDS = ("fem_blocks", "fem_snapshots", "fem_mesh", "fem_field",
+                      "fem_history")
+
+
+def _packed(d):
+    return {k: pack_array(v) if isinstance(v, np.ndarray) else v for k, v in d.items()}
+
+
+def _import_fem():
+    """Load the FEM stack; without it, building the model reports why."""
+    try:
+        import hydrogen.fem  # noqa: F401
+    except ImportError:
+        pass
+
+
 def _follower_op(op, systems):
     """Apply one broadcast op on a follower rank; False on shutdown.
     ``systems`` maps a system id to its `_FollowerSpec`."""
     kind = op.get("op")
     if kind == "shutdown":
         return False
-    if kind == "load_json":
+    if kind == "start_fem":
+        _import_fem()
+    elif kind == "load_json":
         systems[op["sid"]] = _FollowerSpec(json.loads(op["spec"]))
     elif kind == "load_dict":
         systems[op["sid"]] = _FollowerSpec(op["spec"])
@@ -1500,6 +1589,7 @@ def _follower_op(op, systems):
         m = fs.tree()
         opts.setdefault("aditional_modules", _gather_modules(m))
         m.instantiate(**opts)
+        fs.recorders = _attach_recorders(m)
     elif kind == "set_param":
         fs = systems[op["sid"]]
         fs.params.append(op["assignments"])
@@ -1508,7 +1598,9 @@ def _follower_op(op, systems):
     elif kind in ("initialise", "step", "run_ctrl") and systems[op["sid"]].model is None:
         pass                                 # a model rank 0 solves alone
     elif kind == "initialise":
-        systems[op["sid"]].model.initialise(n=op["n"], **op["kw"])
+        fs = systems[op["sid"]]
+        fs.model.initialise(n=op["n"], **op["kw"])
+        _record_start(fs.model, fs.recorders)
     elif kind == "step":
         m = systems[op["sid"]].model
         m.solve_dae_step(op["dt"])
@@ -1576,12 +1668,16 @@ def _run_follower():  # pragma: no cover - requires mpirun -n >1
 # ---------------------------------------------------------------------------
 
 
-def _serve_lead(host: str, port: int):
+def _serve_lead(host: str, port: int, port_file=None):
     """Rank 0 (or the only process): own the socket and the command loop."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((host, port))
     listener.listen(1)
+    if port_file:                            # whole or not at all
+        with open(port_file + ".part", "w") as f:
+            f.write(str(listener.getsockname()[1]))
+        os.replace(port_file + ".part", port_file)
     conn, _peer = listener.accept()
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     listener.close()
@@ -1611,10 +1707,10 @@ def _serve_lead(host: str, port: int):
             pass
 
 
-def serve(host: str = "127.0.0.1", port: int = 0):
+def serve(host: str = "127.0.0.1", port: int = 0, port_file: str | None = None):
     """Process entry point: rank 0 serves; other ranks follow."""
     if _RANK == 0:
-        _serve_lead(host, port)
+        _serve_lead(host, port, port_file)
     else:  # pragma: no cover - requires mpirun
         _run_follower()
 
@@ -1623,8 +1719,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m hydrogen.service")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port-file", help="file to write the port to (for --port 0)")
     args = parser.parse_args(argv)
-    serve(args.host, args.port)
+    serve(args.host, args.port, args.port_file)
 
 
 if __name__ == "__main__":

@@ -35,7 +35,7 @@ import math
 
 import numpy as np
 
-from . import theme
+from . import theme, timeunits
 from .qt import QtCharts, QtCore, QtGui, QtWidgets, Signal, exec_
 
 __all__ = [
@@ -234,6 +234,7 @@ class VariableTable(QtWidgets.QWidget):
         self._table.setHorizontalHeaderLabels(self._COLS)
         self._table.verticalHeader().setSectionsMovable(True)
         self._table.verticalHeader().sectionMoved.connect(self._on_section_moved)
+        self._table.itemChanged.connect(self._on_item_changed)
         self._table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self._table.setVerticalScrollMode(
             QtWidgets.QAbstractItemView.ScrollPerPixel)
@@ -432,10 +433,54 @@ class VariableTable(QtWidgets.QWidget):
                 val = self._source.latest(r["full"])
             if val is None:
                 val = r.get("value")
-            item = self._table.item(i, 1)
-            if item is not None:
-                item.setText(self._fmt(val))
+            unit = r["unit"]
+            if self._is_time(r):
+                unit, val = self._in_time_unit(r, val)
+            for col, text in ((1, self._fmt(val)), (2, unit)):
+                item = self._table.item(i, col)
+                # (an unchanged text is not set: that would reset an open editor)
+                if item is not None and (col == 1 or self._is_time(r)) \
+                        and item.text() != text:
+                    self._table.blockSignals(True)
+                    item.setText(text)
+                    self._table.blockSignals(False)
         self._notify_render()
+
+    # --- units of time ----------------------------------------------------- #
+    @staticmethod
+    def _is_time(row: dict) -> bool:
+        """Rows in seconds are shown in a unit that suits the value."""
+        return row.get("unit") == "s"
+
+    @staticmethod
+    def _in_time_unit(row: dict, val):
+        """``(unit, value)`` to show for a value in seconds."""
+        try:
+            sec = None if val is None else float(val)
+        except (TypeError, ValueError):
+            return "s", val
+        unit = timeunits.pick_unit(sec, row.get("time_unit", timeunits.AUTO))
+        return unit, None if sec is None else sec / timeunits.UNITS[unit]
+
+    def _set_time_unit(self, row: dict, choice: str):
+        row["time_unit"] = choice
+        self.refresh_live()
+        self.changed.emit()
+
+    def _on_item_changed(self, item):
+        """The unit cell of a time: a unit typed there is kept to, an empty
+        cell is automatic again, and anything else is a label of your own."""
+        if item.column() != 2 or not 0 <= item.row() < len(self._rows):
+            return
+        row, text = self._rows[item.row()], item.text().strip()
+        if self._is_time(row):
+            if text in timeunits.UNITS:
+                self._set_time_unit(row, text)
+            elif text in ("", timeunits.AUTO):
+                self._set_time_unit(row, timeunits.AUTO)
+            else:
+                row["unit"] = text
+                self.refresh_live()
 
     # --- editing ----------------------------------------------------------- #
     def _rebuild(self):
@@ -445,6 +490,9 @@ class VariableTable(QtWidgets.QWidget):
             self._set(i, 0, r["label"], editable=True)
             self._set(i, 1, self._fmt(r.get("value")), editable=False)
             self._set(i, 2, r["unit"], editable=True)
+            if self._is_time(r):
+                self._table.item(i, 2).setToolTip(
+                    "Type s, min, h or d to fix the unit; empty for automatic")
             self._set(i, 3, r["description"], editable=True)
         self._table.blockSignals(False)
         self._table.resizeRowsToContents()
@@ -512,7 +560,8 @@ class VariableTable(QtWidgets.QWidget):
         for i, r in enumerate(self._rows):
             for col, key in ((0, "label"), (2, "unit"), (3, "description")):
                 item = self._table.item(i, col)
-                if item is not None:
+                # a time is kept in seconds, whatever unit it is shown in
+                if item is not None and not (col == 2 and self._is_time(r)):
                     r[key] = item.text()
 
     # --- persistence ------------------------------------------------------- #
@@ -543,6 +592,19 @@ class VariableTable(QtWidgets.QWidget):
             act = menu.addAction(label)
             act.setEnabled(key not in present)
             act.triggered.connect(adder)
+        times = [r for r in self._rows if self._is_time(r)]
+        if times:
+            units = menu.addMenu("Time units")
+            for r in times:
+                sub = units.addMenu(r["label"])
+                now = r.get("time_unit", timeunits.AUTO)
+                for choice in (timeunits.AUTO, *timeunits.UNITS):
+                    act = sub.addAction(
+                        "Automatic" if choice == timeunits.AUTO else choice)
+                    act.setCheckable(True)
+                    act.setChecked(choice == now)
+                    act.triggered.connect(
+                        lambda _=False, r=r, c=choice: self._set_time_unit(r, c))
         clear = menu.addAction("Clear all rows")
         clear.triggered.connect(self._clear)
 
@@ -650,6 +712,15 @@ class ChartSettingsDialog(QtWidgets.QDialog):
 
         self._x_title = QtWidgets.QLineEdit(settings.get("x_title", "time [s]"))
         form.addRow("X axis label", self._x_title)
+        self._time_unit = QtWidgets.QComboBox()
+        self._time_unit.addItem("Automatic", timeunits.AUTO)
+        for unit in timeunits.UNITS:
+            self._time_unit.addItem(unit, unit)
+        self._time_unit.setCurrentIndex(max(0, self._time_unit.findData(
+            settings.get("time_unit", timeunits.AUTO))))
+        self._time_unit.setToolTip("Unit of the time axis. [s] in the X axis "
+                                   "label is replaced by the unit in use.")
+        form.addRow("Time unit", self._time_unit)
         self._y_title = QtWidgets.QLineEdit(settings.get("y_title", ""))
         form.addRow("Y axis label", self._y_title)
 
@@ -667,6 +738,7 @@ class ChartSettingsDialog(QtWidgets.QDialog):
             "title_size": self._title_size.value(),
             "axis_size": self._axis_size.value(),
             "x_title": self._x_title.text(),
+            "time_unit": self._time_unit.currentData(),
             "y_title": self._y_title.text(),
         })
         return self._s
@@ -707,7 +779,9 @@ class TimeseriesChart(QtWidgets.QWidget):
         self._settings = {
             "title": self._title, "legend": True, "legend_pos": "bottom",
             "title_size": 12, "axis_size": 9, "x_title": "time [s]", "y_title": "",
+            "time_unit": timeunits.AUTO,
         }
+        self._x_unit = "s"                   # what the time axis shows now
         self.setAcceptDrops(True)
 
         lay = QtWidgets.QVBoxLayout(self)
@@ -815,6 +889,7 @@ class TimeseriesChart(QtWidgets.QWidget):
         if self._chart is None:
             return
         xmin = xmax = ymin = ymax = None
+        drawn = []
         for t in self._traces:
             series = self._series.get(t["full"])
             if series is None:
@@ -831,10 +906,7 @@ class TimeseriesChart(QtWidgets.QWidget):
                 continue
             xs, ys = xs[:n], ys[:n]
             xd, yd = self._decimate(xs, ys, n)
-            # A single C++-side vector swap; avoids per-point Python overhead
-            # for the (bounded) display set.
-            series.replace([QtCore.QPointF(float(x), float(y))
-                            for x, y in zip(xd, yd)])
+            drawn.append((series, xd, yd))
             if t.get("visible", True):
                 xmn, xmx = float(xs.min()), float(xs.max())
                 ymn, ymx = float(ys.min()), float(ys.max())
@@ -842,7 +914,15 @@ class TimeseriesChart(QtWidgets.QWidget):
                 xmax = xmx if xmax is None else max(xmax, xmx)
                 ymin = ymn if ymin is None else min(ymin, ymn)
                 ymax = ymx if ymax is None else max(ymax, ymx)
+        self._set_x_unit(xmin, xmax)
+        scale = timeunits.UNITS[self._x_unit]
+        for series, xd, yd in drawn:
+            # A single C++-side vector swap; avoids per-point Python overhead
+            # for the (bounded) display set.
+            series.replace([QtCore.QPointF(float(x), float(y))
+                            for x, y in zip(xd / scale, yd)])
         if xmin is not None:
+            xmin, xmax = xmin / scale, xmax / scale
             if xmax <= xmin:
                 xpad = max(abs(xmin) * 0.05, 0.5) if xmin != 0 else 0.5
                 lo, hi = xmin - xpad, xmax + xpad
@@ -856,6 +936,20 @@ class TimeseriesChart(QtWidgets.QWidget):
             self._axis_y.setRange(lo, hi)
             self._axis_y.setLabelFormat(self._axis_label_format(lo, hi))
         self._notify_render()
+
+    def _set_x_unit(self, xmin, xmax):
+        """Choose the unit of the time axis and name it in the axis label."""
+        choice = self._settings.get("time_unit", timeunits.AUTO)
+        if choice == timeunits.AUTO and "[s]" not in self._settings.get("x_title", ""):
+            choice = "s"                     # a label of your own: it would be wrong
+        unit = timeunits.pick_unit(max(abs(xmin or 0.0), abs(xmax or 0.0)), choice)
+        if unit != self._x_unit:
+            self._x_unit = unit
+            self._axis_x.setTitleText(self._axis_title("x_title"))
+
+    def _axis_title(self, key):
+        text = self._settings.get(key, "")
+        return text.replace("[s]", f"[{self._x_unit}]") if key == "x_title" else text
 
     @staticmethod
     def _axis_label_format(lo: float, hi: float) -> str:
@@ -944,7 +1038,7 @@ class TimeseriesChart(QtWidgets.QWidget):
         af.setPointSize(int(s.get("axis_size", 9)))
         for axis, key in ((self._axis_x, "x_title"), (self._axis_y, "y_title")):
             axis.setLabelsFont(af)
-            axis.setTitleText(s.get(key, ""))
+            axis.setTitleText(self._axis_title(key))
             axis.setTitleVisible(bool(s.get(key)))
         _style_chart(self._chart, (self._axis_x, self._axis_y))
         self._notify_render()
@@ -979,6 +1073,7 @@ class TimeseriesChart(QtWidgets.QWidget):
             self._settings = dlg.result_settings()
             self._title = self._settings.get("title") or self.DEFAULT_TITLE
             self._apply_settings()
+            self.refresh_live()
 
     def _edit_trace(self, trace: dict):
         dlg = TraceStyleDialog(trace, self._dialog_parent)
@@ -1549,7 +1644,14 @@ class PieChart(_SnapshotChartBase):
 # --------------------------------------------------------------------------- #
 # Content factory.
 # --------------------------------------------------------------------------- #
+def _field_view():
+    from .field_view import FieldView
+    return FieldView
+
+
+#: kind -> content class, or a function returning it
 _CONTENT_TYPES = {
+    "field3d": _field_view,
     VariableTable.KIND: VariableTable,
     TimeseriesChart.KIND: TimeseriesChart,
     BarChart.KIND: BarChart,
@@ -1559,11 +1661,16 @@ _CONTENT_TYPES = {
 
 def make_content(kind: str):
     """Fresh content widget for a kind (``"table"`` / ``"timeseries"`` / …)."""
-    return _CONTENT_TYPES[kind]()
+    return _content_class(kind)()
+
+
+def _content_class(kind: str):
+    cls = _CONTENT_TYPES[kind]
+    return cls if isinstance(cls, type) else cls()
 
 
 def content_from_dict(kind: str, d: dict):
-    return _CONTENT_TYPES[kind].from_dict(d)
+    return _content_class(kind).from_dict(d)
 
 
 # --------------------------------------------------------------------------- #
@@ -1692,6 +1799,9 @@ class PlotItem(QtWidgets.QGraphicsObject):
         view = getattr(self.content, "_view", None)
         if view is not None:
             view.repaint()
+        set_scale = getattr(self.content, "set_render_scale", None)
+        if set_scale is not None:
+            set_scale(scale)
         pm = QtGui.QPixmap(max(1, int(cw * scale)), max(1, int(ch * scale)))
         pm.setDevicePixelRatio(scale)
         pm.fill(QtGui.QColor(theme.current().plot_bg))
@@ -1738,7 +1848,10 @@ class PlotItem(QtWidgets.QGraphicsObject):
         p.setFont(f)
         p.drawText(QtCore.QRectF(8.0, 0.0, self._w - 16.0, self.HEADER_H),
                    QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
-                   f"{self.content.title()}  ·  {self.kind}")
+                   p.fontMetrics().elidedText(
+                       f"{self.content.title()}  ·  "
+                       f"{getattr(self.content, 'LABEL', self.kind)}",
+                       QtCore.Qt.ElideRight, int(self._w - 16.0)))
 
         selected = self.isSelected()
         p.setPen(QtGui.QPen(
@@ -1809,6 +1922,11 @@ class PlotItem(QtWidgets.QGraphicsObject):
 
     def _forward_wheel(self, item_pos: QtCore.QPointF, event) -> bool:
         """Scroll table content when the wheel is over the content area."""
+        if (self._interactive() and self.isSelected()
+                and self._in_content(item_pos)):
+            # only once the object is selected: else the wheel zooms the canvas
+            self.content.wheel(event.angleDelta().y())
+            return True
         if (self.content is None
                 or getattr(self.content, "KIND", None) != "table"
                 or not self._in_content(item_pos)):
@@ -1833,6 +1951,10 @@ class PlotItem(QtWidgets.QGraphicsObject):
             return False
         self._render()
         return True
+
+    def _interactive(self) -> bool:
+        """Whether the content handles mouse drags and the wheel itself."""
+        return getattr(self.content, "INTERACTIVE", False)
 
     def hoverMoveEvent(self, event):
         if self._in_grip(event.pos()):
@@ -1879,6 +2001,11 @@ class PlotItem(QtWidgets.QGraphicsObject):
             self._w = max(self.MIN_W, w0 + d.x())
             self._h = max(self.MIN_H, h0 + d.y())
             self._render()
+            event.accept()
+            return
+        if self._press_item_pos is not None and self._interactive():
+            self._forward_mouse(event, QtCore.QEvent.MouseMove,
+                                self._press_mouse_target)
             event.accept()
             return
         if self._press_item_pos is not None:
@@ -1937,6 +2064,14 @@ class PlotItem(QtWidgets.QGraphicsObject):
         exec_(drag, QtCore.Qt.CopyAction)
 
     def mouseDoubleClickEvent(self, event):
+        if self._in_content(event.pos()) and self._interactive():
+            if not self.content.opens_editor_at(self._content_point(event.pos())):
+                self.mousePressEvent(event)   # two quick clicks on a control
+                return
+            self._press_item_pos = self._press_mouse_target = None
+            self._open_editor()
+            event.accept()
+            return
         if self._in_content(event.pos()):
             self._forward_mouse(event, QtCore.QEvent.MouseButtonDblClick)
             event.accept()
@@ -2008,6 +2143,9 @@ class PlotItem(QtWidgets.QGraphicsObject):
                 self.content.changed.disconnect(self._on_content_changed)
             except (RuntimeError, TypeError, AttributeError):
                 pass
+            dispose = getattr(self.content, "dispose", None)
+            if dispose is not None:
+                dispose()
             self.content.close()             # hide -> no longer a "visible" window
             self.content.deleteLater()
             self.content = None
@@ -2025,9 +2163,13 @@ class PlotItem(QtWidgets.QGraphicsObject):
         self.content.setParent(None)
         self.content.setAttribute(QtCore.Qt.WA_DontShowOnScreen, False)
 
+        self._set_editing(True)
         dlg = QtWidgets.QDialog(self._canvas.window())
         dlg.setWindowTitle(f"Edit — {self.content.title()}")
         dlg.resize(max(440, int(self._w) + 40), max(320, int(self._h) + 60))
+        if self._interactive():              # this window is for looking closely
+            dlg.setWindowTitle(self.content.title())
+            dlg.resize(960, 680)
         lay = QtWidgets.QVBoxLayout(dlg)
         lay.addWidget(self.content, 1)
         btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
@@ -2040,7 +2182,13 @@ class PlotItem(QtWidgets.QGraphicsObject):
         dlg.show()
         dlg.move(self._right_edge_global())
 
+    def _set_editing(self, on: bool):
+        fn = getattr(self.content, "set_editing", None)
+        if fn is not None:
+            fn(on)
+
     def _close_editor(self, *_):
+        self._set_editing(False)
         self.content.setParent(None)
         self.content.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
         self.content.show()                   # back off-screen

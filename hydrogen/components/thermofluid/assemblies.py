@@ -216,7 +216,7 @@ class Pipe(Model):
     #: filename in ``hydrogen/components/icons/``; surfaced via the catalog as
     #: ``"icon"``).  Components without one fall back to the generic box.
     UI_ICON = "pipe.svg"
-    #: Draw the bare symbol (no labelled box / editable ports) on the canvas.
+    #: Signal and heat ports on the top edge of the block, as in P&ID symbols.
     UI_ICON_ONLY = True
 
     #: Named predicates referenced by `relevant_when` below, so a UI can gate
@@ -1504,8 +1504,8 @@ class Tank(Model):
 
     #: P&ID-style SVG symbol for the UI canvas (file in
     #: ``hydrogen/components/icons/``; surfaced via the catalog as ``"icon"``).
-    UI_ICON = "pressure_vessel.svg"
-    #: Draw the bare symbol (no labelled box / editable ports) on the canvas.
+    UI_ICON = "tank.svg"
+    #: Signal and heat ports on the top edge of the block, as in P&ID symbols.
     UI_ICON_ONLY = True
 
     #: Named predicates referenced by `relevant_when` (see `Pipe`).

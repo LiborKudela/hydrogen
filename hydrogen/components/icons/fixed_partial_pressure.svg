@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Set partial pressure of a gas. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="12" y="7" width="56" height="46" rx="6" fill="#eef3f7"/>
+  <g stroke-width="1.6">
+  <g fill="#2f6db5">
+  <circle cx="25" cy="20" r="4.5"/>
+  <circle cx="32" cy="20" r="4.5"/>
+  <circle cx="50" cy="26" r="4.5"/>
+  <circle cx="57" cy="26" r="4.5"/>
+  <circle cx="29" cy="42" r="4.5"/>
+  <circle cx="36" cy="42" r="4.5"/>
+  </g>
+  </g>
+</svg>

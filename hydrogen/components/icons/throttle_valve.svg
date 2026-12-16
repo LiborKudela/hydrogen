@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Control valve with an actuator. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 24v26l28-13zM68 24v26L40 37z" fill="#cfe2f3"/>
+  <path d="M40 37V20"/>
+  <path d="M27 20a13 13 0 0 1 26 0z" fill="#c0392b"/>
+</svg>

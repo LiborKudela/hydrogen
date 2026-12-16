@@ -154,6 +154,8 @@ class AmbientInlet(Model):
     by the `m_flow` parameter and propagates through `m_dot_out`.
     """
 
+    UI_ICON = "ambient_inlet.svg"
+
     def __init__(
         self,
         medium: CoolPropMedium,
@@ -238,6 +240,8 @@ class TemperatureInlet(Model):
         T_set  (signal in)    - commanded inlet temperature [K]
     """
 
+    UI_ICON = "temperature_inlet.svg"
+
     def __init__(
         self,
         medium: CoolPropMedium,
@@ -289,6 +293,8 @@ class AmbientOutlet(Model):
 
     Same equations as `AmbientInlet` minus the `T_ambient` constraint.
     """
+
+    UI_ICON = "ambient_outlet.svg"
 
     def __init__(
         self,
@@ -355,6 +361,8 @@ class ClosedEnd(Model):
     Port (the standard `(p, h, m_dot)` triple):
         p_in, h_in, m_dot_in    - the capped face (m_dot pinned to zero)
     """
+
+    UI_ICON = "closed_end.svg"
 
     def __init__(
         self,
@@ -440,6 +448,8 @@ class TwoPortSegment(Model):
           is subtracted from continuity.
         - `False`: the permeation `leak` port is removed and the segment is not leaky.
     """
+
+    UI_ICON = "two_port_segment.svg"
 
     #: Allowed values for the `multiphase` flag.
     _MULTIPHASE_MODES = ("single", "HEM")
@@ -751,6 +761,8 @@ class StraightPipe(Model):
     scalar or a parent-owned Parameter shared with the matching walls /
     boundaries (see `Pipe`).
     """
+
+    UI_ICON = "straight_pipe.svg"
 
     def __init__(
         self,
@@ -1216,6 +1228,8 @@ class SegmentedChannel(Model):
     consistent second derivatives, so the Newton Jacobian of the storage terms
     is exact in every phase.
     """
+
+    UI_ICON = "segmented_channel.svg"
 
     _MULTIPHASE_MODES = ("single", "HEM")
     _DYNAMIC_LEVELS = ("static", "advective", "compressible", "acoustic")
@@ -2979,6 +2993,8 @@ class AdiabaticPump(TwoPortSegment):
     # model and make the izoentropic case a special case of real pump.
     """Adiabatic pump segment using a custom friction model `f = a_iz / (Re*Dh)`."""
 
+    UI_ICON = "pump.svg"
+
     def __init__(self, medium: CoolPropMedium, A_in, A_out, P_in, P_out, z_in, z_out):
         super().__init__(medium, A_in, A_out, P_in, P_out, z_in, z_out, 1, 0.0, self.get_f_from_a_iz, self.get_q_inflow)
         self.adiabatic = True
@@ -3061,8 +3077,8 @@ class ThrottleValve(SegmentedChannel):
     """
 
     #: P&ID-style SVG symbol for the UI canvas.
-    UI_ICON = "valve.svg"
-    #: Draw the bare symbol (no labelled box / editable ports) on the canvas.
+    UI_ICON = "throttle_valve.svg"
+    #: Signal and heat ports on the top edge of the block, as in P&ID symbols.
     UI_ICON_ONLY = True
     #: The flow law, choking (p_vap given or not) and the baked trim exponent
     #: change the emitted equation structure -> distinct template-cache variants.
@@ -3403,6 +3419,8 @@ class LocalResistance(SegmentedChannel):
     inertia to close ``der_w``).
     """
 
+    UI_ICON = "local_resistance.svg"
+
     #: The chosen correlation contributes its structural identity to the
     #: equation-template cache key; numeric parameter values stay live symbols.
     #: The reference section (`reference`, structural) and ``_variable_area``
@@ -3616,6 +3634,8 @@ class PressureOutlet(Model):
         p_in, h_in, m_dot_in    - external connection inputs (driven by upstream)
     """
 
+    UI_ICON = "pressure_outlet.svg"
+
     def __init__(
         self,
         medium: CoolPropMedium,
@@ -3668,6 +3688,8 @@ class Splitter(Model):
     Note: with `(p, h, m_dot)` ports the splitter no longer needs to know
     anything about port areas -- mass-flow conservation is geometry-free.
     """
+
+    UI_ICON = "splitter.svg"
 
     def __init__(
         self,
@@ -3826,7 +3848,7 @@ class PressureSource(Model):
     #: P&ID-style SVG symbol for the UI canvas (file in
     #: ``hydrogen/components/icons/``; surfaced via the catalog as ``"icon"``).
     UI_ICON = "pressure_source.svg"
-    #: Draw the bare symbol (no labelled box / editable ports) on the canvas.
+    #: Signal and heat ports on the top edge of the block, as in P&ID symbols.
     UI_ICON_ONLY = True
 
     def __init__(
@@ -3959,7 +3981,7 @@ class MassSource(Model):
     #: P&ID-style SVG symbol for the UI canvas (file in
     #: ``hydrogen/components/icons/``; surfaced via the catalog as ``"icon"``).
     UI_ICON = "mass_source.svg"
-    #: Draw the bare symbol (no labelled box / editable ports) on the canvas.
+    #: Signal and heat ports on the top edge of the block, as in P&ID symbols.
     UI_ICON_ONLY = True
 
     def __init__(
@@ -4389,6 +4411,8 @@ class MixingJunction(Model):
         loosen it for smoother but less direction-faithful blending.
     """
 
+    UI_ICON = "mixing_junction.svg"
+
     #: When True, `declare_components` publishes one `FluidPort_phm` per port
     #: (`port_0` .. `port_{N-1}`) so the junction wires like any other
     #: thermofluid component.  Subclasses that expose their own directional
@@ -4655,6 +4679,8 @@ class LoopBuffer(MixingJunction):
     directly and wire its `h_set_1` to the downstream's stream-in
     enthalpy.  All the inlet reversal physics, however, is exact.
     """
+
+    UI_ICON = "loop_buffer.svg"
 
     # LoopBuffer exposes its own directional `inlet`/`outlet` ports below, so it
     # suppresses the inherited indexed `port_k` connectors to avoid duplicates.

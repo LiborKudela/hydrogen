@@ -18,6 +18,10 @@ try:
         from PySide6 import QtCharts
     except ImportError:
         QtCharts = None  # type: ignore
+    try:
+        from PySide6 import QtNetwork
+    except ImportError:
+        QtNetwork = None  # type: ignore
 except ImportError:  # fall back to PyQt5
     from PyQt5 import QtCore, QtGui, QtWidgets  # type: ignore
     try:
@@ -28,11 +32,15 @@ except ImportError:  # fall back to PyQt5
         from PyQt5 import QtChart as QtCharts  # type: ignore
     except ImportError:
         QtCharts = None  # type: ignore
+    try:
+        from PyQt5 import QtNetwork  # type: ignore
+    except ImportError:
+        QtNetwork = None  # type: ignore
 
 #: ``Signal`` is ``Signal`` on PySide6 and ``pyqtSignal`` on PyQt5.
 Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
 
-__all__ = ["QtCore", "QtGui", "QtWidgets", "QtSvg", "QtCharts", "Signal",
+__all__ = ["QtCore", "QtGui", "QtWidgets", "QtSvg", "QtCharts", "QtNetwork", "Signal",
            "exec_", "drop_point", "install_wheel_guard"]
 
 

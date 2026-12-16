@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Channel divided into cells. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="19" width="64" height="22" fill="#cfe2f3"/>
+  <path d="M24 19v22M40 19v22M56 19v22" stroke-width="1.6"/>
+  <g fill="#2f6db5" stroke="none">
+  <circle cx="16" cy="30" r="2.5"/>
+  <circle cx="32" cy="30" r="2.5"/>
+  <circle cx="48" cy="30" r="2.5"/>
+  <circle cx="64" cy="30" r="2.5"/>
+  </g>
+</svg>

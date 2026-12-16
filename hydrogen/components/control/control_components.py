@@ -297,7 +297,7 @@ class SmoothRamp(_TimeSource):
     avoid event handling entirely.  As ``corner -> 0`` it converges to `Ramp`.
     """
 
-    UI_ICON = "ramp.svg"
+    UI_ICON = "smooth_ramp.svg"
 
     def __init__(
         self,
@@ -364,7 +364,7 @@ class CsvTable(_TimeSource):
         self.connect(tin.ports["y"], inlet.ports["T_set"])
     """
 
-    UI_ICON = "constant.svg"
+    UI_ICON = "csv_table.svg"
 
     def __init__(
         self,

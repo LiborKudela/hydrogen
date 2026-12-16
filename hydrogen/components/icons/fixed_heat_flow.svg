@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Set heat flow. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="12" y="43" width="56" height="10" rx="2" fill="#e0b48a"/>
+  <path d="M24 38c-5-5 5-9 0-14s5-9 0-14" stroke="#c0392b" stroke-width="3"/>
+  <path d="M20 13l4-5 4 5" stroke="#c0392b"/>
+  <path d="M40 38c-5-5 5-9 0-14s5-9 0-14" stroke="#c0392b" stroke-width="3"/>
+  <path d="M36 13l4-5 4 5" stroke="#c0392b"/>
+  <path d="M56 38c-5-5 5-9 0-14s5-9 0-14" stroke="#c0392b" stroke-width="3"/>
+  <path d="M52 13l4-5 4 5" stroke="#c0392b"/>
+</svg>

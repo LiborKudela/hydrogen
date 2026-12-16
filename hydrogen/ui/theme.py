@@ -73,7 +73,6 @@ class Colors:
     node_border: str
     node_border_hover: str
     node_border_selected: str
-    node_icon_border: str
     node_card: str
     node_card_hover: str
     port_label: str
@@ -131,7 +130,6 @@ LIGHT = Colors(
     node_border="#5a5a5a",
     node_border_hover="#1b6fb3",
     node_border_selected="#d62828",
-    node_icon_border="#111111",
     node_card="#fdfdfd",
     node_card_hover="#ffffff",
     port_label="#333333",
@@ -188,11 +186,10 @@ DARK = Colors(
     node_border="#8b98a9",
     node_border_hover="#4c9be8",
     node_border_selected="#ff6b6b",
-    node_icon_border="#c9d4e0",
     # Symbol/box cards stay light so the dark-stroked SVG icons remain visible.
     node_card="#f4f6f8",
     node_card_hover="#ffffff",
-    port_label="#c2ccd8",
+    port_label="#47525e",
     port_border="#b4bfcc",
     port_border_hover="#ffffff",
     resize_handle="#c2ccd8",

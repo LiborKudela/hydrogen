@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Set temperature. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M26.5 11a4.5 4.5 0 0 1 9 0v27a8 8 0 1 1-9 0z" fill="#fff"/>
+  <path d="M31 17V44" stroke="#c0392b" stroke-width="4"/>
+  <circle cx="31" cy="45" r="4.2" fill="#c0392b" stroke="none"/>
+  <path d="M50 12v36" stroke-width="4"/>
+  <path d="M53 20l8-7M53 31l8-7M53 42l8-7" stroke="#9aa0a6"/>
+</svg>

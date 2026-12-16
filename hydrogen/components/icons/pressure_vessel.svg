@@ -1,11 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- P&ID-style pressure vessel: a horizontal drum (capsule) with a single
-     fill stub reaching the inlet port on the centreline. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" fill="none"
-     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round"
-     stroke-linejoin="round">
-  <!-- inlet fill stub (on the centreline, like the port) -->
-  <line x1="2" y1="30" x2="34" y2="30"/>
-  <!-- drum / vessel body -->
-  <rect x="34" y="13" width="68" height="34" rx="17" ry="17"/>
+<!-- Pressure vessel on its feet. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M22 44l-3 10M58 44l3 10"/>
+  <rect x="7" y="10" width="66" height="36" rx="18" fill="#cfd6dd"/>
+  <rect x="13" y="16" width="54" height="24" rx="12" fill="#cfe2f3" stroke-width="1.6"/>
 </svg>

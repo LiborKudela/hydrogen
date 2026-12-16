@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Photovoltaic panel under the sun. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="12 1 97 56" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <g stroke="#e0a100"><circle cx="28" cy="16" r="6" fill="#ffd34d"/>
+    <path d="M28 4v3M28 25v3M16 16h3M37 16h3M19.5 7.5l2 2M34.500 22.500l2 2M36.500 7.500l-2 2M21.500 22.500l-2 2"/></g>
+  <path d="M50 18h44l12 28H42z" fill="#3b6ea8"/>
+  <path d="M61 18l-3 28M72 18v28M83 18l4 28M47 32h53" stroke="#fff" stroke-width="1.4"/>
+  <path d="M74 46v8M62 54h24"/>
+</svg>

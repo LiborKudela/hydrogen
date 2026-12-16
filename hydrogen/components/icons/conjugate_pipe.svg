@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pipe whose metal wall stores heat. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="14" y="15" width="52" height="30" fill="#e0b48a"/>
+  <rect x="14" y="23" width="52" height="14" fill="#cfe2f3" stroke-width="1.6"/>
+  <rect x="7" y="13" width="7" height="34" rx="1.5" fill="#cfd6dd"/>
+  <rect x="66" y="13" width="7" height="34" rx="1.5" fill="#cfd6dd"/>
+  <path d="M26 30H53M49 26L53 30L49 34" stroke="#2f6db5" stroke-width="2.4"/>
+  <path d="M27 7v5M40 5v7M53 7v5" stroke="#c0392b"/>
+</svg>

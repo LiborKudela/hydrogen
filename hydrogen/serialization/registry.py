@@ -26,6 +26,7 @@ import re
 import sys
 import types
 import typing
+from functools import lru_cache
 
 from ..medium import CoolPropMedium, FeosMedium
 from ..model import Model
@@ -58,6 +59,9 @@ def register_component(cls: type, name: str | None = None) -> type:
 #: Retired component types -> (current type, params it implies).  Old saved
 #: specs keep loading: `upgrade_legacy_type` rewrites them on load.
 LEGACY_TYPES: dict[str, tuple[str, dict]] = {
+    "hydrogen.storage.SandBattery": ("hydrogen.power.SandBattery", {}),
+    "hydrogen.power.PVSystem": ("hydrogen.power.PhotovoltaicsPVGIS", {}),
+    "hydrogen.power.AmbientConditions": ("hydrogen.power.WeatherOpenMeteo", {}),
     "hydrogen.thermofluid.IncompressibleValve": (
         "hydrogen.thermofluid.ThrottleValve", {"flow_law": "liquid"}),
     "hydrogen.thermofluid.CompressibleValve": (
@@ -179,6 +183,10 @@ def _iter_builtin_components():
 
     seen: set[type] = set()
     for info in pkgutil.walk_packages(comps.__path__, comps.__name__ + "."):
+        # private parts of a component, e.g. the FEM side of one: imported when
+        # it is built, not to list it
+        if info.name.rsplit(".", 1)[-1].startswith("_"):
+            continue
         try:
             module = importlib.import_module(info.name)
         except Exception:
@@ -737,7 +745,7 @@ def _param_entry(pname, p, hints, spec, choices, units) -> dict:
     unit = extras.get("unit") or units.get(pname)
     if unit:
         entry["unit"] = unit
-    for key in ("description", "relevant_when", "required_when", "ui_label"):
+    for key in ("description", "relevant_when", "required_when", "ui_label", "location"):
         if key in extras:
             entry[key] = extras[key]
     return entry
@@ -857,13 +865,60 @@ def _component_entry(obj: type) -> dict:
         # UI symbol declared on the class as ``UI_ICON`` (filename in
         # ``hydrogen/components/icons/``); ``None`` -> generic box rendering.
         "icon": getattr(obj, "UI_ICON", None),
-        # When ``UI_ICON_ONLY`` is truthy the UI draws the bare symbol (no
-        # labelled box / editable ports); declared on the class next to
-        # ``UI_ICON``.  Only meaningful when an icon is present.
+        # When ``UI_ICON_ONLY`` is truthy the UI puts signal and heat ports on
+        # the top edge of the block, as P&ID symbols have them (otherwise all
+        # ports are left and right).  Only with a ``UI_ICON``.
         "icon_only": bool(getattr(obj, "UI_ICON_ONLY", False)),
+        # ports the UI places on the right edge besides those its naming rule
+        # puts there (signal outputs with a name of their own); "*": all
+        "right_ports": list(getattr(obj, "UI_RIGHT_PORTS", ())),
+        # what a user must know before using it, e.g. the terms of a service
+        "note": getattr(obj, "UI_NOTE", ""),
+        # {port name: what it is}, for the tooltip of the port
+        "port_hints": dict(getattr(obj, "UI_PORT_HINTS", {})),
         "parameters": params,
         "literals": literals,
     }
+
+
+@lru_cache(maxsize=None)
+def is_external_block_type(type_name: str) -> bool:
+    """True for a component type that is an external numeric (FEM) block, or
+    holds one (``_contains_external_block``, e.g. the sand battery)."""
+    if type_name == "FEM":                   # spec form of `hydrogen.fem.FEMModel`
+        return True
+    try:
+        cls = _lookup_component(type_name)
+    except Exception:
+        return False
+    return bool(getattr(cls, "_is_external_block", False)
+                or getattr(cls, "_contains_external_block", False))
+
+
+@lru_cache(maxsize=None)
+def has_preparation(type_name: str) -> bool:
+    """True for a component type with slow work to do before a run that can be
+    done ahead and is kept: a mesh, or data to download (``_prepares``)."""
+    if is_external_block_type(type_name):
+        return True
+    try:
+        return bool(getattr(_lookup_component(type_name), "_prepares", False))
+    except Exception:
+        return False
+
+
+def has_external_blocks(spec) -> bool:
+    """Does the system spec hold a FEM block anywhere (nested sheets
+    included)?  Only those models are split over an MPI host's ranks."""
+    if isinstance(spec, dict):
+        t = spec.get("type")
+        if isinstance(t, str) and is_external_block_type(t):
+            return True
+        return any(has_external_blocks(v) for k, v in spec.items()
+                   if k not in ("media", "params") and isinstance(v, (dict, list)))
+    if isinstance(spec, list):
+        return any(has_external_blocks(v) for v in spec)
+    return False
 
 
 def available_domains() -> list[str]:

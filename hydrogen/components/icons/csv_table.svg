@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Signal from a table. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="5" width="60" height="50" rx="5" fill="#eef3f7"/>
+  <path d="M10 18V10a5 5 0 0 1 5-5h50a5 5 0 0 1 5 5v8z" fill="#b9dcc3"/>
+  <path d="M10 30.5h60M10 43h60M34 5v50" stroke-width="1.6"/>
+  <path d="M39 49c6 0 8-24 14-24s6 12 13 12" stroke="#2f8f46" stroke-width="3"/>
+</svg>

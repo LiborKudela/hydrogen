@@ -10,8 +10,10 @@ from __future__ import annotations
 import copy
 import re
 
+from ..serialization.registry import is_external_block_type
 from . import theme
 from .catalog import MIME_TYPE
+from .introspect import fem_fields
 from .items import ConnectionItem, NodeItem, PortItem, display_type_name
 from .plots import VARIABLE_MIME, PlotItem, decode_variables, make_content
 from .properties import PropertiesDialog
@@ -92,6 +94,8 @@ class Canvas(QtWidgets.QGraphicsView):
         super().__init__()
         self._by_type = by_type
         self._on_status = on_status
+        self._on_edited = None             # node -> its parameters were changed
+        self._mesh_preview = None          # node -> shows the mesh of its FEM block
         self._media_provider = None        # () -> list[str] of defined media keys
         self._counter = 0
         self._connections: list[ConnectionItem] = []
@@ -383,7 +387,7 @@ class Canvas(QtWidgets.QGraphicsView):
                 "mirror_y": n._mirror_y,
                 "medium": n.medium,
                 "params": n.params,
-                "ports_locked": n.ports_locked,
+                "lock_ports": n.ports_locked,
                 "label_offsets": {
                     name: [offset.x(), offset.y()]
                     for name, offset in n._label_offsets.items()
@@ -435,7 +439,8 @@ class Canvas(QtWidgets.QGraphicsView):
             node._rot = int(nd.get("rot", node._default_rot))
             node._mirror_x = bool(nd.get("mirror_x", False))
             node._mirror_y = bool(nd.get("mirror_y", False))
-            node.set_ports_locked(bool(nd.get("ports_locked", node.ports_locked)))
+            # (older files have "ports_locked", true for most blocks by default)
+            node.set_ports_locked(bool(nd.get("lock_ports", False)))
             node.derived_variables = copy.deepcopy(nd.get("derived_variables", []))
             self._apply_marker_visibility(node)
             node.apply_transform()
@@ -565,6 +570,15 @@ class Canvas(QtWidgets.QGraphicsView):
     def _register_object(self, obj: PlotItem):
         self._objects.append(obj)
         self._scene.addItem(obj)
+
+    def add_view_of(self, node: NodeItem, block: str) -> PlotItem:
+        """A 3-D view beside ``node``, set to its FEM block ``block``."""
+        obj = self.add_object("field3d")
+        box = node.sceneBoundingRect()
+        obj.setPos(box.right() + 60.0, box.top())
+        obj.content.choose_model(block)
+        self._on_status(f"Added a 3-D view of '{block}'")
+        return obj
 
     def add_object(self, kind: str,
                    scene_pos: QtCore.QPointF | None = None) -> PlotItem:
@@ -836,6 +850,12 @@ class Canvas(QtWidgets.QGraphicsView):
         act_props = menu.addAction("Properties…")
         act_vars = menu.addAction("Variables…")
 
+        act_mesh = None
+        if self._mesh_preview is not None and is_external_block_type(node.type_name):
+            act_mesh = menu.addAction("Show mesh…")
+        fields = fem_fields(node.comp_id, node.type_name, node.medium, node.params)
+        act_view = menu.addAction("Show in new 3-D view") if fields else None
+
         act_warn = None
         if node.has_warnings:
             n = len(node.warning_messages())
@@ -864,6 +884,10 @@ class Canvas(QtWidgets.QGraphicsView):
             self.open_properties(node)
         elif chosen == act_vars:
             self.open_variables(node)
+        elif act_mesh is not None and chosen == act_mesh:
+            self._mesh_preview(node)
+        elif act_view is not None and chosen == act_view:
+            self.add_view_of(node, next(iter(fields)))
         elif act_warn is not None and chosen == act_warn:
             self.show_warnings(node)
         elif chosen == act_cw:
@@ -892,6 +916,14 @@ class Canvas(QtWidgets.QGraphicsView):
             self.remove_node(node)
             self._on_status(f"Removed '{node.comp_id}'  "
                             f"({self.node_count()} on canvas)")
+
+    def set_mesh_preview(self, fn):
+        """``fn(node)`` shows the mesh of a component with an FEM block."""
+        self._mesh_preview = fn
+
+    def set_edited_hook(self, fn):
+        """``fn(node)`` is called after a component's properties were changed."""
+        self._on_edited = fn
 
     def set_media_provider(self, fn):
         """Register a callable returning the project's defined media keys, used
@@ -922,6 +954,8 @@ class Canvas(QtWidgets.QGraphicsView):
                 f"Updated '{node.comp_id}'"
                 + ("  (ports changed -> wires reset)" if changed else ""))
             self._model_changed()
+            if self._on_edited is not None:
+                self._on_edited(node)
         node.update()
 
     def mouseDoubleClickEvent(self, event):

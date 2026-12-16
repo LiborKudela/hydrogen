@@ -11,6 +11,10 @@ An input whose shape is known exactly passes ``samples(t0, t1) -> (times,
 values)`` (`Input(..., samples=)`, e.g. the rows of a `CsvTable`).  Any other
 signal is probed at `N_PROBES` even points, so a pulse shorter than
 ``dt / N_PROBES`` can still be missed there: declare it as an event.
+
+No step can represent noise, e.g. the round-off of a ramp that only starts
+after the stop time.  An input that forces `NOISE_STEPS` smallest steps in a
+row is taken to be noisy, and deviations of that size are allowed from then on.
 """
 import numpy as np
 
@@ -20,6 +24,9 @@ INPUT_TOL = 0.01
 
 #: Even probes per step for an input without its own ``samples``.
 N_PROBES = 64
+
+#: A jump takes one or two smallest steps to cross; more in a row are noise.
+NOISE_STEPS = 4
 
 #: Interior points of the step (fraction of dt) each strategy solves at.
 _INTERIOR_NODE = {"tr_bdf2": 2.0 - 2.0 ** 0.5, "richardson": 0.5,
@@ -35,6 +42,8 @@ class InputLookahead:
         self.inputs = list(inputs)
         self.tol, self.eps = float(tol), float(eps)
         self.limited = 0
+        self._smallest = [0] * len(self.inputs)     # such steps in a row
+        self._noise = [0.0] * len(self.inputs)
         self._lo = [np.inf] * len(self.inputs)
         self._hi = [-np.inf] * len(self.inputs)
         if stop_time is not None and t_start < stop_time < np.inf:
@@ -61,12 +70,19 @@ class InputLookahead:
 
     def _limit_one(self, k, t, dt, node):
         if self._fits(k, t, dt, node):
+            self._smallest[k] = 0
             return dt
         hi, lo = dt, 0.5 * dt
         while lo > self.eps and not self._fits(k, t, lo, node):
             hi, lo = lo, 0.5 * lo
         if lo <= self.eps:
+            self._smallest[k] += 1
+            if self._smallest[k] >= NOISE_STEPS:
+                # only what is seen within smallest steps: a pulse stays visible
+                self._noise[k] = 2.0 * max(self._noise[k],
+                                           self._deviation(k, t, self.eps, node))
             return min(dt, self.eps)
+        self._smallest[k] = 0
         for _ in range(5):                       # to ~3 % of the step
             mid = 0.5 * (lo + hi)
             if self._fits(k, t, mid, node):
@@ -95,15 +111,21 @@ class InputLookahead:
         return u0, u1, ts, us
 
     def _fits(self, k, t, h, node):
-        u0, u1, ts, us = self._probe(k, t, t + h)
+        off = self._deviation(k, t, h, node)     # (also updates the range)
         lo, hi = self._lo[k], self._hi[k]
-        if not len(us) or hi == lo:
-            return True
+        allowed = max(self.tol * (hi - lo), 1e-9 * max(abs(lo), abs(hi)), self._noise[k])
+        return not off > allowed
+
+    def _deviation(self, k, t, h, node):
+        """How far input ``k`` gets from the curve through the points that a
+        step from ``t`` to ``t + h`` solves at."""
+        u0, u1, ts, us = self._probe(k, t, t + h)
+        if not len(us) or self._hi[k] == self._lo[k]:
+            return 0.0
         s = (np.asarray(ts, dtype=float) - t) / h
         seen = u0 + (u1 - u0) * s
         if node is not None:                     # quadratic through the three points
             um = float(self.inputs[k].func(t + node * h))
             bend = (um - u0 - (u1 - u0) * node) / (node * (node - 1.0))
             seen = seen + bend * s * (s - 1.0)
-        allowed = max(self.tol * (hi - lo), 1e-9 * max(abs(lo), abs(hi)))
-        return not np.max(np.abs(us - seen)) > allowed
+        return float(np.max(np.abs(us - seen)))

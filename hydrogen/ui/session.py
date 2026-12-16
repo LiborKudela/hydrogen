@@ -23,6 +23,7 @@ from functools import lru_cache
 from typing import Callable
 
 import hydrogen as hd
+from hydrogen.serialization.registry import has_external_blocks
 
 __all__ = ["structural_param_names", "SimulationSession"]
 
@@ -50,32 +51,6 @@ def structural_param_names(type_name: str) -> frozenset[str]:
         if p.get("type") in ("object", "list"):
             names.add(p["name"])
     return frozenset(names)
-
-
-@lru_cache(maxsize=None)
-def _is_external_block_type(type_name: str) -> bool:
-    """True for a component type that is an external numeric (FEM) block."""
-    if type_name == "FEM":                   # spec form of `hydrogen.fem.FEMModel`
-        return True
-    from ..serialization.registry import _lookup_component
-    try:
-        return bool(getattr(_lookup_component(type_name), "_is_external_block", False))
-    except Exception:
-        return False
-
-
-def _has_external_blocks(spec) -> bool:
-    """Does the system spec hold a FEM block anywhere (nested sheets
-    included)?  Only those models are split over an MPI host's ranks."""
-    if isinstance(spec, dict):
-        t = spec.get("type")
-        if isinstance(t, str) and _is_external_block_type(t):
-            return True
-        return any(_has_external_blocks(v) for k, v in spec.items()
-                   if k not in ("media", "params") and isinstance(v, (dict, list)))
-    if isinstance(spec, list):
-        return any(_has_external_blocks(v) for v in spec)
-    return False
 
 
 #: Real-time cadence [s] of the host's run status events (step, sim time,
@@ -505,7 +480,7 @@ class SimulationSession:
         blocks, 1 otherwise (a 1-D model runs in one process, with threads)."""
         if self._host_workers <= 1:
             return 1
-        return self._host_workers if _has_external_blocks(system) else 1
+        return self._host_workers if has_external_blocks(system) else 1
 
     def _ensure_service(self, log: LogFn, n: int):
         """A running host with ``n`` ranks (a host with another rank count is

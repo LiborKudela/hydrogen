@@ -10,9 +10,11 @@ whether it carries any time-integrated state) is to build it once via
 from __future__ import annotations
 
 import hydrogen as hd
+from hydrogen.describe import describe_only
 from hydrogen.serialization import SCHEMA_VERSION
+from hydrogen.serialization.registry import is_external_block_type
 
-__all__ = ["introspect", "introspect_ports", "introspect_dynamics"]
+__all__ = ["fem_fields", "introspect", "introspect_ports", "introspect_dynamics"]
 
 
 def _build(type_name: str, medium: str | None, params: dict | None):
@@ -29,10 +31,11 @@ def _build(type_name: str, medium: str | None, params: dict | None):
             name = medium or "Hydrogen"
             template["medium"] = name
             media[name] = {"fluid": name}
-        system = hd.from_dict({
-            "hydrogen_version": hd.__version__, "schema_version": SCHEMA_VERSION,
-            "media": media, "components": {"c": template}, "connections": [],
-        })
+        with describe_only():
+            system = hd.from_dict({
+                "hydrogen_version": hd.__version__, "schema_version": SCHEMA_VERSION,
+                "media": media, "components": {"c": template}, "connections": [],
+            })
         return system["c"]
     except Exception:
         return None
@@ -64,6 +67,19 @@ def introspect(type_name: str, medium: str | None, params: dict | None
         return True, ports, bool(diffs), diffs
     except Exception:
         return False, [], False, []
+
+
+def fem_fields(comp_id: str, type_name: str, medium: str | None,
+               params: dict | None) -> dict:
+    """``{block path: {"fields": {name: {"unit": unit}}}}`` of a component's FEM
+    blocks, as the host's ``fem_blocks`` names them once the model is built.
+    Empty for a component that has none or does not say (``field_blocks``)."""
+    if not is_external_block_type(type_name):
+        return {}
+    declared = getattr(_build(type_name, medium, params), "field_blocks", None)
+    return {f"{comp_id}.{block}" if block else comp_id:
+            {"fields": {name: {"unit": unit} for name, unit in fields.items()}}
+            for block, fields in (declared() if declared else {}).items()}
 
 
 def introspect_ports(type_name: str, medium: str | None,

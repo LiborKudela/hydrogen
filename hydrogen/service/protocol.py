@@ -38,6 +38,7 @@ The protocol is versioned so the UI and engine can evolve independently.
 
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import struct
@@ -50,6 +51,21 @@ _MAX_MESSAGE_BYTES = 256 * 1024 * 1024  # 256 MiB guard against a corrupt length
 
 class ProtocolError(RuntimeError):
     """Raised on a malformed frame (bad length, truncated body, non-JSON)."""
+
+
+def pack_array(a) -> dict:
+    """A NumPy array as a JSON object (base64 of its little-endian bytes):
+    meshes and fields are far too large for JSON number lists."""
+    a = a.astype(a.dtype.newbyteorder("<"), copy=False)
+    return {"dtype": a.dtype.str, "shape": list(a.shape),
+            "base64": base64.b64encode(a.tobytes()).decode("ascii")}
+
+
+def unpack_array(d: dict):
+    """The array packed by `pack_array`."""
+    import numpy as np               # here: the module itself stays stdlib-only
+    return np.frombuffer(base64.b64decode(d["base64"]),
+                         dtype=np.dtype(d["dtype"])).reshape(d["shape"])
 
 
 def send_msg(sock: socket.socket, obj: dict) -> None:

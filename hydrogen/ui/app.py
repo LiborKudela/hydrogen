@@ -14,13 +14,16 @@ from pathlib import Path
 
 import hydrogen as hd
 from hydrogen.serialization import SCHEMA_VERSION
+from hydrogen.serialization.registry import has_preparation, is_external_block_type
 
 from .canvas import Canvas
 from .catalog import ComponentTree
 from .diagnostics import DiagnosticWindow
 from .home import HomeScreen
+from .introspect import fem_fields
 from .items import NodeItem
 from .live import LiveController
+from .preparer import Preparer
 from .media import MediaManagerDialog, default_media_spec
 from .project import is_project, make_project
 from .qt import QtCore, QtGui, QtSvg, QtWidgets, exec_, install_wheel_guard
@@ -299,6 +302,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # Right: canvas + toolbar (Media / Settings / Simulate / Clear).
         self._canvas = Canvas(self._by_type, self._set_status)
         self._canvas.set_media_provider(lambda: list(self._media))
+        self._canvas.set_mesh_preview(self._show_mesh)
+        self._canvas.set_edited_hook(self._prepare)
+        self._preparer = Preparer(self)
+        self._preparer.changed.connect(self._on_prepared)
         # Live pump: refresh canvas plot/table objects off the simulation stream.
         self._live = LiveController(self._session)
         self._canvas.set_objects_changed_hook(self._sync_live_objects)
@@ -501,6 +508,9 @@ class MainWindow(QtWidgets.QMainWindow):
         add_pie = plots_menu.addAction("Add &Pie chart")
         add_pie.setToolTip("Add a pie chart of each variable's latest value.")
         add_pie.triggered.connect(lambda: self._add_object("pie"))
+        add_3d = plots_menu.addAction("Add &3-D view")
+        add_3d.setToolTip("Add a 3-D view of a component's mesh and fields.")
+        add_3d.triggered.connect(lambda: self._add_object("field3d"))
 
     def _svg_icon(self, svg: str, fallback) -> QtGui.QIcon:
         """Build a crisp `QIcon` from an inline SVG string, falling back to a
@@ -743,10 +753,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_editor()
         self._canvas.add_object(kind)
 
+    def _show_mesh(self, node: NodeItem):
+        """Mesh one component as it is set now, without running the model."""
+        from .field_view import MeshPreviewDialog
+        self._prepare(node)
+        MeshPreviewDialog(node.comp_id, node, self._preparer, self).show()
+
+    def _prepare(self, node: NodeItem):
+        """Start on what a component needs before a run (a mesh, data from the
+        internet), unless it is there; work for older parameters is given up."""
+        if has_preparation(node.type_name):
+            try:
+                self._preparer.update(
+                    node, {**self._build_system([node]), "connections": []})
+            except Exception as exc:  # noqa: BLE001 - parameters that make no sense yet
+                self._set_status(f"'{node.comp_id}': {exc}")
+
+    def _on_prepared(self, node: NodeItem):
+        job = self._preparer.job(node)
+        what = "mesh" if is_external_block_type(node.type_name) else "data"
+        node.set_progress(None if job.status == "done" else (
+            f"{job.stage} {100 * job.progress:.0f} %" if job.status == "running"
+            else f"No {what}", job.progress, job.status == "failed"))
+        if job.status == "failed":
+            self._set_status(f"No {what} for '{node.comp_id}': {job.error}")
+
     def _sync_live_objects(self):
         """Re-register the canvas objects with the live pump (called whenever the
         set of objects or their watched variables changes)."""
         self._live.set_contents([o.content for o in self._canvas.overlays()])
+        self._offer_models()
+
+    def _offer_models(self):
+        """Tell the 3-D views which FEM models are on the canvas."""
+        views = [o.content for o in self._canvas.overlays()
+                 if hasattr(o.content, "set_models")]
+        if views:
+            models = {}
+            for n in self._canvas.nodes():
+                models.update(fem_fields(n.comp_id, n.type_name, n.medium, n.params))
+            for view in views:
+                view.set_models(models)
 
     def _update_catalog_label(self, catalog: list[dict]):
         domains = {entry["domain"] for entry in catalog}
@@ -860,6 +907,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_canvas_model_changed(self):
         """Canvas topology/params changed — resume is no longer valid."""
+        self._preparer.keep_only(self._canvas.nodes())
+        self._offer_models()
         if self._session._run_checkpoint is not None or self._session._run_stale:
             self._session.mark_model_stale()
             self._update_runctl()
@@ -1055,6 +1104,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._session.set_run_checkpoint(system, inst_kw)
             return self._session.start_run(init_kw, run_kw, log)
 
+        for node in nodes:                   # the run needs it too: show how it goes
+            self._prepare(node)
         self._starting = True
         self._update_runctl()
         self._set_status("Building / starting simulation…")
@@ -1172,6 +1223,7 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.start()
 
     def closeEvent(self, event):
+        self._preparer.shutdown()
         self._live.shutdown()
         self._session.shutdown()
         # Release the plot/table objects' off-screen render widgets and any open

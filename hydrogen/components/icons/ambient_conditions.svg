@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Weather: sun behind a cloud, and a thermometer. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="20 1 86 54" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <g stroke="#e0a100"><circle cx="40" cy="20" r="8" fill="#ffd34d"/>
+    <path d="M40 5v3M25 20h3M29.500 9.500l2 2M50.500 9.500l-2 2"/></g>
+  <path d="M38 46h30a9 9 0 0 0 1-18 13 13 0 0 0-25-2 10 10 0 0 0-6 20z" fill="#dfe7ee"/>
+  <path d="M90 12a4 4 0 0 1 8 0v24a8 8 0 1 1-8 0z" fill="#fff"/>
+  <path d="M94 22v18" stroke="#c0392b" stroke-width="4"/>
+  <circle cx="94" cy="43" r="4" fill="#c0392b" stroke="none"/>
+</svg>

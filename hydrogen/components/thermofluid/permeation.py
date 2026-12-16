@@ -663,6 +663,8 @@ class FixedPartialPressure(Model):
                                   is set by the connected network.
     """
 
+    UI_ICON = "fixed_partial_pressure.svg"
+
     def __init__(self, p_partial: Annotated[float, ParamSpec("Partial "
                 "pressure of the permeant held at the leak port (e.g. ~0 Pa "
                 "to vent to air).", unit="Pa")] = 101325.0):

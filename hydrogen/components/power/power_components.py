@@ -49,6 +49,8 @@ class ConjugatePipe(Pipe):
                        or ``"expose"`` (re-exposed as `wall_outer_{i}` ports).
     """
 
+    UI_ICON = "conjugate_pipe.svg"
+
     #: Geometry / thermal fields shared with `Pipe` (D, L, epsilon, z_in,
     #: z_out, n_segments, T_wall_init, h_ext, T_ext) inherit their specs via
     #: the MRO; only the single-wall material fields are annotated here.

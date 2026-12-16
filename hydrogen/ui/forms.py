@@ -10,6 +10,7 @@ editor:
   * abstract object -> a type chooser over ``options``, swapping the sub-form
   * nullable object -> a "(none)" choice
   * lists           -> add / remove element rows (:class:`ListEditor`)
+  * a place         -> a button that opens a map, for each latitude/longitude pair
   * relevant_when   -> a row shows/hides as its sibling changes
 
 :class:`FieldsForm` is the entry point; ``.value()`` reads the whole tree back
@@ -18,7 +19,9 @@ into the plain dict shape a spec's ``params`` expects.
 
 from __future__ import annotations
 
-from . import theme
+import textwrap
+
+from . import map_picker, theme
 from .qt import QtCore, QtWidgets, Signal
 
 __all__ = [
@@ -46,7 +49,8 @@ def field_label(field: dict) -> str:
 def field_tooltip(field: dict) -> str:
     bits = []
     if field.get("description"):
-        bits.append(field["description"])
+        # (Qt does not wrap a plain tooltip; line breaks of the text are kept)
+        bits += [textwrap.fill(line, 90) for line in field["description"].splitlines()]
     if field.get("choices"):
         bits.append("choices: " + ", ".join(map(str, field["choices"])))
     if field.get("relevant_when"):
@@ -141,6 +145,7 @@ class FieldsForm(QtWidgets.QWidget):
         super().__init__()
         # Each row: (field, [widgets to show/hide], editor widget, getter).
         self._rows: list[tuple] = []
+        self._map_buttons: list = []
         layout = QtWidgets.QFormLayout(self)
         layout.setLabelAlignment(QtCore.Qt.AlignRight)
         layout.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
@@ -167,7 +172,28 @@ class FieldsForm(QtWidgets.QWidget):
             self._rows.append((f, toggles, editor, getter))
             if changed is not None:
                 changed.connect(self._on_changed)
+            if f.get("location") == "longitude":
+                self._add_map_button(layout)
         self._apply_conditions()
+
+    def _add_map_button(self, layout):
+        """For the longitude just added and the latitude before it."""
+        pair = [next((r for r in reversed(self._rows) if r[0].get("location") == part), None)
+                for part in ("latitude", "longitude")]
+        if None in pair or not map_picker.available():
+            return
+        button = QtWidgets.QPushButton("Choose on map…")
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda *_: self._pick_place(pair))
+        layout.addRow("", button)
+        pair[1][1].append(button)            # shown and hidden with the longitude
+        self._map_buttons.append(button)
+
+    def _pick_place(self, pair):
+        place = map_picker.pick_place(self.window(), *(getter() for *_, getter in pair))
+        if place is not None:
+            for (_, _, editor, _), value in zip(pair, place):
+                set_widget_value(editor, value)
 
     def _on_changed(self, *_args):
         self._apply_conditions()
@@ -206,6 +232,8 @@ class FieldsForm(QtWidgets.QWidget):
     def set_editable(self, enabled: bool):
         for _, _, editor, _ in self._rows:
             editor.setEnabled(enabled)
+        for button in self._map_buttons:
+            button.setEnabled(enabled)
 
     def mark_structural(self, names):
         """Colour each row's label by parameter class: red for a *structural*

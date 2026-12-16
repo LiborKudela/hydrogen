@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Flow in a pipe, without its wall. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="19" width="64" height="22" fill="#cfe2f3"/>
+  <path d="M22 30H56M52 26L56 30L52 34" stroke="#2f6db5" stroke-width="2.4"/>
+</svg>

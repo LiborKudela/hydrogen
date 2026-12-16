@@ -35,6 +35,7 @@ from __future__ import annotations
 import functools
 import typing
 from dataclasses import dataclass
+from typing import Annotated
 
 
 class _Unset:
@@ -85,6 +86,9 @@ class ParamSpec:
     ui_label : bool
         ``True`` marks a parameter whose value should be shown directly on an
         icon-based UI node, next to the component symbol.
+    location : str | None
+        ``"latitude"`` or ``"longitude"`` (in degrees): a UI offers a map for
+        each pair of them.  See the annotations `Latitude` and `Longitude`.
     """
 
     description: str = ""
@@ -95,6 +99,7 @@ class ParamSpec:
     required_when: "dict | str | None" = None
     default: object = UNSET
     ui_label: bool = False
+    location: str | None = None
 
     @property
     def has_default(self) -> bool:
@@ -125,7 +130,19 @@ class ParamSpec:
             extras["required_when"] = self.required_when
         if self.ui_label:
             extras["ui_label"] = True
+        if self.location is not None:
+            extras["location"] = self.location
         return extras
+
+
+#: Ready-made annotations for a place on Earth: the UI offers a map for them.
+#: ``def __init__(self, latitude: Latitude = 49.2, longitude: Longitude = 16.6)``
+Latitude = Annotated[float, ParamSpec(
+    "Latitude, north positive.", unit="deg", structural=True, ui_label=True,
+    location="latitude")]
+Longitude = Annotated[float, ParamSpec(
+    "Longitude, east positive.", unit="deg", structural=True, ui_label=True,
+    location="longitude")]
 
 
 def _find_param_spec(ann) -> "ParamSpec | None":

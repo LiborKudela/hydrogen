@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Flows joined into one. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 8h14l17 14h35v16H38L21 52H7V38h8l9-8-9-8H7z" fill="#cfe2f3"/>
+  <path d="M43 30H65M61 26L65 30L61 34" stroke="#2f6db5" stroke-width="2.4"/>
+</svg>

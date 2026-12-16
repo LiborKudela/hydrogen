@@ -38,6 +38,8 @@ adios2 = { version = "*", build = "mpi_mpich*" }
 io4dolfinx = "*"
 python-gmsh = "*"
 gmsh = "*"
+# the 3-D view of the UI (VTK)
+pyvista = "*"
 pytest-xdist = ">=3.9.0,<4"
 
 [pypi-dependencies]

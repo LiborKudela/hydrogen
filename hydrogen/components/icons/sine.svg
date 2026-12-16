@@ -1,11 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Control source: sine. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" fill="none"
-     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round"
-     stroke-linejoin="round">
-  <g stroke="#9aa0a6" stroke-width="1.6">
-    <line x1="34" y1="14" x2="34" y2="44"/>
-    <line x1="30" y1="30" x2="90" y2="30"/>
-  </g>
-  <path d="M38 30 C46 12 54 12 62 30 C70 48 78 48 86 30"/>
+<!-- Sine signal. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="5" width="60" height="50" rx="5" fill="#eef3f7"/>
+  <path d="M19 12v36h43" stroke="#9aa0a6" stroke-width="1.6"/>
+  <path d="M21 30c5-18 14-18 19 0s14 18 19 0" stroke="#2f8f46" stroke-width="3"/>
 </svg>

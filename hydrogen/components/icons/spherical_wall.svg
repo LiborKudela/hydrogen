@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Wall of a hollow sphere, cut open. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="40" cy="30" r="24" fill="#cfd6dd"/>
+  <path d="M40 6a24 24 0 0 1 0 48z" fill="#e0b48a"/>
+  <path d="M40 16a14 14 0 0 1 0 28z" fill="#cfe2f3"/>
+  <path d="M40 6a10 24 0 0 0 0 48" stroke-width="1.6"/>
+</svg>

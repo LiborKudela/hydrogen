@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Flat wall that stores heat. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="27" y="6" width="13" height="48" fill="#e0b48a"/>
+  <rect x="40" y="6" width="13" height="48" fill="#cfd6dd"/>
+  <path d="M8 30H71M66 25L71 30L66 35" stroke="#c0392b" stroke-width="3"/>
+</svg>
