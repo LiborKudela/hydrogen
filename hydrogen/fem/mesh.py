@@ -266,7 +266,7 @@ class FEMMesh:
         path = Path(path)
         if key is None:
             key = f"{getattr(build, '__module__', '')}.{getattr(build, '__qualname__', build)}" \
-                  f"{args!r}{sorted(kwargs.items())!r}"
+                  f"{getattr(build, 'version', '')}{args!r}{sorted(kwargs.items())!r}"
         key = str(key)
         err = None
         if comm.rank == 0:

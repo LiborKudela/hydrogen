@@ -353,6 +353,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._starting = False              # a toolbar-launched run is building
         self._run_worker = None             # keep the launch worker alive
         self._diag_window = None            # solver diagnostics viewer (singleton)
+        self._geometry_editors: list = []   # (at most one)
         self._diag_worker = None            # keep the diagnose fetch worker alive
         self._runctl_btn = QtWidgets.QPushButton("Run")
         self._runctl_btn.setToolTip(
@@ -536,6 +537,11 @@ class MainWindow(QtWidgets.QMainWindow):
         add_3d = plots_menu.addAction("Add &3-D view")
         add_3d.setToolTip("Add a 3-D view of a component's mesh and fields.")
         add_3d.triggered.connect(lambda: self._add_object("field3d"))
+
+        tools_menu = self.menuBar().addMenu("&Tools")
+        geometry_act = tools_menu.addAction("&Geometry editor…")
+        geometry_act.setToolTip("Write a script that makes the body of an FEM model.")
+        geometry_act.triggered.connect(self._show_geometry_editor)
 
     # --- undo / redo -------------------------------------------------------- #
     def _project_state(self) -> dict:
@@ -869,6 +875,18 @@ class MainWindow(QtWidgets.QMainWindow):
     def _add_object(self, kind: str):
         self._show_editor()
         self._canvas.add_object(kind)
+
+    def _show_geometry_editor(self):
+        from .geometry_editor import GeometryEditor
+        if not self._geometry_editors:
+            win = GeometryEditor()
+            win.destroyed.connect(self._geometry_editors.clear)
+            self._geometry_editors.append(win)
+            QtCore.QTimer.singleShot(0, win.build)     # (the script it starts with)
+        win = self._geometry_editors[0]
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _show_mesh(self, node: NodeItem):
         """Mesh one component as it is set now, without running the model."""
@@ -1351,6 +1369,9 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.start()
 
     def closeEvent(self, event):
+        if any(not win.close() for win in list(self._geometry_editors)):
+            event.ignore()                   # it has an unsaved script
+            return
         self._edit_timer.stop()
         self._preparer.shutdown()
         self._live.shutdown()
