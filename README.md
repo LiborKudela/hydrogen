@@ -527,6 +527,12 @@ needle, roughly in impact order:
   change (`input_tol=0.01`: 1 % of the input's range; 0 = off).  Table rows
   are checked exactly; for a plain `Input(func)` declare very short pulses as
   events (`declare_events`).
+- **Events**: times known in advance (`declare_events`) and decisions taken from
+  the solution (`Comparator`, `OnOffDelay`, `Latch`, `Sampler`, or your own:
+  `hydrogen/components/control/README.md`) end a step exactly there.  Stored
+  quantities stay, what jumps is solved anew, and the first step afterwards is
+  chosen from how fast the model starts to change; `dt_start` is its upper
+  limit.  A parameter changed during or between runs is treated the same way.
 - **Jacobian reuse: `run(jacobian="adaptive")`** (the default; also
   `Model.jacobian_policy`, and the *jacobian* option in the UI). The sparse LU of
   the Jacobian is kept across Newton iterations, TR-BDF2 stages and steps while

@@ -383,7 +383,7 @@ def strategy_kencarp4(model, *, dt_target, dt_min, dt_max, grow, shrink,
     # the stages have their own start values
     predictor, model._predictor = model._predictor, None
     dt = max(dt_min, min(dt_target, dt_max))
-    rejections, iters, err = 0, 0, float("inf")
+    rejections, failed, iters, err = 0, 0, 0, float("inf")
     try:
         if hist.f is None and _blocks(model):
             _restart(model, hist, states, newton)
@@ -395,7 +395,8 @@ def strategy_kencarp4(model, *, dt_target, dt_min, dt_max, grow, shrink,
             except NewtonConvergenceFailure:
                 iters += step.iters
                 rejections += 1
-                dt = max(dt_min, dt * shrink)
+                failed += 1                # shrink more the next time: they are dear
+                dt = max(dt_min, dt * shrink ** min(failed, 3))
                 if dt <= dt_min:
                     raise RuntimeError(
                         f"kencarp4: hit dt_min={dt_min} after Newton "

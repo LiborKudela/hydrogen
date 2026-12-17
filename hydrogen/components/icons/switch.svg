@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- One of two signals. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
+     stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="5" width="60" height="50" rx="5" fill="#eef3f7"/>
+  <path d="M18 18h14M18 42h14M50 30h12" stroke-width="2.4"/>
+  <path d="M50 30 33 19" stroke="#2f8f46" stroke-width="3"/>
+  <circle cx="32" cy="18" r="2.4" fill="#1b1b1b"/>
+  <circle cx="32" cy="42" r="2.4" fill="#1b1b1b"/>
+  <circle cx="50" cy="30" r="2.4" fill="#1b1b1b"/>
+</svg>

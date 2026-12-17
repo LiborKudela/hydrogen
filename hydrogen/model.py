@@ -16,6 +16,7 @@ Time stepping uses Crank-Nicolson on every `DifferentialVariable`.
 
 from __future__ import annotations
 
+import copy
 import contextlib
 import contextvars
 from collections.abc import Mapping, Sequence
@@ -995,9 +996,30 @@ class Model:
         This is what lets the adaptive controller keep a clean local-error
         estimate at a discontinuity instead of stalling / rejecting on the kink.
         Times outside the run's ``[t_start, stop_time]`` window are ignored.
-        Default: no events.
+        Default: no events.  For times that only the solution decides, see
+        `event_update` and `hydrogen.events`.
         """
         return []
+
+    # Logic that decides from the solution when something switches
+    # (`hydrogen.events` explains the hooks); a component takes part by
+    # defining `event_update`.
+    def event_guards(self, read):
+        """Numbers that become > 0 when this component's mode has to change."""
+        return ()
+
+    def event_next(self, t):
+        """The next time > t something happens by itself (a timer), or None."""
+        return None
+
+    def event_update(self, read):
+        """Called at an event: set the `DiscreteParameter`s, start timers."""
+
+    def event_reset(self):
+        """Back to the start values; call it on ``super()`` too."""
+        for c in self.components.values():
+            if isinstance(c, DiscreteParameter):
+                c.set_value(c.start)
 
     def add_port(self, name, port):
         """Register a `hydrogen.ports.Port` on this Model under `name`.
@@ -1685,6 +1707,14 @@ class Model:
                 s = getattr(comp, 'symbol', None) if comp is not None else None
                 if s is not None:
                     dyn.add(s)
+
+        def _walk(node):          # modes change, and a coefficient may become 0
+            for c in node.components.values():
+                if isinstance(c, DiscreteParameter):
+                    dyn.add(c.symbol)
+                elif isinstance(c, Model):
+                    _walk(c)
+        _walk(self)
         return dyn
 
     def _differential_state_symbols(self):
@@ -5080,8 +5110,11 @@ class Model:
         at the same instant only create one pair of step boundaries.
         """
         times = []
+        self._logic_parts = []
 
         def _walk(node):
+            if type(node).event_update is not Model.event_update:
+                self._logic_parts.append(node)
             for t_ev in node.declare_events():
                 t_ev = float(t_ev)
                 if math.isfinite(t_ev):
@@ -5841,6 +5874,9 @@ class Model:
         # (and step history) the previous run ended with
         self.__dict__.pop("_dt_hint", None)
         self._kencarp = None
+        self.__dict__.pop("_committed_params", None)
+        for part in getattr(self, "_logic_parts", ()):
+            part.event_reset()
         init_values, init_params = self._initial_vectors()
         self.set_vars_values(init_values)
         self.set_prev_vars_values(init_values)
@@ -5900,15 +5936,21 @@ class Model:
             self.set_t_values([0.0, 0.0, 0.0])
             self.next_step()
 
-    def _solve_rates(self, t, **newton):
-        """For models with FEM blocks: carry every state over to time ``t``
-        and solve for what may jump there -- rates, algebraic unknowns,
-        prescribed boundary values -- with the ``dt = 0`` solve of
+    def _solve_rates(self, t, states=None, **newton):
+        """Carry every state over to time ``t`` (with the values ``states``,
+        if given) and solve for what may jump there -- rates, algebraic
+        unknowns, prescribed boundary values -- with the ``dt = 0`` solve of
         :meth:`initialise`.  False, and the model unchanged, if that fails."""
         snap = self._snapshot_state()
-        states = self._get_diff_state_indices()
+        moved, states = states, self._get_diff_state_indices()
+        if moved is not None:
+            self.values[states] = moved
         # a nested block reports no convergence at dt = 0 (see `initialise`)
-        nested = any(b._coupling == "nested" for b in self._ext_blocks_list)
+        blocks = getattr(self, "_ext_blocks_list", ())
+        nested = any(b._coupling == "nested" for b in blocks)
+        if not blocks:
+            self._drop_kept_lu()
+            newton["max_iter"] = min(newton["max_iter"], self._RATES_MAX_ITER)
         predictor, self._predictor = self._predictor, None
         self.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)
         self.values[self.n_v + states] = self.values[states]
@@ -5928,8 +5970,12 @@ class Model:
             self._restore_state(snap)
         return ok
 
+    #: iterations of `_solve_rates` without FEM blocks: it starts from the
+    #: solution before the event, so more of them do not help
+    _RATES_MAX_ITER = 30
+
     def _apply_changed_params(self, **newton):
-        """For models with FEM blocks: when a parameter was changed since the
+        """When a parameter was changed since the
         last accepted step, start again from the state that is consistent with
         it.  A prescribed field value jumps with its parameter; taken as part
         of a step, the jump is an error that no step size reduces.  True if
@@ -6827,15 +6873,25 @@ class Model:
                id(getattr(self, "_merged_atols", None)))
         cached = getattr(self, "_var_atols_cache", None)
         if cached is not None and cached[0] == key:
-            return cached[1].copy()
+            return self._without_unused(cached[1].copy(), cached[2])
         merged = getattr(self, "_merged_atols", {})
         out = np.array(
             [v.atol if v.atol is not None else merged.get(v.symbol, fallback_atol)
              for v in refs],
             dtype=float,
         )
-        self._var_atols_cache = (key, out)
-        return out.copy()
+        optional = [(i, v.matters) for i, v in enumerate(refs) if v.matters is not None]
+        self._var_atols_cache = (key, out, optional)
+        return self._without_unused(out.copy(), optional)
+
+    @staticmethod
+    def _without_unused(atols, optional):
+        """States that have no effect at present (``Variable.matters``) do not
+        limit the step."""
+        for i, matters in optional:
+            if not matters():
+                atols[i] = np.inf
+        return atols
 
     # --- solver diagnostics --------------------------------------------------
     #
@@ -7698,7 +7754,7 @@ class Model:
                                         grow, shrink, max_retries, relaxation,
                                         tol, max_iter, line_search, strategy,
                                         init_target, boundaries, bptr, guard,
-                                        2.0 * event_eps + guard, save)
+                                        event_eps, save)
         finally:
             self._stage_nodes = None
             look = self.__dict__.pop("_lookahead", None)
@@ -7710,9 +7766,15 @@ class Model:
 
     def _iter_steps(self, is_fixed, dt, stop_time, dt_max, dt_min, grow, shrink,
                     max_retries, relaxation, tol, max_iter, line_search,
-                    strategy, init_target, boundaries, bptr, guard, window,
+                    strategy, init_target, boundaries, bptr, guard, event_eps,
                     save):
         """The step loop of :meth:`iter_run`."""
+        from . import events
+        window = 2.0 * event_eps + guard
+        parts = getattr(self, "_logic_parts", ())
+        logic = events.EventLogic(self, parts, event_eps) if parts else None
+        restart = False                  # right after an event
+        rates_ok = True                  # `_solve_rates` works for this model
         # save points: FEM models step onto them, others interpolate
         has_fields = bool(getattr(self, "_ext_blocks_list", ()))
         land = save is not None and has_fields
@@ -7728,6 +7790,19 @@ class Model:
             self._diag_components = cached
         diag = list(cached[1])
         solved = _SolvedValues(self) if diag else None
+
+        def commit(wall, info, dt_used):
+            """Record the step; the dict to yield."""
+            nonlocal diag
+            self.next_step(step_wall_time=wall, step_error=info.get("metric", np.nan))
+            self._committed_params = np.array(_constant_params(self))
+            if diag:
+                diag = [c for c in diag if not c.runtime_diagnostics(solved)]
+            # Extendable property tables grow to the accepted state (no-op
+            # without them); the next step then evaluates inside the table.
+            self._grow_media()
+            return {**info, "dt": dt_used, "step_wall_time": wall}
+
         while True:
             ctrl = self._run_ctrl
             live_stop = ctrl.get("stop_time", stop_time)
@@ -7743,6 +7818,62 @@ class Model:
             live_strategy = ctrl.get("strategy", strategy)
 
             t = self.get_t_value()
+            newton = dict(relaxation=live_relaxation, tol=live_tol,
+                          max_iter=live_max_iter, line_search=live_line_search)
+            step_kw = dict(strategy=live_strategy, dt_min=live_dt_min,
+                           grow=live_grow, shrink=live_shrink,
+                           max_retries=live_max_retries, **newton)
+            t_step0 = time.perf_counter()
+
+            def jump(to):
+                """Cross an event: everything stored stays, the rest is solved
+                anew at ``to``.  A model that has no such solution (a state
+                that is also fixed algebraically) takes a tiny step instead."""
+                nonlocal rates_ok
+                if rates_ok and self._solve_rates(to, **newton):
+                    return True
+                rates_ok = rates_ok and has_fields
+                return False
+
+            if not is_fixed and self._apply_changed_params(**newton):
+                restart = True
+                if logic is not None:
+                    logic.restarted()
+            if logic is not None and logic.pending(guard):
+                # modes follow the solution, then the solution the modes
+                to = t if is_fixed else t + 2.0 * event_eps
+                tiny = 0
+
+                def solve():
+                    nonlocal tiny
+                    if jump(to):
+                        return
+                    if is_fixed:         # (the next step takes the new modes)
+                        return
+                    if tiny:
+                        self.next_step()
+                    tiny += 1
+                    self.solve_adaptive_step(2.0 * event_eps, dt_max=2.0 * event_eps,
+                                             **step_kw)
+                if logic.settle(solve):
+                    self._kencarp = previous = None
+                    if self._predictor is not None:
+                        self._predictor.paused = False
+                        self._predictor.reset(self)
+                    self._drop_kept_lu()
+                    logic.restarted()
+                    if is_fixed:
+                        self.set_prev_vars_values(self.get_vars_values())
+                        self._ext_call("_ext_commit", False)
+                        self._committed_params = np.array(_constant_params(self))
+                    else:
+                        restart = True
+                        yield commit(
+                            time.perf_counter() - t_step0,
+                            {"strategy": "event", "rejections": 0, "metric": 0.0,
+                             "n_iters": self._last_solve_iters},
+                            self.get_t_value() - t)
+                        continue
             if is_fixed:
                 dt_try = ctrl.get("fixed_dt", dt)
             else:
@@ -7758,6 +7889,16 @@ class Model:
                 bptr += 1
             if bptr < len(boundaries):
                 dt_try = min(dt_try, boundaries[bptr] - t)
+            if logic is not None and not is_fixed:
+                dt_try = min(dt_try, logic.next_time(t) - t)
+            at_gate = (not is_fixed and bptr < len(boundaries)
+                       and boundaries[bptr] - t <= window)
+            if restart and not at_gate:
+                restart = False
+                if rates_ok:
+                    name, params = _normalise_adaptive_strategy(live_strategy)
+                    dt_try = max(live_dt_min, events.first_step(
+                        self, min(dt_try, init_target), name, params, newton))
             if self._lookahead is not None:
                 dt_try = self._lookahead.limit(
                     t, dt_try, _normalise_adaptive_strategy(live_strategy)[0])
@@ -7772,60 +7913,62 @@ class Model:
 
             adaptive_dt_max = (live_dt_max if live_dt_max is not None
                                else 4.0 * dt_try)
-            t_step0 = time.perf_counter()
-            if has_fields and not is_fixed and self._apply_changed_params(
-                    relaxation=live_relaxation, tol=live_tol,
-                    max_iter=live_max_iter, line_search=live_line_search):
-                dt_try = min(dt_try, init_target)
-            # The window around an event with FEM blocks: no error control can
-            # step over a prescribed field value that jumps, and in so short a
-            # step the round-off of the fields' stored heat / dt swamps the
+            # The window around an event: no error control can step over a
+            # signal (or a prescribed field value) that jumps, and in so short
+            # a step the round-off of the fields' stored heat / dt swamps the
             # interface flows.  Nothing but jumps happens in it, so go across.
-            crossed = (has_fields and bptr < len(boundaries)
-                       and boundaries[bptr] - t <= window
-                       and self._solve_rates(
-                           boundaries[bptr], relaxation=live_relaxation, tol=live_tol,
-                           max_iter=live_max_iter, line_search=live_line_search))
-            if crossed:
+            if at_gate and jump(boundaries[bptr]):
                 dt_used = boundaries[bptr] - t
                 info = {"strategy": "event", "rejections": 0, "metric": 0.0,
                         "n_iters": self._last_solve_iters}
-                self._dt_hint = min(getattr(self, "_dt_hint", init_target), init_target)
             else:
+                watch = logic is not None and not is_fixed and logic.start[1].size > 0
+                if watch:
+                    snap, hist = self._snapshot_state(), copy.copy(self._kencarp)
+                    if self._stage_nodes is None:
+                        self._stage_nodes = []
                 dt_used, info = self.solve_adaptive_step(
-                    dt_try, strategy=live_strategy, dt_min=live_dt_min,
-                    dt_max=adaptive_dt_max, grow=live_grow, shrink=live_shrink,
-                    max_retries=live_max_retries, relaxation=live_relaxation,
-                    tol=live_tol, max_iter=live_max_iter,
-                    line_search=live_line_search)
+                    dt_try, dt_max=adaptive_dt_max, **step_kw)
+                tries = 0
+                while watch and tries < events.MAX_LOCATE:
+                    # a guard became positive on the way: end the step there
+                    hit = logic.crossing()
+                    if hit is None or self.get_t_value() - hit[0] <= hit[1]:
+                        break
+                    tries += 1
+                    self._restore_state(snap)
+                    self._kencarp = copy.copy(hist)
+                    self._drop_kept_lu()
+                    if self._predictor is not None:
+                        self._predictor.prune(t)
+                    self._stage_nodes = []
+                    dt_try = max(hit[0] - t + 0.5 * hit[1], logic.shortest)
+                    dt_used, info = self.solve_adaptive_step(
+                        dt_try, dt_max=dt_try, **step_kw)
+                if watch and not fill:
+                    self._stage_nodes = None
             step_wall_time = time.perf_counter() - t_step0
             if fill:
                 points = save.between(t, float(self.get_t_value()))
                 if len(points):
                     record_between(self, points, start, previous)
                 previous = start
-            self.next_step(step_wall_time=step_wall_time,
-                           step_error=info.get("metric", np.nan))
-            if diag:
-                diag = [c for c in diag if not c.runtime_diagnostics(solved)]
-            # Extendable property tables grow to the accepted state (no-op
-            # without them); the next step then evaluates inside the table.
-            self._grow_media()
+            out = commit(step_wall_time, info, dt_used)
             pred = self._predictor
             t_new = self.get_t_value()
             at_event = any(abs(b - t_new) <= guard for b in boundaries[bptr:bptr + 1])
             if at_event:
                 self._kencarp = previous = None  # no history across an event
+                restart = True
+                if logic is not None:
+                    logic.restarted()
             if pred is not None:
                 pred.paused = False
                 if at_event:
                     pred.reset(self)
                 else:
                     pred.prune(t_new)
-            info = dict(info)
-            info["dt"] = dt_used
-            info["step_wall_time"] = step_wall_time
-            yield info
+            yield out
 
     def run(self, stop_time=None, *, steps=None, strategy="richardson",
             dt=None, dt_min=1e-9, dt_max=None, dt_start=None,
@@ -8706,6 +8849,20 @@ class Parameter(Model):
         return f"{super().__repr__()} with value: {self.value}{unit_str}"
 
 
+class DiscreteParameter(Parameter):
+    """A mode of a component with logic: constant during a step, changed only
+    between steps by the component's ``event_update`` (`hydrogen.events`).
+
+    A float like every solver value; 0.0 and 1.0 for off and on."""
+
+    def __new__(cls, value=0.0, unit=None, description=None):
+        return object.__new__(cls)
+
+    def __init__(self, value=0.0, unit=None, description=None):
+        super().__init__(float(value), unit, description)
+        self.start = float(value)
+
+
 class ParameterExpression(Parameter):
     """A parameter computed from other parameters.
 
@@ -8855,6 +9012,11 @@ class Variable(Model):
     current value already violates a bound is not held back by it (it may
     come from an inconsistent initial guess).
     """
+
+    #: Optional function without arguments: does this state have any effect on
+    #: the model now?  While it returns False, the state's error does not
+    #: limit the time step (a filter whose gain is 0).
+    matters = None
 
     def __init__(self, value, unit=None, atol=None, scale=None, min=None, max=None):
         self.components = {}

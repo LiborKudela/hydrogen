@@ -776,6 +776,8 @@ class PID(Block):
         # its initial value y_start seeds the controller's initial output.
         self.add_component('x_i', DifferentialVariable(self.y_start, self.unit))
         self.add_component('x_d', DifferentialVariable(0.0, self.unit))
+        # (the gain can be changed during a run)
+        self['x_d'].matters = lambda: self['kd'].value != 0.0
         if self.limited:
             self.add_component('y_min', Parameter(self.y_min, self.unit))
             self.add_component('y_max', Parameter(self.y_max, self.unit))
