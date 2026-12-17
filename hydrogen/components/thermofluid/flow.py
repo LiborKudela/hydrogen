@@ -3016,6 +3016,19 @@ VALVE_FLOW_LAWS = ("liquid", "gas")
 VALVE_FLOW_LAW_ALIASES = {"incompressible": "liquid", "compressible": "gas"}
 
 
+def _smooth_bore_friction(Re):
+    """Friction factor of a hydraulically smooth bore (Petukhov), the one the
+    Gnielinski correlation was fitted with.
+
+    For the HEAT TRANSFER of cells without wall friction (valves, fittings).
+    With a factor of 0 the turbulent Nusselt number is 0 as well: the wall is
+    cut off from the fluid, and a wall node without thermal mass has no
+    equation left that determines its temperature (singular matrix).  Held at
+    its Re = 2300 value below that, where the laminar Nusselt number applies.
+    """
+    return (0.79 * sp.log(sp.Max(Re, 2300.0)) - 1.64) ** -2
+
+
 class ThrottleValve(SegmentedChannel):
     """Control valve: a throttle sized by the metric flow coefficient ``Kv``
     and driven by a 0..1 ``opening`` signal.  One class for liquids and gases
@@ -3220,6 +3233,11 @@ class ThrottleValve(SegmentedChannel):
     @staticmethod
     def _no_friction(Re, epsilon, Dh):
         return 0.0
+
+    def calculate_nu_smooth(self, Re, Pr, fr):
+        # `fr` is 0 here (the loss is the cell's own flow law), which would
+        # switch the turbulent heat transfer off.
+        return super().calculate_nu_smooth(Re, Pr, _smooth_bore_friction(Re))
 
     @staticmethod
     def _no_heat(w, p, h, rho, T, mu, k, fr, T_wall, Dh, area):
@@ -3535,6 +3553,11 @@ class LocalResistance(SegmentedChannel):
     @staticmethod
     def _no_friction(Re, epsilon, Dh):
         return 0.0
+
+    def calculate_nu_smooth(self, Re, Pr, fr):
+        # `fr` is 0 here (the loss is the cell's own flow law), which would
+        # switch the turbulent heat transfer off.
+        return super().calculate_nu_smooth(Re, Pr, _smooth_bore_friction(Re))
 
     @staticmethod
     def _no_heat(w, p, h, rho, T, mu, k, fr, T_wall, Dh, area):
