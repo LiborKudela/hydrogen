@@ -13,6 +13,7 @@ import re
 from ..serialization.registry import is_external_block_type
 from . import theme
 from .catalog import MIME_TYPE
+from .history import diff, plain, wire_name
 from .introspect import fem_fields
 from .items import ConnectionItem, NodeItem, PortItem, display_type_name
 from .plots import VARIABLE_MIME, PlotItem, decode_variables, make_content
@@ -98,6 +99,10 @@ class Canvas(QtWidgets.QGraphicsView):
         self._mesh_preview = None          # node -> shows the mesh of its FEM block
         self._media_provider = None        # () -> list[str] of defined media keys
         self._counter = 0
+        self._nodes: list[NodeItem] = []    # in the order they were added
+        # comp_id -> ports of a removed node: parameters that make no sense yet
+        # do not tell them, and its wires should come back with an undo
+        self._removed_ports: dict[str, list[tuple[str, str]]] = {}
         self._connections: list[ConnectionItem] = []
         self._pending: PortItem | None = None   # source port of an in-flight wire
         self._temp: QtWidgets.QGraphicsPathItem | None = None
@@ -111,6 +116,8 @@ class Canvas(QtWidgets.QGraphicsView):
         self._show_port_names = True   # per-port name labels
         self._on_objects_changed = None     # () -> None, set by MainWindow
         self._on_model_changed = None       # () -> None, set by MainWindow
+        self._on_gesture = None             # () -> None, set by MainWindow
+        self._on_touched = None             # () -> None, set by MainWindow
         self._var_windows: dict[str, VariablesWindow] = {}  # comp_id -> open window
         self._system_var_window: VariablesWindow | None = None
         self._system_derived: list[dict] = []  # whole-system derived variables
@@ -188,6 +195,7 @@ class Canvas(QtWidgets.QGraphicsView):
             f"Fit {len(nodes)} component(s), {len(overlays)} object(s) in view")
 
     def mousePressEvent(self, event):
+        self._new_gesture()
         if event.button() == QtCore.Qt.MiddleButton:
             self._panning = True
             self._pan_start = event.pos()
@@ -215,6 +223,7 @@ class Canvas(QtWidgets.QGraphicsView):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        self._touched()
 
     # --- canvas grid backdrop ---------------------------------------------- #
     def drawBackground(self, painter, rect):
@@ -325,6 +334,7 @@ class Canvas(QtWidgets.QGraphicsView):
         r = node.rect()
         node.setPos(scene_pos.x() - r.width() / 2, scene_pos.y() - r.height() / 2)
         self._scene.addItem(node)
+        self._nodes.append(node)
         self._scene.clearSelection()
         node.setSelected(True)
         self._on_status(f"Added '{node.comp_id}'  ({self.node_count()} on canvas)")
@@ -367,7 +377,7 @@ class Canvas(QtWidgets.QGraphicsView):
         way to keep placements, transforms, params, custom ports, locks, and
         any still-valid wires while rebuilding items from the updated catalogue.
         """
-        state = self.to_project()
+        state = plain(self.snapshot())
         self._by_type = by_type
         self.load_project(state)
 
@@ -400,14 +410,152 @@ class Canvas(QtWidgets.QGraphicsView):
                 node["w"] = n.rect().width()
                 node["h"] = n.rect().height()
             nodes.append(node)
-        connections = [
-            {"from": f"{c.src.node.comp_id}.{c.src.pname}",
-             "to": f"{c.dst.node.comp_id}.{c.dst.pname}"}
-            for c in self.connections()
-        ]
+        connections = [self._wire_dict(c) for c in self.connections()]
         objects = [o.to_dict() for o in self.overlays()]
         return {"nodes": nodes, "connections": connections, "objects": objects,
                 "system_derived": copy.deepcopy(self._system_derived)}
+
+    @staticmethod
+    def _wire_dict(c: ConnectionItem) -> dict:
+        return {"from": f"{c.src.node.comp_id}.{c.src.pname}",
+                "to": f"{c.dst.node.comp_id}.{c.dst.pname}"}
+
+    def snapshot(self) -> dict:
+        """:meth:`to_project` with an ``id`` for each object, for the undo
+        history: nothing else tells two objects apart."""
+        state = self.to_project()
+        for obj, d in zip(self._objects, state["objects"]):
+            d["id"] = obj.uid
+        return state
+
+    def apply_project(self, data: dict):
+        """Go to another :meth:`snapshot`, for undo and redo.  Only what differs
+        is touched, so everything else keeps its items, data and windows; the
+        hooks are called as for the same edits by hand."""
+        delta = diff(plain(self.snapshot()), data, ("canvas",))
+        if delta is None:
+            return
+        data = copy.deepcopy(data)           # the history keeps its own
+
+        def changes(name):
+            """({name: changed keys}, names that are new, names that are gone)"""
+            keys = delta["keys"].get(name, {}).get("keys", {})
+            return ({k: d["keys"] for k, d in keys.items() if "keys" in d},
+                    [k for k, d in keys.items() if "keys" not in d and "new" in d],
+                    [k for k, d in keys.items() if "keys" not in d and "new" not in d])
+
+        # a wire or node on its way is not worth a call each
+        hooks = self._on_model_changed, self._on_objects_changed
+        self._on_model_changed = self._on_objects_changed = None
+        try:
+            _, wires, gone = changes("connections")
+            rewired = bool(wires or gone)
+            for conn in self.connections():
+                if wire_name(self._wire_dict(conn)) in gone:
+                    conn.remove()
+            edited, respecified = self._apply_nodes(data["nodes"], *changes("nodes"))
+            if "nodes" in delta["keys"] or "connections" in delta["keys"]:
+                self._apply_wires(data["connections"])
+            if "objects" in delta["keys"]:
+                self._apply_objects(data["objects"], *changes("objects"))
+            if "system_derived" in delta["keys"]:
+                self._system_derived = data["system_derived"]
+                if self._system_var_window is not None:
+                    self._system_var_window.set_derived(self._system_derived)
+        finally:
+            self._on_model_changed, self._on_objects_changed = hooks
+        if "objects" in delta["keys"]:
+            self._objects_changed()
+        if rewired or respecified:
+            self._model_changed()
+        if self._on_edited is not None:
+            for node in edited:
+                self._on_edited(node)
+
+    def _apply_nodes(self, target: list[dict], changed, new, gone):
+        """The nodes part of :meth:`apply_project`: gives the nodes with other
+        parameters, and whether the model changed."""
+        by_id = {n.comp_id: n for n in self.nodes()}
+        for comp_id in gone:
+            if comp_id in by_id:
+                self.remove_node(by_id.pop(comp_id))
+        edited = []
+        for nd in target:
+            comp_id = nd["comp_id"]
+            if comp_id in new:
+                node = self._make_node(nd)
+                if node is None:
+                    continue
+                by_id[comp_id] = node
+                if not node.port_items:
+                    node.rebuild_ports(self._removed_ports.get(comp_id, []))
+                # (made from a file, a block is never smaller than by default)
+                self._restore_layout(node, nd)
+            elif comp_id in changed and comp_id in by_id:
+                keys, node = changed[comp_id], by_id[comp_id]
+                if "params" in keys or "medium" in keys:
+                    node.params, node.medium = nd["params"], nd["medium"]
+                    node.sync_ports()
+                    edited.append(node)
+                if keys.keys() & {"params", "medium", "w", "h", "ports"}:
+                    self._restore_layout(node, nd)
+                if keys.keys() & {"rot", "mirror_x", "mirror_y"}:
+                    node._rot = nd["rot"]
+                    node._mirror_x, node._mirror_y = nd["mirror_x"], nd["mirror_y"]
+                    node.apply_transform()
+                if "lock_ports" in keys:
+                    node.set_ports_locked(nd["lock_ports"])
+                if "label_offsets" in keys:
+                    for name, offset in nd["label_offsets"].items():
+                        node._set_label_offset(name, QtCore.QPointF(*offset))
+                if "derived_variables" in keys:
+                    self._set_derived(comp_id, nd["derived_variables"])
+                    if comp_id in self._var_windows:
+                        self._var_windows[comp_id].set_derived(node.derived_variables)
+                if keys.keys() & {"x", "y"}:
+                    node.setPos(nd["x"], nd["y"])
+                    self.refresh_connections(node)
+                node.update()
+        order = [by_id[nd["comp_id"]] for nd in target if nd["comp_id"] in by_id]
+        if self._nodes != order:
+            self._nodes = order
+            self._stack(order)
+        return edited, bool(edited or new or gone)
+
+    @staticmethod
+    def _restore_layout(node: NodeItem, nd: dict):
+        node.restore_layout((nd["w"], nd["h"]) if "w" in nd else None,
+                            {name: tuple(place) for name, place in nd["ports"].items()})
+
+    @staticmethod
+    def _stack(items: list):
+        """Draw each of ``items`` above the one before it."""
+        for below, above in zip(items[-2::-1], items[:0:-1]):
+            below.stackBefore(above)
+
+    def _apply_wires(self, target: list[dict]):
+        """Bring the wires in line with ``target``: some are missing that were
+        there, or went with a node or with its old ports."""
+        have = {wire_name(self._wire_dict(c)): c for c in self._connections}
+        by_id = {n.comp_id: n for n in self.nodes()}
+        self._connections = [conn for cn in target if (
+            conn := have.get(wire_name(cn)) or self._make_wire(by_id, cn)) is not None]
+
+    def _apply_objects(self, target: list[dict], changed, new, gone):
+        by_id = {o.uid: o for o in self._objects}
+        for uid in gone:
+            if uid in by_id:
+                self.remove_overlay(by_id.pop(uid))
+        for od in target:
+            if od["id"] in new:
+                by_id[od["id"]] = PlotItem.from_dict(od, self)
+                self._register_object(by_id[od["id"]])
+            elif od["id"] in changed and od["id"] in by_id:
+                by_id[od["id"]].apply_dict(od, changed[od["id"]])
+        order = [by_id[od["id"]] for od in target if od["id"] in by_id]
+        if self._objects != order:
+            self._objects = order
+            self._stack(order)
 
     def load_project(self, data: dict):
         """Rebuild the canvas from :meth:`to_project` output (replacing it)."""
@@ -415,36 +563,10 @@ class Canvas(QtWidgets.QGraphicsView):
         self._system_derived = copy.deepcopy(data.get("system_derived", []))
         by_id: dict[str, NodeItem] = {}
         max_suffix = 0
-        from ..serialization.registry import upgrade_legacy_type
         for nd in data.get("nodes", []):
-            # retired types (e.g. IncompressibleValve) load as their successor
-            ntype, nparams = upgrade_legacy_type(nd["type"], nd.get("params"))
-            nd = {**nd, "type": ntype, "params": nparams}
-            entry = self._by_type.get(nd["type"])
-            if entry is None:
-                self._on_status(f"Skipped unknown component type {nd['type']!r}")
+            node = self._make_node(nd)
+            if node is None:
                 continue
-            node = NodeItem(entry, nd["comp_id"], self)
-            node.medium = nd.get("medium")
-            node.params = nd.get("params")
-            for name, offset in nd.get("label_offsets", {}).items():
-                if name in node._label_offsets and len(offset) == 2:
-                    node._label_offsets[name] = QtCore.QPointF(offset[0], offset[1])
-            if "w" in nd and "h" in nd:
-                node.set_custom_size(nd["w"], nd["h"])
-            node._port_layout = {name: tuple(layout)
-                                 for name, layout in nd.get("ports", {}).items()}
-            node.rebuild_ports()                    # ports match params + layout
-            node.setPos(nd.get("x", 0.0), nd.get("y", 0.0))
-            node._rot = int(nd.get("rot", node._default_rot))
-            node._mirror_x = bool(nd.get("mirror_x", False))
-            node._mirror_y = bool(nd.get("mirror_y", False))
-            # (older files have "ports_locked", true for most blocks by default)
-            node.set_ports_locked(bool(nd.get("lock_ports", False)))
-            node.derived_variables = copy.deepcopy(nd.get("derived_variables", []))
-            self._apply_marker_visibility(node)
-            node.apply_transform()
-            self._scene.addItem(node)
             by_id[node.comp_id] = node
             m = re.search(r"_(\d+)$", node.comp_id)
             if m:
@@ -452,14 +574,9 @@ class Canvas(QtWidgets.QGraphicsView):
         self._counter = max(self._counter, max_suffix)  # avoid future id clashes
 
         for cn in data.get("connections", []):
-            src = self._port_by_path(by_id, cn.get("from", ""))
-            dst = self._port_by_path(by_id, cn.get("to", ""))
-            if src is None or dst is None:
-                self._on_status(f"Skipped connection {cn}")
-                continue
-            conn = ConnectionItem(src, dst, self)
-            self._scene.addItem(conn)
-            self._connections.append(conn)
+            conn = self._make_wire(by_id, cn)
+            if conn is not None:
+                self._connections.append(conn)
 
         for od in data.get("objects", []):
             try:
@@ -473,6 +590,51 @@ class Canvas(QtWidgets.QGraphicsView):
             f"Loaded {len(by_id)} component(s), {len(self._connections)} wire(s), "
             f"{len(self.overlays())} object(s)")
 
+    def _make_node(self, nd: dict) -> NodeItem | None:
+        """Put a saved node on the canvas."""
+        from ..serialization.registry import upgrade_legacy_type
+        # retired types (e.g. IncompressibleValve) load as their successor
+        ntype, nparams = upgrade_legacy_type(nd["type"], nd.get("params"))
+        nd = {**nd, "type": ntype, "params": nparams}
+        entry = self._by_type.get(nd["type"])
+        if entry is None:
+            self._on_status(f"Skipped unknown component type {nd['type']!r}")
+            return None
+        node = NodeItem(entry, nd["comp_id"], self)
+        node.medium = nd.get("medium")
+        node.params = nd.get("params")
+        for name, offset in nd.get("label_offsets", {}).items():
+            if name in node._label_offsets and len(offset) == 2:
+                node._label_offsets[name] = QtCore.QPointF(offset[0], offset[1])
+        if "w" in nd and "h" in nd:
+            node.set_custom_size(nd["w"], nd["h"])
+        node._port_layout = {name: tuple(layout)
+                             for name, layout in nd.get("ports", {}).items()}
+        node.rebuild_ports()                    # ports match params + layout
+        node.setPos(nd.get("x", 0.0), nd.get("y", 0.0))
+        node._rot = int(nd.get("rot", node._default_rot))
+        node._mirror_x = bool(nd.get("mirror_x", False))
+        node._mirror_y = bool(nd.get("mirror_y", False))
+        # (older files have "ports_locked", true for most blocks by default)
+        node.set_ports_locked(bool(nd.get("lock_ports", False)))
+        node.derived_variables = copy.deepcopy(nd.get("derived_variables", []))
+        self._apply_marker_visibility(node)
+        node.apply_transform()
+        self._scene.addItem(node)
+        self._nodes.append(node)
+        return node
+
+    def _make_wire(self, by_id: dict, cn: dict) -> ConnectionItem | None:
+        """Draw a saved wire between ports of the nodes ``by_id``."""
+        src = self._port_by_path(by_id, cn.get("from", ""))
+        dst = self._port_by_path(by_id, cn.get("to", ""))
+        if src is None or dst is None:
+            self._on_status(f"Skipped connection {cn}")
+            return None
+        conn = ConnectionItem(src, dst, self)
+        self._scene.addItem(conn)
+        return conn
+
     @staticmethod
     def _port_by_path(by_id: dict, path: str) -> "PortItem | None":
         comp_id, _, pname = path.rpartition(".")
@@ -482,7 +644,7 @@ class Canvas(QtWidgets.QGraphicsView):
         return next((p for p in node.port_items if p.pname == pname), None)
 
     def nodes(self) -> list[NodeItem]:
-        return [i for i in self._scene.items() if isinstance(i, NodeItem)]
+        return list(self._nodes)
 
     def node_count(self) -> int:
         return len(self.nodes())
@@ -498,6 +660,9 @@ class Canvas(QtWidgets.QGraphicsView):
             for conn in list(pi.connections):
                 conn.remove()
         self._scene.removeItem(node)
+        if node in self._nodes:
+            self._nodes.remove(node)
+        self._removed_ports[node.comp_id] = [(p.pname, p.kind) for p in node.port_items]
         self._model_changed()
 
     def clear_nodes(self):
@@ -520,7 +685,21 @@ class Canvas(QtWidgets.QGraphicsView):
         properties, add/remove components)."""
         self._on_model_changed = fn
 
+    def set_gesture_hooks(self, begins, touched):
+        """``begins()`` is called before the user does something on the canvas,
+        ``touched()`` after anything that may have edited the project."""
+        self._on_gesture, self._on_touched = begins, touched
+
+    def _new_gesture(self):
+        if self._on_gesture is not None:
+            self._on_gesture()
+
+    def _touched(self):
+        if self._on_touched is not None:
+            self._on_touched()
+
     def _model_changed(self):
+        self._touched()
         if self._on_model_changed is not None:
             self._on_model_changed()
 
@@ -530,6 +709,7 @@ class Canvas(QtWidgets.QGraphicsView):
         self._on_objects_changed = fn
 
     def _objects_changed(self):
+        self._touched()
         if self._on_objects_changed is not None:
             self._on_objects_changed()
 
@@ -617,7 +797,9 @@ class Canvas(QtWidgets.QGraphicsView):
         win = VariablesWindow.for_component(
             node.comp_id, node.type_name, node.medium, node.params,
             derived=node.derived_variables,
-            on_derived_changed=lambda payloads, n=node: self._set_derived(n, payloads),
+            # (by name: an undone removal brings back another item)
+            on_derived_changed=lambda payloads, name=node.comp_id:
+                self._set_derived(name, payloads),
             on_derived_edited=self.update_derived_variable,
             parent=self.window())
         win.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
@@ -626,8 +808,11 @@ class Canvas(QtWidgets.QGraphicsView):
         win.show()
         win.raise_()
 
-    def _set_derived(self, node: NodeItem, payloads: list[dict]):
-        node.derived_variables = copy.deepcopy(payloads)
+    def _set_derived(self, comp_id: str, payloads: list[dict]):
+        for node in self.nodes():
+            if node.comp_id == comp_id:
+                node.derived_variables = copy.deepcopy(payloads)
+        self._touched()
 
     def open_system_variables(self):
         """Open a whole-system Variables window listing every component's
@@ -659,6 +844,7 @@ class Canvas(QtWidgets.QGraphicsView):
 
     def _set_system_derived(self, payloads: list[dict]):
         self._system_derived = copy.deepcopy(payloads)
+        self._touched()
 
     def update_derived_variable(self, payload: dict):
         """Propagate an edited derived variable (same ``full`` id) to every plot
@@ -683,6 +869,12 @@ class Canvas(QtWidgets.QGraphicsView):
         self._var_windows.pop(comp_id, None)
 
     def keyPressEvent(self, event):
+        if not event.isAutoRepeat():
+            self._new_gesture()
+        self._key_pressed(event)
+        self._touched()
+
+    def _key_pressed(self, event):
         if event.key() == QtCore.Qt.Key_Escape and self._temp is not None:
             self._clear_temp()
             self._on_status("Connection cancelled")
@@ -823,6 +1015,11 @@ class Canvas(QtWidgets.QGraphicsView):
         return item
 
     def contextMenuEvent(self, event):
+        self._new_gesture()
+        self._context_menu(event)            # (back when the choice was carried out)
+        self._touched()
+
+    def _context_menu(self, event):
         items_at = self.items(event.pos())
         top = items_at[0] if items_at else None
 
@@ -965,6 +1162,7 @@ class Canvas(QtWidgets.QGraphicsView):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+        self._touched()
 
     def _report_selection(self):
         sel = [i for i in self._scene.selectedItems() if isinstance(i, NodeItem)]

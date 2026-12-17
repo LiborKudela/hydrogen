@@ -30,7 +30,8 @@ from .partition import AlongPath, ByFunction, ByTags, Whole
 __all__ = ["SpecFEM", "validate_fem_spec", "FEMSpecError", "UFL_FUNCTIONS"]
 
 SPEC_KEYS = ("options", "domain", "parameters", "inputs", "materials", "fields",
-             "residual", "dirichlet", "interfaces", "outputs", "description")
+             "residual", "dirichlet", "interfaces", "outputs", "description",
+             "integration_factor")
 
 
 class FEMSpecError(ValueError):
@@ -207,6 +208,12 @@ def validate_fem_spec(spec: dict, where: str = "fem") -> list[str]:
                 _expr_ok(v, f"{where}.materials.{region}.{k}", e)
             elif not isinstance(v, (int, float)):
                 e.append(f"{where}.materials.{region}.{k}: number or expression")
+
+    factor = spec.get("integration_factor")
+    if isinstance(factor, str):
+        _expr_ok(factor, f"{where}.integration_factor", e)
+    elif factor is not None and not isinstance(factor, (int, float)):
+        e.append(f"{where}.integration_factor: number or expression of x")
 
     res = spec.get("residual")
     if not isinstance(res, list) or not res:
@@ -461,6 +468,12 @@ class SpecFEM(FEMModel):
             out[name] = Field(element, dynamic=f.get("dynamic", True), initial=ini,
                               region=f.get("region"), atol=f.get("atol", 1e-6))
         return out
+
+    def declare_integration_factor(self, x):
+        w = self._spec.get("integration_factor")
+        if isinstance(w, str):
+            w = evaluate(w, dict(UFL_FUNCTIONS, x=x), _func_ok(_UFL_IDS))
+        return w
 
     def declare_residual(self, f, v, m, D, dx, ds, dS, p, x, n, t):
         env = dict(UFL_FUNCTIONS, f=f, v=v, m=m, D=_allowed(D), dx=dx, ds=ds, dS=dS,

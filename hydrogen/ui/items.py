@@ -454,12 +454,19 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         return (port_name in self._right_ports or "*" in self._right_ports
                 or port_on_right(port_name))
 
-    def rebuild_ports(self, specs: list[tuple[str, str]] | None = None):
+    def rebuild_ports(self, specs: list[tuple[str, str]] | None = None,
+                      keep_wires: bool = False):
+        """Make the ports anew.  Their wires go, unless ``keep_wires`` (only if
+        the new ports have the same names)."""
         self.refresh_param_labels()
         scene = self.scene()
+        kept = []
         for pi in self.port_items:
             for conn in list(pi.connections):
-                conn.remove()
+                if keep_wires:
+                    kept.append((conn, "src" if conn.src is pi else "dst", pi.pname))
+                else:
+                    conn.remove()
             if scene is not None:
                 scene.removeItem(pi)      # takes its label child with it
             else:
@@ -509,6 +516,10 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         else:
             self._place_side(left, x=0.0, align_left=True)
             self._place_side(right, x=width, align_left=False)
+        ports = {port.pname: port for port in self.port_items}
+        for conn, end, name in kept:
+            setattr(conn, end, ports[name])
+            ports[name].connections.append(conn)
         for port in self.port_items:     # moved when the block had another size
             if port.pname in self._port_layout:
                 port.setPos(nearest_on_rect(self.rect(), port.pos()))
@@ -616,6 +627,24 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
     def set_custom_size(self, width: float, height: float):
         self._custom_size = (max(self.MIN_W, float(width)),
                              max(self.MIN_H, float(height)))
+
+    def restore_layout(self, size: tuple[float, float] | None, layout: dict):
+        """Go to a saved size (None: the size it has by itself) and saved port
+        places, without touching the wires."""
+        if (size is None and self._custom_size is not None
+                or any(name not in layout for name in self._port_layout)):
+            # some port goes back to where it is by itself
+            self._custom_size, self._port_layout = size, dict(layout)
+            self.rebuild_ports([(p.pname, p.kind) for p in self.port_items],
+                               keep_wires=True)
+        if size is not None and size != (self.rect().width(), self.rect().height()):
+            self._resize_to(*size)
+        self._custom_size, self._port_layout = size, dict(layout)
+        for port in self.port_items:
+            if port.pname in layout:
+                x, y, port.side = layout[port.pname]
+                port.setPos(x, y)
+        self.apply_transform()
 
     def sync_ports(self) -> bool:
         """Re-derive ports after a parameter edit; rebuild only if the port set

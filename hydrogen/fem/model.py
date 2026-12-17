@@ -28,6 +28,8 @@ fields are pinned and their rates (plus every algebraic field) are solved for
 Subclass hooks (all optional except mesh/fields/residual)::
 
     declare_mesh(comm)                -> FEMMesh
+    declare_integration_factor(x)     -> number | UFL expression: how much of the
+                                         real body a unit of the mesh stands for
     declare_regions()                 -> {group: [regions...]}
     declare_materials()               -> {region: Material}
     declare_fields()                  -> {name: Field}
@@ -38,6 +40,10 @@ Subclass hooks (all optional except mesh/fields/residual)::
     declare_outputs(f, m, dx, ds, p)  -> {name: scalar UFL form | PointProbe}
 
 Hook arguments are bound by *name*, so declare only what you use.
+
+``dx``, ``ds`` and ``dS`` contain the integration factor, so equations, sources,
+outputs, `region_volume`, `energy` and interfaces (patch areas, averages, flows)
+are those of the real body.  Plain ``ufl.dx`` does not contain it.
 """
 
 from __future__ import annotations
@@ -140,6 +146,36 @@ class _NS:
 
     def __iter__(self):
         return iter(self.__dict__)
+
+
+class _WeightedMeasure(ufl.Measure):
+    """A UFL measure that multiplies every integrand by the model's integration
+    factor.  Choosing a subdomain, a degree etc. of it keeps the factor."""
+
+    __slots__ = ("_factor",)
+    __array_ufunc__ = None                   # (numpy numbers: use __rmul__)
+
+    def __init__(self, base: ufl.Measure, factor):
+        super().__init__(base.integral_type(), **self._parts(base))
+        self._factor = factor
+
+    @staticmethod
+    def _parts(m):
+        return dict(domain=m.ufl_domain(), subdomain_id=m.subdomain_id(),
+                    metadata=m.metadata(), subdomain_data=m.subdomain_data(),
+                    intersect_measures=m.intersect_measures())
+
+    def reconstruct(self, *args, **kw):
+        return _WeightedMeasure(super().reconstruct(*args, **kw), self._factor)
+
+    def __rmul__(self, integrand):
+        if isinstance(integrand, (int, float, np.number)):
+            integrand = ufl.as_ufl(float(integrand))
+        if not isinstance(integrand, ufl.core.expr.Expr):
+            return NotImplemented
+        # the same on both sides of an interior facet
+        w = self._factor("+") if self.integral_type() == "interior_facet" else self._factor
+        return (w * integrand) * ufl.Measure(self.integral_type(), **self._parts(self))
 
 
 class _NamedMeasure:
@@ -522,7 +558,8 @@ class FEMModel(Model):
         ``port``: a port class (e.g. ``ThermalPort_TQ``) or ``"auto"`` (adopt
         the kind of the connected port).  ``initial``: ``{channel: value}``.
         ``depth`` / ``axisymmetric`` / ``cross_section``: measure factor for
-        2-D planar, 2-D axisymmetric (r = x[0]) and 1-D models, so averages
+        2-D planar, 2-D axisymmetric (r = x[0]) and 1-D models whose equations
+        do not declare an integration factor (with one, leave them out), so averages
         and flows are physical.  ``atol``: ``{channel: tol}`` for the step
         controllers.  Monolithic coupling only.
         """
@@ -646,6 +683,16 @@ class FEMModel(Model):
     def declare_mesh(self, comm):
         raise NotImplementedError("FEMModel subclasses must implement declare_mesh(comm)")
 
+    def declare_integration_factor(self, x):
+        """What every integral is multiplied by, at the coordinates ``x``: e.g.
+        ``2 * ufl.pi * x[0]`` for an axisymmetric body meshed in (r, z), the depth
+        of a plane one, the number of copies of a solved slice.  A number or a
+        UFL expression of ``x``, positive inside the mesh; None: 1.
+
+        It must not change during a run.  Terms that the weak form itself gains in
+        other coordinates (the hoop strain ``u_r / r``) stay up to the residual."""
+        return None
+
     def declare_regions(self):
         return {}
 
@@ -663,6 +710,12 @@ class FEMModel(Model):
 
     def declare_outputs(self):
         return {}
+
+    def view_copies(self):
+        """For a block that solves only a part of a symmetric body: the matrices
+        (3 x 3) that turn or mirror it into all parts, itself first.  Only the
+        3-D view uses them; integrals must be scaled where they are declared."""
+        return []
 
     # ================================================================== #
     # build
@@ -748,9 +801,38 @@ class FEMModel(Model):
         except _NeedQuadrature:
             deg = max((spec.element[1] if isinstance(spec.element, tuple) else 1)
                       for spec in self._fields.values())
-            self._qdeg = 2 * deg
+            # what the factor adds (the history lives at these points)
+            self._qdeg = 2 * deg + self._factor_degree
             self._build_forms()
         bs["t_forms_outputs"] = time.perf_counter() - _t0 - bs.get("t_outputs", 0.0)
+
+    def _integration_factor(self, x):
+        """The declared factor as a UFL scalar, or None for 1."""
+        w = _bind_hook(self.declare_integration_factor, {"x": x, "model": self},
+                       "declare_integration_factor")
+        if w is None:
+            return None
+        if isinstance(w, (int, float, np.number)):
+            if not (np.isfinite(w) and w > 0):
+                raise ValueError(f"declare_integration_factor: must be positive, got {w!r}")
+            return None if w == 1 else fem.Constant(self.mesh, _SCALAR(float(w)))
+        w = ufl.as_ufl(w)
+        if w.ufl_shape != () or w.ufl_free_indices:
+            raise ValueError("declare_integration_factor: must be a scalar")
+        return w
+
+    def _check_weighted(self, F):
+        """Every term of the residual must carry the factor, or none balances."""
+        if self._factor is None or not isinstance(F, ufl.Form):
+            return
+        from ufl.corealg.traversal import unique_pre_traversal
+        for integ in F.integrals():
+            if not any(e is self._factor or e == self._factor
+                       for e in unique_pre_traversal(integ.integrand())):
+                raise ValueError(
+                    "declare_residual: a term is integrated without the model's "
+                    "integration factor; use the measures given as arguments (dx, ds, "
+                    "dS), not ufl.dx or a ufl.Measure")
 
     def _build_forms(self):
         fm, msh = self.fmesh, self.mesh
@@ -760,6 +842,15 @@ class FEMModel(Model):
         self._dx_base = ufl.Measure("dx", domain=msh, subdomain_data=fm.cell_tags, metadata=md)
         self._ds_base = ufl.Measure("ds", domain=msh, subdomain_data=fm.facet_tags, metadata=md)
         self._dS_base = ufl.Measure("dS", domain=msh, subdomain_data=fm.facet_tags, metadata=md)
+        x = ufl.SpatialCoordinate(msh)
+        self._factor = self._integration_factor(x)
+        self._factor_degree = 0
+        if self._factor is not None:
+            self._factor_degree = int(
+                ufl.algorithms.estimate_total_polynomial_degree(self._factor))
+            self._dx_base, self._ds_base, self._dS_base = (
+                _WeightedMeasure(m, self._factor)
+                for m in (self._dx_base, self._ds_base, self._dS_base))
         self._dx = _NamedMeasure(self._dx_base, fm.region_tags)
         self._ds = _NamedMeasure(self._ds_base, fm.surface_tags, whole_names=())
         self._dS = _NamedMeasure(self._dS_base, fm.surface_tags, whole_names=())
@@ -778,7 +869,6 @@ class FEMModel(Model):
                 chi.x.array[:] = 0.0
                 chi.x.array[DG0.dofmap.list[cells].reshape(-1)] = 1.0
             self._chi[region] = chi
-        x = ufl.SpatialCoordinate(msh)
         self._x = x
         ctx = {"t": self._tconst["t"], "x": x}
         ctx.update(self._consts)
@@ -818,6 +908,7 @@ class FEMModel(Model):
                      "t": self._tconst["t"], "model": self}
         self._n = n_vec
         F = _bind_hook(self.declare_residual, available, "declare_residual")
+        self._check_weighted(F)
         # interface Neumann terms: Q_i / A_i into the solid over patch i, as
         # ONE integral per bundle with a per-facet flux coefficient (one kernel
         # however many patches; values set by `_set_args`)
@@ -1132,6 +1223,12 @@ class FEMModel(Model):
     # generic interfaces (`add_interface`)
     # ------------------------------------------------------------------ #
     def _iface_weight(self, I):
+        if self._factor is not None:         # the measures have it already
+            if I["depth"] is not None or I["cross_section"] is not None or I["axisymmetric"]:
+                raise ValueError(
+                    f"interface {I['name']!r}: the model declares an integration factor, "
+                    "which counts here too; leave out depth / axisymmetric / cross_section")
+            return None
         if I["depth"] is not None:
             return fem.Constant(self.mesh, _SCALAR(float(I["depth"])))
         if I["cross_section"] is not None:
@@ -3014,7 +3111,8 @@ class FEMModel(Model):
             op=MPI.SUM)
 
     def region_volume(self, name):
-        """Meshed volume of a region (area in 2-D); collective.  A coarse mesh
+        """Meshed volume of a region, with the integration factor (without one: the
+        area in 2-D); collective.  A coarse mesh
         turns round bodies into polygons, so this is less than the exact
         volume: use it for sources and averages that must add up."""
         one = fem.Constant(self.mesh, _SCALAR(1.0))

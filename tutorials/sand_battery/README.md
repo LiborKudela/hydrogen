@@ -92,8 +92,8 @@ started afterwards uses the same mesh.
 **Fins and `slice_only`.** Fins need small cells, so a whole battery with fins gets a large
 mesh. With `slice_only` only the smallest part that repeats (and is mirrored) around the axis
 is solved: 1/8 for 4 rods and 8 pipes, 1/4 for the 6 rods and 8 pipes here. All ports, variables and
-charts still give the whole battery; only the 3-D view shows the slice. Its cut faces are the
-surface `mirror`, which no heat crosses. It is refused if rods and pipes have no common mirror
+charts still give the whole battery. The 3-D view mirrors the slice all around; untick *Whole
+body* to see it alone. Its cut faces are the surface `mirror`, which no heat crosses. It is refused if rods and pipes have no common mirror
 plane. Probe points may lie anywhere; they are read at their mirror image in the slice.
 
 In the window, *Show* chooses the colouring:
@@ -124,6 +124,11 @@ The 3-D view shows the newest state while the model runs.
 * **Time**: drag the time slider, or press play. Press *live* to go back to the
   newest time and follow the run.
 * **Cut**: drag the *cut* slider. Right-click to cut along another axis or at an angle.
+  *Crinkle cut* shows whole cells at the cut, otherwise the cut is a flat face. The mesh
+  and the fields each keep their own choice. A cut along a mirror plane of a slice looks
+  flat either way, as the cells end there.
+* **Perspective**: in the right-click menu, and a box in the large window and in *Show
+  mesh*. Off, parallel edges stay parallel and sizes compare across the picture.
 * **Turn**: drag the picture. Shift+drag moves it. The wheel zooms once the
   object is selected.
 * **Double-click** for a large window with all the controls. Point at the body

@@ -724,6 +724,10 @@ class VariablesWindow(QtWidgets.QDialog):
                      "medium": medium, "params": params}],
                    scope=comp_id, **kwargs)
 
+    def set_derived(self, payloads: list[dict]):
+        """Show derived variables changed elsewhere (by an undo)."""
+        self._derived.set_payloads(payloads, notify=False)
+
     def _publish_derived(self):
         if self._on_derived_changed is not None:
             self._on_derived_changed(self._derived.payloads())

@@ -149,7 +149,11 @@ where the pipes pass the insulation (surface `bore_ends`) their wall is adiabati
   (region `fins`). Near 2 mm cells they make meshes of many hundred thousand points, so use
   them with `slice_only`.
 * `slice_only` solves just the part that repeats around the axis, 1/8 for 4 rods and 8
-  pipes. Ports and variables still give the whole battery.
+  pipes, 1/2 for 2 rods and 3 pipes. It is bounded by planes that mirror pipes and rods alike;
+  without such a plane it is refused. Every pipe in the slice
+  has its own channel and temperatures; its `count` is the number of real pipes it stands
+  for (for 8 pipes and 6 rods: 2, 4 and 2). All variables, inside too, are those of the
+  whole battery, and the 3-D view draws all of it.
 * `probes` adds points whose temperature is recorded as `T_<name>`.
 * `T_ambient` and `h_ext` can be changed during a run; geometry and mesh
   parameters rebuild the model.

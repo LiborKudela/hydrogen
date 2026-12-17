@@ -57,13 +57,17 @@ def result_file(spec):
     # a component that does not say gets a new mesh for any changed parameter
     depends = depends() if depends is not None else component
     version = getattr(built, "MESH_VERSION", 1)
-    text = json.dumps([component["type"], version, depends], sort_keys=True, default=repr)
+    # ("copies": what a stored mesh holds changed once)
+    text = json.dumps([component["type"], version, depends, "copies"], sort_keys=True, default=repr)
     name = hashlib.sha1(text.encode()).hexdigest()[:16] + ".npz"
     return Path(local_results_path("fem_meshes/previews", name))
 
 
 class PrepareJob:
     """One mesh or download: ``status`` is "running", "done", "failed" or "stopped"."""
+
+    #: the program that does it: gets the spec on stdin and the file's name
+    MODULE = "hydrogen.service.prepare_job"
 
     def __init__(self, file, spec):
         self.file, self.spec = file, spec
@@ -95,7 +99,7 @@ class PrepareJob:
 
     def _start(self, on_line, on_end):
         self._proc = subprocess.Popen(
-            [sys.executable, "-u", "-m", "hydrogen.service.prepare_job", str(self.file)],
+            [sys.executable, "-u", "-m", self.MODULE, str(self.file)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True)          # its own group, to be killed as one
 

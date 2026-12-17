@@ -89,6 +89,8 @@ Sections:
 - `residual`: a list of named terms summed into the weak form.  Named terms
   let diagnostics report residual norms per term and let templates mark
   their own terms.
+- `integration_factor` (optional): number or expression of `x` that `dx`, `ds` and
+  `dS` multiply every integral by, e.g. `"2*pi*x[0]"` for an axisymmetric body.
 - `dirichlet`: strong BCs; weak (Nitsche / two-point) BCs are residual terms
   using `model.weak_dirichlet(...)`.
 - `interfaces`: `bundle` (`add_interface_bundle`) or generic `interface`

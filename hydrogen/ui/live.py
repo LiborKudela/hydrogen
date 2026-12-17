@@ -27,7 +27,8 @@ import numpy as np
 
 from .derived import compute_series, is_derived, resolve_regex_names
 from .plots import (
-    PROGRESS_KEY, SPECIAL_KEYS, STEP_KEY, STEPSIZE_KEY, TIME_KEY, WALLTIME_KEY)
+    PROGRESS_KEY, RELATIVE_KEY, REMAINING_KEY, SPECIAL_KEYS, STEP_KEY, STEPSIZE_KEY,
+    TIME_KEY, WALLTIME_KEY)
 from .qt import QtCore, Signal
 
 __all__ = ["LiveController"]
@@ -258,6 +259,8 @@ class LiveController(QtCore.QObject):
         prog = getattr(self._session, "run_progress", None)
         latest[PROGRESS_KEY] = None if prog is None else prog * 100.0
         latest[WALLTIME_KEY] = getattr(self._session, "run_wall_time", None)
+        latest[REMAINING_KEY] = getattr(self._session, "run_time_left", None)
+        latest[RELATIVE_KEY] = getattr(self._session, "run_relative_time", None)
         with self._snap_lock:
             self._snapshot = snap
             self._latest = latest

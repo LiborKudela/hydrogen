@@ -38,7 +38,9 @@ must match).  ``depth`` (2-D planar), ``axisymmetric=True`` (2-D, r = x[0])
 or ``cross_section`` (1-D) scale surface measures so port flows and averages
 are in physical units.  Convention: planar 2-D and 1-D field equations are
 written per unit depth / cross-section; axisymmetric ones include the full
-``2*pi*r`` weight (``... * 2*pi*x[0] * dx``).
+``2*pi*r`` weight (``... * 2*pi*x[0] * dx``).  A model that declares an integration
+factor (`FEMModel.declare_integration_factor`) needs none of this: its measures
+carry the factor everywhere, here too.
 """
 
 from __future__ import annotations

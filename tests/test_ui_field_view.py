@@ -92,6 +92,92 @@ def test_the_field_is_drawn_and_cut_open(app):
     v.dispose()
 
 
+def _drawn(view):
+    """Cells on show, and the points they have on each side of x = 0.45."""
+    _image(view)
+    x = [np.asarray(a.mapper.dataset.points)[:, 0]
+         for a in view.scene.plotter.actors.values()]
+    return np.concatenate(x)
+
+
+@pytest.mark.parametrize("by", [None, "regions", "surfaces", "segments"])
+def test_a_crinkle_cut_shows_whole_cells(app, by):
+    """Cells of the box are 0.25 wide, so the plane x = 0.45 goes through some."""
+    key = "crinkle" if by is None else "crinkle_mesh"
+    v = _view(cut="x", cut_at=-0.1 / 0.998, mesh_only=by is not None,
+              mesh_by=by or "regions", **{key: False})
+    flat = _drawn(v)
+    assert flat.min() == pytest.approx(0.45, abs=1e-6) and flat.max() == 1
+    v._set_crinkle(True)
+    assert v.settings[key] and v._c_crinkle.isChecked()
+    crinkled = _drawn(v)                     # only points of the mesh
+    assert set(np.unique(crinkled)) <= {0.25, 0.5, 0.75, 1.0} and crinkled.min() == 0.25
+    v.set_setting("cut_keep", False)         # only the cells the plane meets
+    assert set(np.unique(_drawn(v))) == {0.25, 0.5}
+    v._set_crinkle(False)
+    assert np.allclose(_drawn(v), 0.45)
+    v.dispose()
+
+
+def test_the_mesh_and_the_fields_keep_their_own_kind_of_cut(app):
+    v = _view(cut="x")
+    assert not v._c_crinkle.isChecked()
+    v._c_crinkle.click()
+    assert v.settings["crinkle"]
+    v._choose("regions", "")
+    v._c_crinkle.click()
+    assert v.settings["crinkle"] and not v.settings["crinkle_mesh"]
+    v.set_setting("cut", "none")
+    assert not v._c_crinkle.isEnabled()
+    v.dispose()
+
+
+def test_a_flat_cut_of_the_mesh_names_what_is_pointed_at(app):
+    v = _view(cut="y", mesh_only=True, crinkle_mesh=False)
+    _image(v)
+    assert v.scene.pick(80, 80)[1] in MESH["regions"]
+    v._choose("surfaces", "")
+    _image(v)
+    assert v.scene.pick(80, 80)[1] == fv.UNTAGGED
+    v._toggle_part(fv.UNTAGGED, False)
+    _image(v)
+    assert (v.scene.pick(80, 80) or ("", "top"))[1] != fv.UNTAGGED
+    v.dispose()
+
+
+@pytest.mark.parametrize("mesh_only", [False, True])
+def test_perspective_keeps_the_size_and_zooms_without_entering(app, mesh_only):
+    v = _view(mesh_only=mesh_only, cut="y")
+    flat, cam = _image(v), v.scene.plotter.camera
+
+    def height():
+        """Of the line through the middle of the body, in the picture."""
+        out = []
+        for z in (0.4, 0.6):
+            v.scene.plotter.renderer.SetWorldPoint(0.5, 0.5, z, 1)
+            v.scene.plotter.renderer.WorldToDisplay()
+            out.append(v.scene.plotter.renderer.GetDisplayPoint()[1])
+        return out[1] - out[0]
+
+    size = height()
+    v._c_perspective.click()
+    assert v.settings["perspective"] and np.abs(_image(v) - flat).max() > 30
+    assert height() == pytest.approx(size, rel=0.01)
+    v.scene.zoom(8)
+    _image(v)
+    assert height() == pytest.approx(8 * size, rel=0.02)
+    assert np.linalg.norm(np.subtract(cam.position, cam.focal_point)) > 3
+    v.scene.zoom(1 / 80)                     # far out: no wide angle
+    _image(v)
+    assert cam.view_angle < 31 and height() == pytest.approx(size / 10, rel=0.02)
+    again = _view(**json.loads(json.dumps(v.to_dict())))
+    assert np.abs(_image(again) - _image(v)).mean() < 1.0
+    v.scene.zoom(10)
+    v.set_setting("perspective", False)
+    assert np.abs(_image(v) - flat).mean() < 1.0
+    v.dispose(), again.dispose()
+
+
 def test_turning_keeps_the_data_and_the_camera_is_saved(app):
     v = _view()
     before = _image(v)
@@ -244,6 +330,27 @@ class _Host:
                   for t in got]
         return {"times": list(self.times), "version": self.version, "got": got,
                 "values": np.stack(values) if got else None}
+
+
+def test_a_slice_is_drawn_as_the_whole_body(app):
+    pytest.importorskip("pyvista")
+    flip = np.diag([-1.0, 1.0, 1.0])
+    assert (MESH["points"][:, 0].min(), MESH["points"][:, 0].max()) == (0.0, 1.0)
+    state = {**_state(), "mesh": {**MESH, "copies": [np.eye(3).tolist(), flip.tolist()]}}
+    v = _view(state)
+    assert v.parts() == 2 and not v._c_whole.isHidden()
+    v.draw((80, 80))
+    assert v.scene._grid.bounds[:2] == (-1.0, 1.0)
+    assert np.all(v.scene._grid.compute_cell_sizes().cell_data["Volume"] > 0)
+    surf = v.scene._body([])[2]
+    x = np.abs(surf.points[:, 0])                  # the same values on both sides
+    assert np.allclose(surf.point_data["value"], 300 - 273.15 + 100 * x, atol=1e-3)
+    v.set_setting("whole", False)
+    v.draw((80, 80))
+    assert v.scene._grid.bounds[:2] == (0.0, 1.0)
+    v.set_setting("mesh_only", True)
+    assert "1/2 of the body is solved" in v._caption()
+    v.dispose()
 
 
 def test_loader_fetches_only_what_is_new(app):

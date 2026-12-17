@@ -211,7 +211,7 @@ class SandBattery(Model):
     def _set_slice(self):
         """``_slice``: (first angle, opening angle) of the part to solve or None,
         ``_parts``: how many such parts make the battery, ``_pipes``: the pipes
-        in it as (position, share that lies in it)."""
+        in it as (position, number of real pipes it stands for)."""
         self._slice, self._parts = None, 1
         self._pipes = [(p, 1.0) for p in self.pipe_positions()]
         self._rods = self.rod_positions()
@@ -237,8 +237,26 @@ class SandBattery(Model):
 
         if self.pipe_ring == 0 or self.rod_ring == 0:
             raise ValueError("SandBattery: slice_only needs pipes and rods away from the axis")
-        self._pipes = [(p, share(p)) for p, _ in self._pipes if share(p)]
+        self._pipes = [(p, self._parts * share(p)) for p, _ in self._pipes if share(p)]
         self._rods = [r for r in self._rods if share(r)]
+
+    def slice_copies(self) -> list:
+        """The matrices that put the solved slice in all its places: it and its
+        mirror image, turned around the axis.  Empty if all is solved."""
+        if not self._slice:
+            return []
+        start, opening = self._slice
+        out = []
+        for j in range(self._parts):
+            # slice j touches slice j-1 in a mirror plane, so every other is mirrored
+            turn = start + j * opening if j % 2 == 0 else start + (j + 1) * opening
+            c, s = math.cos(turn - start), math.sin(turn - start)
+            if j % 2 == 0:
+                out.append([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            else:
+                c, s = math.cos(turn + start), math.sin(turn + start)
+                out.append([[c, s, 0.0], [s, -c, 0.0], [0.0, 0.0, 1.0]])
+        return out
 
     def probe_position(self, probe) -> tuple[float, float, float]:
         """Where ``probe`` is read: with ``slice_only`` at its mirror image in the
@@ -368,8 +386,9 @@ class SandBattery(Model):
             self._add_variable(f"T_{p.name}", T0, "K",
                                f"Solid temperature at the point {p.name!r}.")
 
-        # of the pipes in the solved part, each with the share that lies in it:
-        # inside, all flows are those of that part
+        # One channel per pipe of the solved part: they lie differently to the
+        # rods, so each has its own temperatures.  `count` is the number of real
+        # pipes that are the mirror images of this one, itself included.
         n = len(self._pipes)
         self.add_component("split", Splitter(self.medium, K=n))
         for k in range(n):
@@ -425,14 +444,8 @@ class SandBattery(Model):
         for c in ("p", "h"):
             self.add_connection(self[f"{c}_in"], split[f"{c}_in"])
         self.add_connection(self["p_out"], merge[f"p_{n}"])
-        flows = [(self["m_dot_in"], split["m_dot_in"]),
-                 (self["m_dot_out"], merge[f"m_dot_{n}"])]
-        whole = []
-        for outside, inside in flows:
-            if self._parts == 1:
-                self.add_connection(outside, inside)
-            else:
-                whole.append(outside.symbol - self._parts * inside.symbol)
+        self.add_connection(self["m_dot_in"], split["m_dot_in"])
+        self.add_connection(self["m_dot_out"], merge[f"m_dot_{n}"])
         self.add_connection(self["h_out"], merge[f"h_set_{n}"])
         for k in range(n):
             pipe = self[f"pipe_{k}"]
@@ -448,10 +461,10 @@ class SandBattery(Model):
 
         into_solid = sum(solid[f"bore_{k}_Q_{i}"].symbol
                          for k in range(n) for i in range(self.n_segments))
-        return whole + [
+        return [
             # the gas leaves with the mixed enthalpy of the pipes
             self["h_out"].symbol - merge["h"].symbol,
             self["T_out"].symbol - self.medium.T_ph(self["p_out"].symbol,
                                                     self["h_out"].symbol),
-            self["Q_gas"].symbol + self._parts * into_solid,
+            self["Q_gas"].symbol + into_solid,
         ]

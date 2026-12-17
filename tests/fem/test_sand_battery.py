@@ -263,9 +263,15 @@ def test_fins_spread_the_heat_and_a_slice_gives_the_whole(_cache):
             + 2 * ((circle(0.03) - circle(0.02)) * 0.4 + 4 * 0.02 * 0.005 * 0.4))
     assert solid.region_volume("fins") == pytest.approx(fins, rel=0.08)   # (hexagonal pipes)
     assert part["battery"]._parts == 4 and "mirror" in cut.fmesh.surfaces
+    assert len(cut.view_copies()) == 4 and not solid.view_copies()
     for region in ("sand", "insulation", "heater", "fins"):
-        assert 4 * cut.region_volume(region) == pytest.approx(
+        assert cut.region_volume(region) == pytest.approx(
             solid.region_volume(region), rel=0.08)
+    # one channel for each pipe of the slice, counting as its mirror images
+    assert [part["battery"][f"pipe_{k}"]["count"].value
+            for k in range(len(part["battery"]._pipes))] == [4.0]
+    assert sum(part.series(f"battery.solid.bore_0_Q_{i}")[-1] for i in range(3)) == \
+        pytest.approx(-part.series("battery.Q_gas")[-1], rel=1e-6)
     for m in (whole, part):
         put_in, stored = _balance(m)
         assert stored == pytest.approx(put_in, rel=0.01)
@@ -282,15 +288,63 @@ def test_fins_spread_the_heat_and_a_slice_gives_the_whole(_cache):
     assert hottest[2] > hottest[0] + 5.0
 
 
-@pytest.mark.parametrize("n_pipes, n_rods, rod_angle, parts, shares", [
-    (8, 4, None, 8, [0.5, 0.5]), (8, 4, 22.5, 8, [1.0]), (6, 6, None, 12, [0.5]),
-    (3, 2, 0.0, 2, [0.5, 1.0]), (1, 1, None, 2, [0.5])])
-def test_the_slice_holds_its_share_of_the_pipes(n_pipes, n_rods, rod_angle, parts, shares):
+@pytest.mark.parametrize("n_pipes, n_rods, rod_angle, parts, counts", [
+    (8, 4, None, 8, [4, 4]), (8, 4, 22.5, 8, [8]), (6, 6, None, 12, [6]),
+    (8, 6, None, 4, [2, 2, 4]), (3, 2, 0.0, 2, [1, 2]), (1, 1, None, 2, [1])])
+def test_a_pipe_of_the_slice_stands_for_its_mirror_images(n_pipes, n_rods, rod_angle, parts,
+                                                          counts):
     b = SandBattery(hd.CoolPropMedium("air", disable_warnings=True), **{
         **SMALL, "n_pipes": n_pipes, "n_rods": n_rods, "rod_angle": rod_angle,
         "pipe_ring": 0.7, "rod_ring": 0.3, "slice_only": True})
-    assert b._parts == parts and sorted(s for _, s in b._pipes) == shares
-    assert sum(shares) * parts == n_pipes
+    assert b._parts == parts and sorted(c for _, c in b._pipes) == counts
+    assert sum(counts) == n_pipes
+
+
+def _bodies(positions, fins):
+    """Centres and fin tips, the first fin pointing away from the axis."""
+    out = []
+    for x, y in positions:
+        a = math.atan2(y, x)
+        out += [(x, y)] + [(x + 0.01 * math.cos(a + 2 * math.pi * k / fins),
+                            y + 0.01 * math.sin(a + 2 * math.pi * k / fins))
+                           for k in range(fins)]
+    return np.array(out)
+
+
+def _same(a, b):
+    d = np.hypot(*(a[:, None] - b[None]).transpose(2, 0, 1))
+    return d.min(axis=0).max() < 1e-9 and d.min(axis=1).max() < 1e-9
+
+
+@pytest.mark.parametrize("rod_angle", [None, 0.0, 22.5, 17.0])
+def test_every_slice_unfolds_into_the_whole_battery(rod_angle):
+    """Also 3 pipes with 2 rods, which share one plane only.  What is refused has
+    no mirror plane at all."""
+    medium, refused = hd.CoolPropMedium("air", disable_warnings=True), 0
+    for n_pipes in range(1, 10):
+        for n_rods in range(1, 7):
+            params = dict(n_pipes=n_pipes, n_rods=n_rods, rod_angle=rod_angle, d_sand=2.0,
+                          d_pipe=0.01, d_rod=0.01, pipe_ring=0.8, rod_ring=0.3)
+            whole = SandBattery(medium, **params)
+            pipes, rods = (_bodies(whole.pipe_positions(), 3),
+                           _bodies(whole.rod_positions(), 4))
+            planes = 0
+            for j in range(n_pipes):
+                c, s = (f(2 * math.pi * j / n_pipes) for f in (math.cos, math.sin))
+                planes += all(_same(q @ np.array([[c, s], [s, -c]]), q) for q in (pipes, rods))
+            try:
+                part = SandBattery(medium, slice_only=True, **params)
+            except ValueError as exc:
+                assert "common plane" in str(exc) and not planes
+                refused += 1
+                continue
+            copies = np.array(part.slice_copies())[:, :2, :2]
+            assert len(copies) == part._parts == 2 * planes      # the smallest slice
+            for mine, all_ in ((_bodies([p for p, _ in part._pipes], 3), pipes),
+                               (_bodies(part._rods, 4), rods)):
+                assert _same(np.vstack([mine @ m.T for m in copies]), all_)
+            assert sum(count for _, count in part._pipes) == n_pipes
+    assert (refused > 0) == (rod_angle in (22.5, 17.0))
 
 
 def test_probes_are_mirrored_into_the_slice():

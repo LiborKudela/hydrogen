@@ -81,7 +81,12 @@ def _fmesh_arrays(fmesh, block) -> dict | None:
         out.update(regions=names, dofs=dofs, **more)
         for patch, area in zip(more["patches"], _patch_areas(out)):
             patch["area"] = float(area)
+        out["copies"] = _copies(block)
     return out
+
+
+def _copies(block) -> list:
+    return [np.asarray(m, float).tolist() for m in block.view_copies()]
 
 
 def _dof_counts(fmesh, block):
@@ -206,7 +211,7 @@ class FieldRecorder:
                 self.meshes[mesh_id] = (_fmesh_arrays(block.fmesh, block) if not mesh_id
                                         else mesh_arrays(u.function_space.mesh))
                 if root and mesh_id:
-                    self.meshes[mesh_id]["regions"] = [mesh_id]
+                    self.meshes[mesh_id].update(regions=[mesh_id], copies=_copies(block))
             self._readers[name] = self._node_reader(u)
             self.fields[name] = {"unit": getattr(spec, "unit", None), "mesh": mesh_id,
                                  "components": self._readers[name][2]}

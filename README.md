@@ -300,6 +300,14 @@ class Battery(FEMModel):
   and `weak_dirichlet` (two-point for FV, Nitsche for CG).  `PointProbe(f.u, x,
   component=0)` probes vector fields.  The build (mesh, spaces, forms) runs at
   `instantiate`, after the model tree exists.
+* **Integration factor**: `declare_integration_factor(x)` returns what every
+  integral is multiplied by, e.g. `2 * ufl.pi * x[0]` for an axisymmetric body
+  meshed in (r, z), the depth of a plane one, the number of copies of a solved
+  slice. `dx`, `ds` and `dS` contain it, so write the equations without it;
+  sources, outputs, `region_volume`, patch areas and port flows are then those of
+  the real body. Plain `ufl.dx` does not contain it and is refused in the residual.
+  Extra terms of vector equations (hoop strain `u_r / r`) stay yours to write, and
+  a slice without mirror planes needs periodic boundaries, which do not exist yet.
 * **Interfaces**: `add_interface_bundle` (thermal T/Q per patch) or the general
   `add_interface(name, surface, channels={...}, partition=..., port="auto")`:
   each port channel is an output (`Average(field)` -- facet-area weighted,
@@ -310,6 +318,7 @@ class Battery(FEMModel):
   kind of the connected port; `depth=` / `axisymmetric=True` / `cross_section=`
   make flows physical for 2-D / axisymmetric / 1-D models (planar and 1-D field
   equations per unit depth / cross-section, axisymmetric ones with `2*pi*r`).
+  None of these is needed with an integration factor, below.
   Every patch quantity is one sparse operator per interface (a facet submesh
   coefficient), so build and per-iteration cost do not grow with Python loops
   over patches.  Two FEM blocks connect through their interfaces (meshes need
@@ -383,6 +392,8 @@ the running model, with a cut plane and a time slider; *Show mesh…* in the
 component's right-click menu shows the mesh before a run. The same data is
 available from a client: `fem_blocks`, `fem_mesh`, `fem_snapshots`, `fem_field` and
 `fem_history` on a loaded system, also during a run. Worked guide: `tutorials/sand_battery/`.
+*Edit → Undo / Redo* (Ctrl+Z, Ctrl+Y) covers every edit of the project since it was
+opened; how one looks at it (zoom, camera, time shown) is not an edit.
 
 See `tutorials/fem_sand_battery.py` (sand battery + air pipe + PID heater) and
 `tests/fem/` (analytic, energy-conservation, MPI and restart checks).

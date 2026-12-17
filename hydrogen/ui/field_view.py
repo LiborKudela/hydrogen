@@ -6,8 +6,8 @@ shows the picture, a time slider and the position of the cut; everything else is
 in its right-click menu, and as ordinary controls in the pop-out window.
 
 Data comes from the host through a :class:`_Loader`, which keeps a
-copy of the stored times, so that moving through them never waits for the solver.  Cutting and drawing happen here: PyVista renders off-screen
-into an image.  PyVista is imported when the first picture is drawn; without it
+copy of the stored times, so that moving through them never waits for the
+solver.  Cutting and drawing happen here: PyVista renders off-screen into an image.  PyVista is imported when the first picture is drawn; without it
 the view says so and the rest of the UI is unaffected.
 """
 
@@ -49,6 +49,8 @@ MESH_BY = {"regions": ("Mesh, by region", "hidden"),
 COLOR_MAPS = ["plasma", "viridis", "inferno", "coolwarm", "turbo", "gray"]
 CUTS = [("none", "No cut"), ("x", "Across x"), ("y", "Across y"),
         ("z", "Across z (height)"), ("angle", "Vertical, at an angle")]
+#: widest half angle of the perspective camera: wider would distort the body
+_LENS = math.tan(math.radians(15))
 _VTK_CELL = {"triangle": 5, "quadrilateral": 9, "tetrahedron": 10,
              "hexahedron": 12, "prism": 13, "pyramid": 14, "interval": 3}
 
@@ -56,10 +58,14 @@ DEFAULTS = {
     "title": "3-D view", "block": "", "field": "", "mesh_only": False,
     "mesh_by": "regions",        # one of MESH_BY
     "hidden_surfaces": [], "hidden_bundles": [],
+    "whole": True,               # a slice of a symmetric body: draw all of it
     "hidden": [], "edges": False, "cmap": "plasma", "celsius": True,
     "range": None,               # None: from the data shown; else [low, high]
     "cut": "y", "cut_at": 0.0,   # -1..1 across the body
     "cut_angle": 45.0, "cut_keep": True, "flip": False, "camera": None,
+    # whole cells at the cut instead of a flat face: of a field, and of the mesh
+    "crinkle": False, "crinkle_mesh": True,
+    "perspective": False,
 }
 
 
@@ -277,10 +283,10 @@ class _Scene:
         self.pv = pv
         self.plotter = pv.Plotter(off_screen=True, window_size=(200, 200))
         self.plotter.enable_parallel_projection()
-        self._mesh = None
+        self._mesh, self._copies = None, None
         self._grid = None
-        self._centres = None
         self._bodies: dict = {}
+        self._crinkled = (None, None)        # (what for, surface of whole cells)
         self._has_camera = False
         self._version = None
         self._painted = False
@@ -289,27 +295,41 @@ class _Scene:
     def close(self):
         self.plotter.close()
 
-    def set_mesh(self, mesh):
-        if mesh is self._mesh:
+    def set_mesh(self, mesh, whole=False):
+        copies = (mesh.get("copies") or None) if whole else None
+        if mesh is self._mesh and copies == self._copies:
             return
-        self._mesh = mesh
+        if self._mesh is not None and copies != self._copies:
+            self._has_camera = False         # another body to look at
+        self._mesh, self._copies = mesh, copies
+        points = np.asarray(mesh["points"], dtype=float)
         cells = np.asarray(mesh["cells"], dtype=np.int64)
+        region, node = np.asarray(mesh["region"]), np.arange(len(points))
+        if copies:
+            turned = cells.copy()            # a mirrored tetrahedron, right side out
+            if mesh["cell_type"] == "tetrahedron":
+                turned[:, [0, 1]] = turned[:, [1, 0]]
+            cells = np.vstack([k * len(points) + (turned if np.linalg.det(m) < 0 else cells)
+                               for k, m in enumerate(copies)])
+            points = np.vstack([points @ np.transpose(m) for m in copies])
+            region, node = np.tile(region, len(copies)), np.tile(node, len(copies))
+        self._region = region
+        self._points, self._cells = points, cells
         n = cells.shape[1]
         conn = np.hstack([np.full((len(cells), 1), n, np.int64), cells]).ravel()
         kind = np.full(len(cells), _VTK_CELL[mesh["cell_type"]], np.uint8)
         self._grid = self.pv.UnstructuredGrid(
-            conn, kind, np.asarray(mesh["points"], dtype=float))
-        self._grid.cell_data["region"] = np.asarray(mesh["region"])
+            conn, kind, points)
+        self._grid.cell_data["region"] = region
         # which mesh point each point is; stays right through every extraction
-        self._grid.point_data["node"] = np.arange(self._grid.n_points)
+        self._grid.point_data["node"] = node
         facets = mesh.get("facets")
         self._tagged = None
         if facets is not None and len(facets):
             keys = self._face_keys(np.asarray(facets, dtype=np.int64))
             order = np.argsort(keys)
             self._tagged = keys[order], order
-        self._centres = self._grid.points[cells].mean(axis=1)
-        self._bodies = {}
+        self._bodies, self._crinkled = {}, (None, None)
 
     def _face_keys(self, nodes):
         """One number per face (rows of mesh points), whatever their order.
@@ -343,12 +363,31 @@ class _Scene:
         if hidden not in self._bodies:
             names = self._mesh["regions"]
             off = [i for i, r in enumerate(names) if r in hidden]
-            keep = np.flatnonzero(~np.isin(self._mesh["region"], off))
+            keep = np.flatnonzero(~np.isin(self._region, off))
             grid = self._grid.extract_cells(keep)
             surf = grid.extract_surface(algorithm="dataset_surface") if len(keep) else None
             point_of = np.asarray(grid.point_data["node"])
             self._bodies = {hidden: (grid, point_of, surf, keep)}
         return self._bodies[hidden]
+
+    def _crinkle(self, hidden, plane, keep_body):
+        """Surface of the whole cells at and behind the cut, or without
+        ``keep_body`` of those at it; None if there are none.  Kept, as only the
+        values change with time."""
+        key = (frozenset(hidden), *plane[0], *plane[1], keep_body)
+        if self._crinkled[0] != key:
+            grid, _, _, keep = self._body(hidden)
+            side = (self._points - plane[1]) @ plane[0]
+            # cells that only touch the plane from the other side stay out
+            near = 1e-6 * np.ptp(side)
+            side = side[self._cells[keep]]
+            on = side.max(axis=1) > near
+            if not keep_body:
+                on &= side.min(axis=1) <= near
+            on = np.flatnonzero(on)
+            self._crinkled = key, (grid.extract_cells(on).extract_surface(
+                algorithm="dataset_surface") if len(on) else None)
+        return self._crinkled[1]
 
     def _labels(self, surf, s):
         """Per face of ``surf``: which label colours it, which name pointing at
@@ -393,6 +432,7 @@ class _Scene:
             self._compose(s, values, colors)
         if not self._has_camera:
             self.set_camera(s["camera"])
+        self._lens(s["perspective"])
         self.plotter.renderer.ResetCameraClippingRange(self._grid.bounds)
         self.plotter.window_size = size
         return self.plotter.screenshot(None, return_img=True)
@@ -411,26 +451,12 @@ class _Scene:
         if surf is None:
             pass
         elif values is None:
-            # the mesh itself: whole cells, also at the cut
-            if plane is not None:
-                side = (self._centres[keep] - plane[1]) @ plane[0]
-                surf = grid.extract_cells(np.flatnonzero(side >= 0))
-                surf = surf.extract_surface(algorithm="dataset_surface") \
-                    if surf.n_cells else None
-            if surf is not None:
-                label, what, off = self._labels(surf, s)
-                surf.cell_data["label"], surf.cell_data["what"] = label, what
-                for i, (name, color) in enumerate(mesh_labels(self._mesh, s["mesh_by"])):
-                    rest = name in (UNTAGGED, UNCOUPLED)
-                    part = surf.extract_cells(
-                        np.flatnonzero((label == (-1 if rest else i)) & ~off))
-                    if part.n_cells:
-                        # small cells are mostly edges: these keep the colour too
-                        edge = (QtGui.QColor(color).darker(140).name()
-                                if s["mesh_by"] != "regions" else colors["edge"])
-                        pl.add_mesh(part, color=color,
-                                    show_edges=True, edge_color=edge,
-                                    line_width=1, **light)
+            for part, color in self._mesh_parts(s, grid, surf, plane):
+                # small cells are mostly edges: these keep the colour too
+                edge = (QtGui.QColor(color).darker(140).name()
+                        if s["mesh_by"] != "regions" else colors["edge"])
+                pl.add_mesh(part, color=color, show_edges=True, edge_color=edge,
+                            line_width=1, **light)
         else:
             shown = values[point_of]
             lo, hi = s["range"] or (float(shown.min()), float(shown.max()))
@@ -442,6 +468,11 @@ class _Scene:
             if plane is None:
                 surf.point_data["value"] = values[surf.point_data["node"]]
                 pl.add_mesh(surf, **paint)
+            elif s["crinkle"]:
+                surf = self._crinkle(s["hidden"], plane, s["cut_keep"])
+                if surf is not None:
+                    surf.point_data["value"] = values[surf.point_data["node"]]
+                    pl.add_mesh(surf, **paint)
             else:
                 grid.point_data["value"] = shown
                 face = grid.slice(normal=plane[0], origin=plane[1])
@@ -453,7 +484,62 @@ class _Scene:
                     if half.n_cells:
                         pl.add_mesh(half, **paint)
 
+    def _mesh_parts(self, s, grid, surf, plane):
+        """``[(faces, colour), ...]`` of the mesh itself."""
+        pieces = []                          # faces, and `_labels` of them
+        if plane is None or s["crinkle_mesh"]:
+            if plane is not None:
+                surf = self._crinkle(s["hidden"], plane, s["cut_keep"])
+            if surf is not None:
+                pieces.append((surf, self._labels(surf, s)))
+        else:
+            if s["cut_keep"]:
+                # labelled before the cut, which makes new points
+                label, what, off = self._labels(surf, s)
+                surf.cell_data["label"], surf.cell_data["what"] = label, what
+                surf.cell_data["off"] = off.astype(np.uint8)
+                half = surf.clip(normal=plane[0], origin=plane[1], invert=False)
+                if half.n_cells:
+                    pieces.append((half, [np.asarray(half.cell_data[k])
+                                          for k in ("label", "what", "off")]))
+            # one polygon per cell cut, so that the edges are those of the cells
+            face = grid.slice(normal=plane[0], origin=plane[1], generate_triangles=False)
+            if face.n_cells and s["mesh_by"] == "regions":
+                pieces.append((face, self._labels(face, s)))
+            elif face.n_cells:               # no surface of the mesh
+                rest = UNTAGGED if s["mesh_by"] == "surfaces" else UNCOUPLED
+                none = np.full(face.n_cells, -1)
+                hidden = rest in s[MESH_BY[s["mesh_by"]][1]]
+                pieces.append((face, (none, none, np.full(face.n_cells, hidden))))
+        out = []
+        for faces, (label, what, off) in pieces:
+            faces.cell_data["what"] = what   # for `pick`
+            for i, (name, color) in enumerate(mesh_labels(self._mesh, s["mesh_by"])):
+                rest = name in (UNTAGGED, UNCOUPLED)
+                part = faces.extract_cells(
+                    np.flatnonzero((label == (-1 if rest else i)) & (off == 0)))
+                if part.n_cells:
+                    out.append((part, color))
+        return out
+
     # -- camera ----------------------------------------------------------- #
+    def _lens(self, perspective):
+        """Perspective or parallel projection, with the same size of the body's
+        middle: zooming narrows the view, so the camera never enters the body."""
+        cam = self.plotter.camera
+        cam.parallel_projection = not perspective
+        if not perspective:
+            return
+        b = np.asarray(self._grid.bounds).reshape(3, 2)
+        centre = np.array(cam.focal_point)
+        d = np.subtract(cam.position, centre)
+        now = np.linalg.norm(d)
+        # as far away as `set_camera` puts it, and farther to see more
+        far = max(2 * np.linalg.norm(b[:, 1] - b[:, 0]), cam.parallel_scale / _LENS)
+        if abs(far - now) > 1e-9 * far:
+            cam.position = tuple(centre + d * far / now)
+        cam.view_angle = 2 * math.degrees(math.atan(cam.parallel_scale / far))
+
     def set_camera(self, saved=None):
         cam = self.plotter.camera
         self._has_camera = True
@@ -1019,6 +1105,10 @@ class FieldView(QtWidgets.QWidget):
         has = {"surfaces": self.surfaces, "segments": self.bundles}.get(by)
         return by if has is not None and has() else "regions"
 
+    def parts(self):
+        """How many parts like the mesh make the whole body."""
+        return len((self._state.get("mesh") or {}).get("copies") or [0])
+
     def shows_mesh(self):
         return self.settings["mesh_only"] or self._state.get("values") is None
 
@@ -1076,6 +1166,8 @@ class FieldView(QtWidgets.QWidget):
         if mesh is None:
             return ""
         size = f"{len(mesh['cells'])} cells, {len(mesh['points'])} points"
+        if self.parts() > 1:
+            size += f" (1/{self.parts()} of the body is solved)"
         values = self._values()
         if values is None:
             if self._mesh_by() == "segments":
@@ -1093,7 +1185,7 @@ class FieldView(QtWidgets.QWidget):
         if self.scene is None:
             self.scene = _Scene()
         c = theme.current()
-        self.scene.set_mesh(self._state["mesh"])
+        self.scene.set_mesh(self._state["mesh"], self.settings["whole"])
         return self.scene.draw({**self.settings, "mesh_by": self._mesh_by()}, self._values(),
                                {"bg": c.plot_bg, "edge": c.muted}, size,
                                self._version)
@@ -1251,6 +1343,8 @@ class FieldView(QtWidgets.QWidget):
              lambda: self.set_setting("cut_keep", not s["cut_keep"]))
         tick(cut, "Show the other half", s["flip"],
              lambda: self.set_setting("flip", not s["flip"]))
+        tick(cut, "Crinkle cut (whole cells)", s[self._crinkle_key()],
+             lambda: self._set_crinkle(not s[self._crinkle_key()]))
         colors = menu.addMenu("Colours")
         for name in COLOR_MAPS:
             tick(colors, name, s["cmap"] == name, lambda n=name: self.set_setting("cmap", n))
@@ -1259,9 +1353,20 @@ class FieldView(QtWidgets.QWidget):
              lambda: self.set_setting("range", None))
         tick(colors, "Fixed range…", s["range"] is not None, self._ask_range)
         tick(menu, "Mesh edges", s["edges"], lambda: self.set_setting("edges", not s["edges"]))
+        tick(menu, "Perspective", s["perspective"],
+             lambda: self.set_setting("perspective", not s["perspective"]))
+        if self.parts() > 1:
+            tick(menu, "Whole body", s["whole"], lambda: self.set_setting("whole", not s["whole"]))
         if self._state.get("unit") == "K":
             tick(menu, "Degrees Celsius", s["celsius"], self._toggle_celsius)
         menu.addAction("Reset view").triggered.connect(lambda *_: self.reset_camera())
+
+    def _crinkle_key(self):
+        """The mesh and the fields each keep how they are cut."""
+        return "crinkle_mesh" if self._mesh_chosen() else "crinkle"
+
+    def _set_crinkle(self, on):
+        self.set_setting(self._crinkle_key(), bool(on))
 
     def _toggle_celsius(self):
         on = not self.settings["celsius"]
@@ -1318,6 +1423,10 @@ class FieldView(QtWidgets.QWidget):
 
         self._c_keep = box("Body behind the cut", "cut_keep")
         self._c_flip = box("Other half", "flip")
+        self._c_crinkle = QtWidgets.QCheckBox("Crinkle cut")
+        self._c_crinkle.setToolTip("Show whole cells at the cut instead of a flat face")
+        self._c_crinkle.clicked.connect(self._set_crinkle)
+        form.addRow("", self._c_crinkle)
         self._c_cmap = QtWidgets.QComboBox()
         self._c_cmap.addItems(COLOR_MAPS)
         self._c_cmap.activated.connect(
@@ -1329,6 +1438,11 @@ class FieldView(QtWidgets.QWidget):
             else self.set_setting("range", None))
         form.addRow("", self._c_fixed)
         self._c_edges = box("Mesh edges", "edges")
+        self._c_perspective = box("Perspective", "perspective")
+        self._c_perspective.setToolTip("Draw what is farther away smaller")
+        self._c_whole = box("Whole body", "whole")
+        self._c_whole.setToolTip("Only a slice of this body is solved. Show it mirrored "
+                                 "all around, or alone.")
         self._c_celsius = QtWidgets.QCheckBox("Degrees Celsius")
         self._c_celsius.clicked.connect(lambda _on: self._toggle_celsius())
         form.addRow("", self._c_celsius)
@@ -1387,9 +1501,15 @@ class FieldView(QtWidgets.QWidget):
         self._c_angle.setEnabled(s["cut"] == "angle")
         self._c_keep.setChecked(s["cut_keep"])
         self._c_flip.setChecked(s["flip"])
+        self._c_crinkle.setChecked(s[self._crinkle_key()])
+        for w in (self._c_keep, self._c_flip, self._c_crinkle):
+            w.setEnabled(s["cut"] != "none")
+        self._c_perspective.setChecked(s["perspective"])
         self._c_cmap.setCurrentText(s["cmap"])
         self._c_fixed.setChecked(s["range"] is not None)
         self._c_edges.setChecked(s["edges"])
+        self._c_whole.setChecked(s["whole"])
+        self._c_whole.setVisible(self.parts() > 1)
         self._c_celsius.setChecked(s["celsius"])
         self._c_celsius.setEnabled(self._state.get("unit") == "K")
         self._sync_boxes(self._region_boxes, self._c_regions, self.regions(),

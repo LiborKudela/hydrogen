@@ -30,6 +30,8 @@ announce changes via a ``changed`` signal; live values arrive via
 
 from __future__ import annotations
 
+import copy
+import itertools
 import json
 import math
 
@@ -40,7 +42,7 @@ from .qt import QtCharts, QtCore, QtGui, QtWidgets, Signal, exec_
 
 __all__ = [
     "VARIABLE_MIME", "TIME_KEY", "STEP_KEY", "PROGRESS_KEY", "STEPSIZE_KEY",
-    "WALLTIME_KEY", "SPECIAL_KEYS", "encode_variables", "decode_variables",
+    "WALLTIME_KEY", "REMAINING_KEY", "RELATIVE_KEY", "SPECIAL_KEYS", "encode_variables", "decode_variables",
     "PlotItem", "VariableTable", "TimeseriesChart", "BarChart", "PieChart",
     "make_content", "content_from_dict",
 ]
@@ -50,7 +52,7 @@ __all__ = [
 VARIABLE_MIME = "application/x-hydrogen-variable"
 
 #: Reserved ``full`` names for a table's *run-status* rows (simulation time,
-#: solver step index, run progress).  These are not recorded variables, so they
+#: solver step index, run progress...).  These are not recorded variables, so they
 #: are excluded from :meth:`VariableTable.variable_names` (the live pump never
 #: registers them as stream series) and are resolved by the live source's
 #: ``latest`` to the current run status.  Tables only -- a chart already has
@@ -61,9 +63,24 @@ PROGRESS_KEY = "__sim_progress__"
 STEPSIZE_KEY = "__sim_dt__"
 WALLTIME_KEY = "__run_wall__"
 
+REMAINING_KEY = "__run_remaining__"
+RELATIVE_KEY = "__run_relative__"
+
+#: The rows a table offers by default: key, menu text, name, unit, description.
+DEFAULT_ROWS = [
+    (TIME_KEY, "Simulation time", "time", "s", "simulation time"),
+    (STEP_KEY, "Step", "step", "", "solver step index"),
+    (STEPSIZE_KEY, "Step size", "step size", "s", "last time step size (dt)"),
+    (WALLTIME_KEY, "Wall time", "wall time", "s", "run wall-clock time"),
+    (PROGRESS_KEY, "Progress", "progress", "%", "run progress"),
+    (REMAINING_KEY, "Estimated time to finish", "time to finish", "s",
+     "estimated wall-clock time left, from the average speed so far"),
+    (RELATIVE_KEY, "Relative simulation time", "relative time", "×",
+     "simulated time per wall-clock time, over the whole run"),
+]
+
 #: All reserved run-status keys (never watched as stream series / dragged out).
-SPECIAL_KEYS = frozenset(
-    {TIME_KEY, STEP_KEY, PROGRESS_KEY, STEPSIZE_KEY, WALLTIME_KEY})
+SPECIAL_KEYS = frozenset(row[0] for row in DEFAULT_ROWS)
 
 #: Pen dash styles offered in the trace editor (label -> Qt.PenStyle name).
 _DASH_STYLES = ["solid", "dash", "dot", "dashdot", "dashdotdot"]
@@ -317,37 +334,17 @@ class VariableTable(QtWidgets.QWidget):
             self.changed.emit()
         return changed
 
-    def _add_special_row(self, full, label, unit, description):
-        if any(r["full"] == full for r in self._rows):
+    def add_default_row(self, key: str):
+        """Add one of :data:`DEFAULT_ROWS` (once)."""
+        if any(r["full"] == key for r in self._rows):
             return
+        label, unit, description = next(row[2:] for row in DEFAULT_ROWS if row[0] == key)
         self._rows.append({
-            "full": full, "label": label, "unit": unit,
+            "full": key, "label": label, "unit": unit,
             "description": description, "value": None,
         })
         self._rebuild()
         self.changed.emit()
-
-    def add_time_row(self):
-        """Add a row that shows the live simulation time (once)."""
-        self._add_special_row(TIME_KEY, "time", "s", "simulation time")
-
-    def add_step_row(self):
-        """Add a row that shows the live solver step index (once)."""
-        self._add_special_row(STEP_KEY, "step", "", "solver step index")
-
-    def add_progress_row(self):
-        """Add a row that shows the live run progress (once)."""
-        self._add_special_row(PROGRESS_KEY, "progress", "%", "run progress")
-
-    def add_step_size_row(self):
-        """Add a row that shows the live solver step size dt (once)."""
-        self._add_special_row(STEPSIZE_KEY, "step size", "s",
-                              "last time step size (dt)")
-
-    def add_wall_time_row(self):
-        """Add a row that shows the run's wall-clock time (once)."""
-        self._add_special_row(WALLTIME_KEY, "wall time", "s",
-                              "run wall-clock time")
 
     def set_render_hook(self, fn):
         """Register a callback invoked whenever the visible content changes, so
@@ -470,10 +467,12 @@ class VariableTable(QtWidgets.QWidget):
     def _on_item_changed(self, item):
         """The unit cell of a time: a unit typed there is kept to, an empty
         cell is automatic again, and anything else is a label of your own."""
-        if item.column() != 2 or not 0 <= item.row() < len(self._rows):
+        if not 0 <= item.row() < len(self._rows):
             return
         row, text = self._rows[item.row()], item.text().strip()
-        if self._is_time(row):
+        if item.column() != 2 or not self._is_time(row):
+            self.changed.emit()              # (read from the cells when saved)
+        else:
             if text in timeunits.UNITS:
                 self._set_time_unit(row, text)
             elif text in ("", timeunits.AUTO):
@@ -481,6 +480,7 @@ class VariableTable(QtWidgets.QWidget):
             else:
                 row["unit"] = text
                 self.refresh_live()
+                self.changed.emit()
 
     # --- editing ----------------------------------------------------------- #
     def _rebuild(self):
@@ -528,6 +528,7 @@ class VariableTable(QtWidgets.QWidget):
             self._rows[i - 1], self._rows[i] = self._rows[i], self._rows[i - 1]
             self._rebuild()
             self._table.selectRow(i - 1)
+            self.changed.emit()
 
     def _move_down(self):
         i = self._selected_row()
@@ -535,6 +536,7 @@ class VariableTable(QtWidgets.QWidget):
             self._rows[i + 1], self._rows[i] = self._rows[i], self._rows[i + 1]
             self._rebuild()
             self._table.selectRow(i + 1)
+            self.changed.emit()
 
     def _remove_selected(self):
         i = self._selected_row()
@@ -553,6 +555,7 @@ class VariableTable(QtWidgets.QWidget):
             vh.moveSection(vh.visualIndex(logical), logical)
         vh.blockSignals(False)
         self._rebuild()
+        self.changed.emit()
 
     def _commit_edits(self):
         """Pull any in-place edits (label / unit / description) back into the
@@ -569,6 +572,12 @@ class VariableTable(QtWidgets.QWidget):
         self._commit_edits()
         return {"title": self._title, "rows": self._rows}
 
+    def apply_dict(self, d: dict):
+        """Become what ``d`` (of :meth:`to_dict`) describes."""
+        self._title = d["title"]
+        self._rows = copy.deepcopy(d["rows"])
+        self._rebuild()
+
     @classmethod
     def from_dict(cls, d: dict) -> "VariableTable":
         w = cls()
@@ -582,16 +591,11 @@ class VariableTable(QtWidgets.QWidget):
         rem.triggered.connect(self._remove_selected)
         menu.addSeparator()
         present = {r["full"] for r in self._rows}
-        for label, key, adder in (
-            ("Add time column", TIME_KEY, self.add_time_row),
-            ("Add step column", STEP_KEY, self.add_step_row),
-            ("Add step size column", STEPSIZE_KEY, self.add_step_size_row),
-            ("Add wall time column", WALLTIME_KEY, self.add_wall_time_row),
-            ("Add progress column", PROGRESS_KEY, self.add_progress_row),
-        ):
-            act = menu.addAction(label)
+        defaults = menu.addMenu("Add default row")
+        for key, label, *_ in DEFAULT_ROWS:
+            act = defaults.addAction(label)
             act.setEnabled(key not in present)
-            act.triggered.connect(adder)
+            act.triggered.connect(lambda _=False, k=key: self.add_default_row(k))
         times = [r for r in self._rows if self._is_time(r)]
         if times:
             units = menu.addMenu("Time units")
@@ -1095,6 +1099,20 @@ class TimeseriesChart(QtWidgets.QWidget):
         return {"title": self._title, "traces": self._traces,
                 "settings": self._settings}
 
+    def apply_dict(self, d: dict):
+        """Become what ``d`` (of :meth:`to_dict`) describes."""
+        self._title = d["title"]
+        self._settings = copy.deepcopy(d["settings"])
+        if self._traces != d["traces"]:
+            for series in self._series.values():
+                self._chart.removeSeries(series)
+            self._series.clear()
+            self._traces = copy.deepcopy(d["traces"])
+            for trace in self._traces:
+                self._add_series(trace)
+        self._apply_settings()
+        self.refresh_live()
+
     @classmethod
     def from_dict(cls, d: dict) -> "TimeseriesChart":
         w = cls()
@@ -1360,6 +1378,14 @@ class _SnapshotChartBase(QtWidgets.QWidget):
     def set_dialog_context(self, parent, anchor):
         self._dialog_parent = parent
         self._dialog_anchor = anchor
+
+    def apply_dict(self, d: dict):
+        """Become what ``d`` (of :meth:`to_dict`) describes."""
+        self._title = d["title"]
+        self._settings = copy.deepcopy(d["settings"])
+        self._entries = copy.deepcopy(d["entries"])
+        self._apply_settings()
+        self._rebuild_entries()
 
     def _visible_entries(self) -> list[dict]:
         return [e for e in self._entries if e.get("visible", True)]
@@ -1684,6 +1710,9 @@ def content_from_dict(kind: str, d: dict):
 # rendered to a pixmap that the item paints.  The pixmap is re-rendered at the
 # current zoom's device-pixel-ratio so text stays crisp.
 # --------------------------------------------------------------------------- #
+_UIDS = itertools.count(1)
+
+
 class PlotItem(QtWidgets.QGraphicsObject):
     """A titled, movable, resizable scene item hosting one content widget.
 
@@ -1704,6 +1733,8 @@ class PlotItem(QtWidgets.QGraphicsObject):
         super().__init__()
         self._canvas = canvas
         self.content = content
+        #: which object it is, in this session (not saved)
+        self.uid = str(next(_UIDS))
         self.kind = content.KIND
         self._w = max(self.MIN_W, float(w))
         self._h = max(self.MIN_H, float(h))
@@ -2215,4 +2246,28 @@ class PlotItem(QtWidgets.QGraphicsObject):
         obj = cls(content, canvas,
                   w=float(d.get("w", 320.0)), h=float(d.get("h", 230.0)))
         obj.setPos(float(d.get("x", 0.0)), float(d.get("y", 0.0)))
+        obj.uid = d.get("id", obj.uid)       # one that comes back is the same one
         return obj
+
+    def apply_dict(self, d: dict, changed):
+        """Take over the values of ``changed`` keys of :meth:`to_dict` data."""
+        self.setPos(d["x"], d["y"])
+        if "w" in changed or "h" in changed:
+            self.prepareGeometryChange()
+            self._w, self._h = d["w"], d["h"]
+        if "content" in changed:
+            if hasattr(self.content, "apply_dict"):
+                self.content.apply_dict(d["content"])
+            else:
+                self._apply_view(d["content"])
+        if len(set(changed) - {"x", "y"}):
+            self._render()
+
+    def _apply_view(self, settings: dict):
+        """The same for the 3-D view, which keeps the camera it has."""
+        view, block = self.content, settings["block"]
+        if block and block != view._block():
+            view.choose_model(block)         # (not the old data under a new name)
+        for key, value in settings.items():
+            if key != "camera":
+                view.set_setting(key, copy.deepcopy(value))

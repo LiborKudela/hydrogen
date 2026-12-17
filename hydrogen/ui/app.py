@@ -19,6 +19,7 @@ from hydrogen.serialization.registry import has_preparation, is_external_block_t
 from .canvas import Canvas
 from .catalog import ComponentTree
 from .diagnostics import DiagnosticWindow
+from .history import History, diff, plain
 from .home import HomeScreen
 from .introspect import fem_fields
 from .items import NodeItem
@@ -32,6 +33,7 @@ from .session import SimulationSession
 from . import theme
 from .theme import apply_theme
 from .simulate import (
+    LIVE_SIM_FIELDS,
     SimSettingsDialog,
     SimulateDialog,
     _SessionWorker,
@@ -79,6 +81,9 @@ _FLOPPY_AS_SVG = """
 #: QSettings keys of the simulation-host preferences.
 _HOST_WORKERS_KEY = "host_workers"
 _HOST_THREADS_KEY = "host_threads"
+#: An edit is recorded for undo once nothing happened for this long [ms]; what
+#: a slider or typing does on the way is one entry.
+EDIT_PAUSE = 300
 #: Most MPI ranks offered for a local host.
 MAX_HOST_RANKS = 30
 
@@ -269,6 +274,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if _workers > 1 and not _mpi_available():
             _workers = 1
         self._session = SimulationSession(_workers, _threads)  # long-lived host + model
+        self._history = History()
+        self._edit_pending = False          # something may have changed the project
+        self._restoring = False             # an undo or redo is being carried out
+        self._edit_timer = QtCore.QTimer(self)
+        self._edit_timer.setSingleShot(True)
+        self._edit_timer.setInterval(EDIT_PAUSE)
+        self._edit_timer.timeout.connect(self._on_edit_pause)
         self.setWindowTitle("hydrogen — component palette")
         self._build_menu()
         self._build_toolbar()
@@ -310,6 +322,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._live = LiveController(self._session)
         self._canvas.set_objects_changed_hook(self._sync_live_objects)
         self._canvas.set_model_changed_hook(self._on_canvas_model_changed)
+        self._canvas.set_gesture_hooks(self._flush_edits, self._maybe_edited)
         # Persistent run log: every build/run log line is recorded here (even
         # for runs launched from the toolbar with no window open), so the
         # Simulate window shows the full output + summary whenever it is opened.
@@ -452,6 +465,7 @@ class MainWindow(QtWidgets.QMainWindow):
         theme.manager().changed.connect(self._on_theme_changed)
 
         self.statusBar().showMessage("Ready")
+        self._reset_history()
         self._show_home()
 
     # --- File menu / project persistence ----------------------------------- #
@@ -495,6 +509,17 @@ class MainWindow(QtWidgets.QMainWindow):
         quit_act.setShortcut(QtGui.QKeySequence.Quit)
         quit_act.triggered.connect(self.close)
 
+        edit_menu = self.menuBar().addMenu("&Edit")
+        edit_menu.aboutToShow.connect(self._flush_edits)
+        self._undo_act = edit_menu.addAction("&Undo")
+        self._undo_act.setShortcuts(QtGui.QKeySequence.Undo)
+        self._undo_act.triggered.connect(lambda: self._step_history(back=True))
+        self._redo_act = edit_menu.addAction("&Redo")
+        keys = QtGui.QKeySequence.keyBindings(QtGui.QKeySequence.Redo)
+        ctrl_y = QtGui.QKeySequence("Ctrl+Y")
+        self._redo_act.setShortcuts(keys + [ctrl_y] * (ctrl_y not in keys))
+        self._redo_act.triggered.connect(lambda: self._step_history(back=False))
+
         plots_menu = self.menuBar().addMenu("&Plots")
         add_table = plots_menu.addAction("Add &Table")
         add_table.setToolTip("Add a live variable table to the canvas.")
@@ -511,6 +536,96 @@ class MainWindow(QtWidgets.QMainWindow):
         add_3d = plots_menu.addAction("Add &3-D view")
         add_3d.setToolTip("Add a 3-D view of a component's mesh and fields.")
         add_3d.triggered.connect(lambda: self._add_object("field3d"))
+
+    # --- undo / redo -------------------------------------------------------- #
+    def _project_state(self) -> dict:
+        """What a save would write, with names for the plot objects."""
+        return plain(make_project(self._canvas.snapshot(), self._sim_options,
+                                  self._media))
+
+    def _reset_history(self):
+        """Start anew from the project as it is now."""
+        self._edit_timer.stop()
+        self._edit_pending = False
+        self._history.clear(self._project_state())
+        self._sync_history_actions()
+
+    def _maybe_edited(self):
+        """Something happened that can be an edit; look when it is over."""
+        if not self._restoring:
+            self._edit_pending = True
+            self._edit_timer.start()
+            self._undo_act.setEnabled(True)  # (an undo looks first, too)
+
+    def _on_edit_pause(self):
+        if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:
+            self._edit_timer.start()         # a slider held still, not let go
+        else:
+            self._flush_edits()
+
+    def _flush_edits(self):
+        """Record now what was edited, if anything was."""
+        if self._edit_pending and not self._restoring:
+            self._edit_timer.stop()
+            self._edit_pending = False
+            self._history.record(self._project_state())
+            self._sync_history_actions()
+
+    def _sync_history_actions(self):
+        for act, back, word in ((self._undo_act, True, "&Undo"),
+                                (self._redo_act, False, "&Redo")):
+            entry = self._history.entry(back)
+            act.setEnabled(entry is not None)
+            # (an & in a name would become a shortcut)
+            act.setText(f"{word} {entry['text'].replace('&', '&&')}" if entry else word)
+
+    def _step_history(self, back: bool):
+        """Undo or redo one edit, with the effects it has when made by hand."""
+        if (self._canvas.scene().mouseGrabberItem() is not None
+                and QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton):
+            return                           # in the middle of a drag
+        self._flush_edits()
+        entry = self._history.entry(back)
+        if entry is None:
+            self._sync_history_actions()
+            return
+        changed = entry["diff"]["keys"]
+        if "sim_options" in changed and (
+                why := self._sim_options_locked(changed["sim_options"])):
+            self._set_status(why)
+            return
+        self._show_editor()
+        state = self._history.step(back)
+        self._restoring = True
+        try:
+            if "media" in changed:
+                self._media = plain(state["media"])
+            self._canvas.apply_project(state["canvas"])
+            if "media" in changed:
+                self._on_canvas_model_changed()
+            if "sim_options" in changed:
+                self._use_sim_options(plain(state["sim_options"]))
+        finally:
+            self._restoring = False
+            # what could not be brought back (a wire to a port that parameters
+            # no longer give) is not an edit to record
+            self._history.present = self._project_state()
+            self._sync_history_actions()
+        partly = diff(state, self._history.present) is not None
+        self._set_status(f"{'Undone' if back else 'Redone'}{' in part' if partly else ''}: "
+                         f"{entry['text']}")
+
+    def _sim_options_locked(self, delta: dict) -> str | None:
+        """Why the settings dialog would not allow this change now, if so."""
+        phase = self._session.run_phase
+        if phase == "running":
+            return "Pause the simulation before changing settings."
+        if phase == "paused" and self._session.built:
+            groups = dict(delta.get("keys", {}))
+            live = groups.pop("simulate", {}).get("keys", {})
+            if groups or set(live) - set(LIVE_SIM_FIELDS):
+                return "Stop the simulation before changing these settings."
+        return None
 
     def _svg_icon(self, svg: str, fallback) -> QtGui.QIcon:
         """Build a crisp `QIcon` from an inline SVG string, falling back to a
@@ -656,6 +771,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._media = {"Hydrogen": default_media_spec("Hydrogen")}
         self._path = None
         self._show_editor()
+        self._reset_history()
         self._update_title()
         self._set_status("New project")
 
@@ -685,6 +801,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # loaded components' medium names (fast defaults) for backward compat.
         self._media = data.get("media") or self._media_from_nodes()
         self._path = path
+        self._reset_history()
         add_recent_file(path)
         self._show_editor()
         self._update_title()
@@ -805,7 +922,10 @@ class MainWindow(QtWidgets.QMainWindow):
         catalog = hd.component_catalog()
         self._by_type = {e["type"]: e for e in catalog}
         self._tree.set_catalog(catalog)
+        self._flush_edits()
         self._canvas.refresh_catalog(self._by_type)
+        if diff(self._history.present, self._project_state()) is not None:
+            self._reset_history()            # the edits were to other components
         self._home.set_catalog(self._by_type)
         self._session.reset()
         self._apply_filter(self._filter.text())
@@ -894,15 +1014,18 @@ class MainWindow(QtWidgets.QMainWindow):
     def _edit_media(self):
         # Seed entries for any referenced-but-undefined key so the manager shows
         # everything actually in use.
+        # (in a copy: looking at them is no edit)
         used = self._referenced_media_keys()
-        for key in used:
-            self._media.setdefault(key, default_media_spec(key))
-        if not self._media:
-            self._media = {"Hydrogen": default_media_spec("Hydrogen")}
-        dlg = MediaManagerDialog(self._media, used_keys=used, parent=self)
+        media = dict(self._media)
+        for key in sorted(used):
+            media.setdefault(key, default_media_spec(key))
+        if not media:
+            media = {"Hydrogen": default_media_spec("Hydrogen")}
+        dlg = MediaManagerDialog(media, used_keys=used, parent=self)
         if exec_(dlg):
             self._media = dlg.media()
             self._on_canvas_model_changed()
+            self._maybe_edited()
             self._set_status("Media updated.")
 
     def _on_canvas_model_changed(self):
@@ -934,18 +1057,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self._sim_options, system=system, parent=self,
             live_sim_only=live)
         if exec_(dlg):
-            self._sim_options = dlg.options()
-            # Push the live simulate knobs (chiefly stop_time) to the host for any
-            # built run that is paused OR idle-but-continuable (finished/stopped).
-            # For a finished run this is what re-enables continuation: the host
-            # recomputes continuable = (t < stop_time), so extending stop_time
-            # makes the Resume button reappear.
-            if self._session.built and phase in ("paused", "finished", "stopped"):
-                patch = run_config_patch(self._sim_options)
-                self._session.push_run_config(
-                    patch, log=lambda m, level="status": self._record_log(m, level))
-            self._update_runctl()
+            self._use_sim_options(dlg.options())
+            self._maybe_edited()
             self._set_status("Simulation settings updated.")
+
+    def _use_sim_options(self, options: dict):
+        self._sim_options = options
+        # Push the live simulate knobs (chiefly stop_time) to the host for any
+        # built run that is paused OR idle-but-continuable (finished/stopped).
+        # For a finished run this is what re-enables continuation: the host
+        # recomputes continuable = (t < stop_time), so extending stop_time
+        # makes the Resume button reappear.
+        if (self._session.built
+                and self._session.run_phase in ("paused", "finished", "stopped")):
+            patch = run_config_patch(self._sim_options)
+            self._session.push_run_config(
+                patch, log=lambda m, level="status": self._record_log(m, level))
+        self._update_runctl()
 
     def _simulate(self):
         if not self._canvas.nodes():
@@ -1223,6 +1351,7 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.start()
 
     def closeEvent(self, event):
+        self._edit_timer.stop()
         self._preparer.shutdown()
         self._live.shutdown()
         self._session.shutdown()

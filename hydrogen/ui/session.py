@@ -100,6 +100,8 @@ class SimulationSession:
         self._run_wall_accum = 0.0
         self._run_wall_seg: float | None = None
         self._run_wall_base = 0.0
+        # (wall time, step, time) at the first news of the run, for `run_time_left`
+        self._run_first: tuple[float, int, float] | None = None
         self._run_phase_v: str | None = None
         self._run_phase: str | None = None
         self._run_serial = 0              # launches so far (runs + continues)
@@ -282,6 +284,7 @@ class SimulationSession:
         self._run_wall_accum = 0.0
         self._run_wall_seg = None
         self._run_wall_base = 0.0
+        self._run_first = None
 
     @property
     def run_wall_time(self) -> float | None:
@@ -292,6 +295,30 @@ class SimulationSession:
             return None
         seg = self._run_wall_seg
         return self._run_wall_accum + (time.monotonic() - seg if seg is not None else 0.0)
+
+    @property
+    def run_relative_time(self) -> float | None:
+        """Simulated seconds per wall-clock second, over the whole run."""
+        wall = self.run_wall_time
+        return self._run_t / wall if wall and self._run_t > 0 else None
+
+    @property
+    def run_time_left(self) -> float | None:
+        """Estimated wall-clock seconds until the run is done, or ``None`` while
+        there is nothing to tell it from.  From the average speed since the first
+        step, which can include compilation."""
+        if self._run_total:
+            which, now, end = 1, self._run_step, self._run_total
+        elif self._run_stop_time:
+            which, now, end = 2, self._run_t, self._run_stop_time
+        else:
+            return None
+        if now >= end:
+            return 0.0
+        first, wall = self._run_first, self.run_wall_time
+        if first is None or wall is None or now <= first[which]:
+            return None
+        return (end - now) * (wall - first[0]) / (now - first[which])
 
     # --- structural classification ----------------------------------------- #
     @staticmethod
@@ -843,6 +870,8 @@ class SimulationSession:
         if isinstance(elapsed, (int, float)) and self._run_wall_t0 is not None:
             self._run_wall_seg = None
             self._run_wall_accum = self._run_wall_base + float(elapsed)
+        if self._run_first is None and self._run_step and self._run_wall_t0 is not None:
+            self._run_first = (self.run_wall_time, self._run_step, self._run_t)
 
     def _log_run_summary(self, ev: dict, phase: str, log: LogFn):
         """Emit an end-of-run summary block (steps, sim/wall time, last solve)

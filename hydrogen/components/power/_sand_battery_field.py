@@ -204,6 +204,9 @@ class SandBatteryField(FEMModel):
     def declare_mesh(self, comm):
         return _cached_mesh(comm, self.mesh_kwargs(), self.battery.MESH_VERSION)
 
+    def view_copies(self):
+        return self.battery.slice_copies()
+
     def declare_materials(self):
         b = self.battery
         fins = ({"fins": Material(rho=b.fin_rho, cp=b.fin_cp, k=b.fin_k)}
@@ -230,23 +233,27 @@ class SandBatteryField(FEMModel):
             self.add_interface_bundle(f"bore_{k}", surface=f"bore_{k}", T_init=b.T_init,
                                       partition=AlongPath(axis, b.n_segments))
 
+    def declare_integration_factor(self):
+        # the solved slice counts for all the slices: every integral here, and
+        # every heat flow to a pipe, is that of the whole battery
+        return self.battery._parts
+
     def declare_residual(self, f, v, m, D, dx, p):
         T, grad = f.T, ufl.grad
         # The meshed rods are polygons: the power is spread over their meshed
         # volume, so exactly P_heat enters the solid on any mesh.
-        source = p.P_heat / (self.battery._parts * self.region_volume("heater"))
+        source = p.P_heat / self.region_volume("heater")
         return ((m.rho * D(m.H(T)) * v.T
                  + m.k(T) * ufl.inner(grad(T), grad(v.T))) * dx()
                 - source * v.T * dx("heater")
                 + self.robin(T, v.T, h=p.h_ext, T_inf=p.T_ambient, on="outer"))
 
     def declare_outputs(self, f, m, dx, ds, p):
-        parts = self.battery._parts
         out = {
             "T_sand": f.T / self.region_volume("sand") * dx("sand"),
             "T_heater": f.T / self.region_volume("heater") * dx("heater"),
-            "E_stored": parts * m.rho * m.H(f.T) * dx(),
-            "Q_loss": parts * p.h_ext * (f.T - p.T_ambient) * ds("outer"),
+            "E_stored": m.rho * m.H(f.T) * dx(),
+            "Q_loss": p.h_ext * (f.T - p.T_ambient) * ds("outer"),
         }
         for point in self.battery.probes:
             out[f"T_{point.name}"] = PointProbe(f.T, self.battery.probe_position(point))
