@@ -42,6 +42,7 @@ exclude = ["tutorials*", "benchmarks*", "tests*"]
 
 [tool.setuptools.package-data]
 "hydrogen.components.icons" = ["*.svg"]
+"hydrogen.components.docs" = ["*.md", "images/*.svg", "images/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

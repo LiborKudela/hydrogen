@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480" font-family="sans-serif" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="638" height="478" rx="10" fill="#ffffff" stroke="#cfd8dc"/>
+  <g stroke="#90a4ae" stroke-width="1.5">
+    <rect x="170" y="15" width="300" height="58" rx="8" fill="#fff8e1"/>
+    <rect x="170" y="100" width="300" height="58" rx="8" fill="#e3f2fd"/>
+    <rect x="25" y="190" width="260" height="58" rx="8" fill="#e3f2fd"/>
+    <rect x="355" y="190" width="260" height="58" rx="8" fill="#fce4ec"/>
+    <rect x="170" y="285" width="300" height="58" rx="8" fill="#e8f5e9"/>
+    <rect x="170" y="370" width="300" height="58" rx="8" fill="#e8f5e9"/>
+  </g>
+  <g fill="#263238" text-anchor="middle">
+    <text x="320" y="38" font-weight="bold">The weather wire</text>
+    <text x="320" y="58" font-size="12">sunlight (G, diffuse, direct), sun's direction, air T, wind</text>
+    <text x="320" y="123" font-weight="bold">1. Light on the panels, G_panel</text>
+    <text x="320" y="143" font-size="12">direct + sky (Muneer) + ground (albedo)</text>
+    <text x="155" y="213" font-weight="bold">2. Less what the glass reflects</text>
+    <text x="155" y="233" font-size="12">Martin and Ruiz: the light the cells get</text>
+    <text x="485" y="213" font-weight="bold">3. Cell temperature, T_cell</text>
+    <text x="485" y="233" font-size="12">Faiman: from G_panel, air T and wind</text>
+    <text x="320" y="308" font-weight="bold">4. Output per watt peak</text>
+    <text x="320" y="328" font-size="12">Huld, by technology, at that light and T_cell</text>
+    <text x="320" y="393" font-weight="bold">5. × peak power × (1 − losses)</text>
+    <text x="320" y="413" font-size="12">and × (1 − snow cover) when snow is on</text>
+  </g>
+  <line x1="320" y1="73" x2="320" y2="98" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="260" y1="158" x2="175" y2="188" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="380" y1="158" x2="465" y2="188" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="175" y1="248" x2="260" y2="283" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="465" y1="248" x2="380" y2="283" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="320" y1="343" x2="320" y2="368" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="320" y1="428" x2="320" y2="452" stroke="#37474f" stroke-width="1.8" marker-end="url(#a)"/>  <circle cx="320" cy="464" r="12" fill="#2e7d32"/>
+  <text x="320" y="469" fill="#ffffff" font-weight="bold" text-anchor="middle">P</text>
+  <text x="340" y="469" fill="#263238" font-size="12">power delivered [W]</text>
+</svg>

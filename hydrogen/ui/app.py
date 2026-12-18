@@ -1,4 +1,4 @@
-"""The editor shell: a two-pane main window (catalogue tree | canvas) with a
+"""The editor shell: the main window (the canvas, with Place to add components) with a
 File menu for project persistence and a Simulate action.
 
 This module is the glue -- it wires the catalogue, canvas, dialogs and project
@@ -17,7 +17,7 @@ from hydrogen.serialization import SCHEMA_VERSION
 from hydrogen.serialization.registry import has_preparation, is_external_block_type
 
 from .canvas import Canvas
-from .catalog import ComponentTree
+from .picker import ComponentPicker
 from .diagnostics import DiagnosticWindow
 from .history import History, diff, plain
 from .home import HomeScreen
@@ -281,35 +281,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._edit_timer.setSingleShot(True)
         self._edit_timer.setInterval(EDIT_PAUSE)
         self._edit_timer.timeout.connect(self._on_edit_pause)
-        self.setWindowTitle("hydrogen — component palette")
+        self.setWindowTitle("hydrogen")
         self._build_menu()
         self._build_toolbar()
         self._build_window_controls()
 
-        # Left: filter + tree.
-        self._tree = ComponentTree(catalog)
-        self._tree.itemDoubleClicked.connect(self._on_double_click)
-
-        self._filter = QtWidgets.QLineEdit()
-        self._filter.setPlaceholderText("filter components…")
-        self._filter.textChanged.connect(self._apply_filter)
-
-        left = QtWidgets.QWidget()
-        ll = QtWidgets.QVBoxLayout(left)
-        ll.setContentsMargins(6, 6, 6, 6)
-        self._catalog_label = QtWidgets.QLabel()
-        self._update_catalog_label(catalog)
-        refresh = QtWidgets.QPushButton("Refresh data")
-        refresh.setToolTip("Reload the component catalogue and rebuild placed "
-                           "canvas components from the latest metadata.")
-        refresh.clicked.connect(self._refresh_data)
-
-        catalog_bar = QtWidgets.QHBoxLayout()
-        catalog_bar.addWidget(self._catalog_label, 1)
-        catalog_bar.addWidget(refresh)
-        ll.addLayout(catalog_bar)
-        ll.addWidget(self._filter)
-        ll.addWidget(self._tree, 1)
+        # Components and plots to place: tiles to drag, in a window of their own.
+        self._picker = ComponentPicker(catalog, self)
+        self._picker.refreshRequested.connect(self._refresh_data)
 
         # Right: canvas + toolbar (Media / Settings / Simulate / Clear).
         self._canvas = Canvas(self._by_type, self._set_status)
@@ -374,6 +353,13 @@ class MainWindow(QtWidgets.QMainWindow):
         clear = QtWidgets.QPushButton("Clear canvas")
         clear.clicked.connect(self._canvas.clear_nodes)
 
+        place = QtWidgets.QPushButton("Place…")
+        place.setToolTip("Components and plots to drag onto the canvas, by domain, "
+                         "with a search (Ctrl+Shift+A).")
+        place.clicked.connect(self._open_picker)
+        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+A"), self, activated=self._open_picker)
+        self._place_btn = place
+
         fit = QtWidgets.QPushButton("Fit view")
         fit.setToolTip("Move all components so their middle is the middle of the canvas, "
                        "then zoom and pan so they all fit the view.")
@@ -423,6 +409,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rl.setContentsMargins(6, 6, 6, 6)
         bar = QtWidgets.QHBoxLayout()
         bar.addWidget(QtWidgets.QLabel("<b>Canvas</b>"))
+        bar.addWidget(place)
         bar.addWidget(fit)
         bar.addWidget(self._markers_btn)
         bar.addWidget(self._variables_btn)
@@ -437,13 +424,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rl.addLayout(bar)
         rl.addWidget(self._canvas, 1)
 
-        splitter = QtWidgets.QSplitter()
-        splitter.addWidget(left)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([280, 720])
-        self._editor = splitter
+        self._editor = right
 
         self._home = HomeScreen(self._by_type)
         self._home.newRequested.connect(self._new_project)
@@ -524,23 +505,6 @@ class MainWindow(QtWidgets.QMainWindow):
         ctrl_y = QtGui.QKeySequence("Ctrl+Y")
         self._redo_act.setShortcuts(keys + [ctrl_y] * (ctrl_y not in keys))
         self._redo_act.triggered.connect(lambda: self._step_history(back=False))
-
-        plots_menu = self.menuBar().addMenu("&Plots")
-        add_table = plots_menu.addAction("Add &Table")
-        add_table.setToolTip("Add a live variable table to the canvas.")
-        add_table.triggered.connect(lambda: self._add_object("table"))
-        add_ts = plots_menu.addAction("Add T&imeseries")
-        add_ts.setToolTip("Add a live timeseries chart to the canvas.")
-        add_ts.triggered.connect(lambda: self._add_object("timeseries"))
-        add_bar = plots_menu.addAction("Add &Bar chart")
-        add_bar.setToolTip("Add a bar chart of each variable's latest value.")
-        add_bar.triggered.connect(lambda: self._add_object("bar"))
-        add_pie = plots_menu.addAction("Add &Pie chart")
-        add_pie.setToolTip("Add a pie chart of each variable's latest value.")
-        add_pie.triggered.connect(lambda: self._add_object("pie"))
-        add_3d = plots_menu.addAction("Add &3-D view")
-        add_3d.setToolTip("Add a 3-D view of a component's mesh and fields.")
-        add_3d.triggered.connect(lambda: self._add_object("field3d"))
 
         tools_menu = self.menuBar().addMenu("&Tools")
         geometry_act = tools_menu.addAction("&Geometry editor…")
@@ -748,7 +712,7 @@ class MainWindow(QtWidgets.QMainWindow):
         light/dark swap (the standard widgets already followed the app palette
         + stylesheet applied by :func:`theme.set_mode`)."""
         self._home.restyle()
-        self._tree.restyle()
+        self._picker.restyle()
         self._canvas.apply_theme()
 
     def _show_home(self):
@@ -868,7 +832,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_title(self):
         name = Path(self._path).name if self._path else "untitled"
-        self.setWindowTitle(f"hydrogen — component palette — {name}")
+        self.setWindowTitle(f"hydrogen — {name}")
         if hasattr(self, "_tabs"):
             self._tabs.setTabText(self._tabs.indexOf(self._editor), name)
 
@@ -876,10 +840,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(text)
 
     # --- plot / table objects + live pump ---------------------------------- #
-    def _add_object(self, kind: str):
-        self._show_editor()
-        self._canvas.add_object(kind)
-
     def _show_geometry_editor(self):
         from .geometry_editor import GeometryEditor
         if not self._geometry_editors:
@@ -934,57 +894,25 @@ class MainWindow(QtWidgets.QMainWindow):
             for view in views:
                 view.set_models(models)
 
-    def _update_catalog_label(self, catalog: list[dict]):
-        domains = {entry["domain"] for entry in catalog}
-        self._catalog_label.setText(
-            f"<b>Catalogue</b> &mdash; {len(catalog)} components, "
-            f"{len(domains)} domains")
-
     def _refresh_data(self):
         catalog = hd.component_catalog()
         self._by_type = {e["type"]: e for e in catalog}
-        self._tree.set_catalog(catalog)
+        self._picker.set_catalog(catalog)
         self._flush_edits()
         self._canvas.refresh_catalog(self._by_type)
         if diff(self._history.present, self._project_state()) is not None:
             self._reset_history()            # the edits were to other components
         self._home.set_catalog(self._by_type)
         self._session.reset()
-        self._apply_filter(self._filter.text())
-        self._update_catalog_label(catalog)
         self._set_status(
             f"Refreshed catalogue and {self._canvas.node_count()} canvas component(s)")
 
-    def _on_double_click(self, item, _column):
-        entry = item.data(0, ComponentTree.ENTRY_ROLE)
-        if entry:
-            self._canvas.add_node_at_center(entry)
-
-    def _apply_filter(self, text: str):
-        needle = text.strip().lower()
-        for i in range(self._tree.topLevelItemCount()):
-            domain_item = self._tree.topLevelItem(i)
-            domain_visible = self._filter_item(domain_item, needle)
-            domain_item.setHidden(needle != "" and not domain_visible)
-
-    def _filter_item(self, item, needle: str) -> bool:
-        entry = item.data(0, ComponentTree.ENTRY_ROLE)
-        if entry:
-            hay = " ".join(
-                str(entry.get(key, ""))
-                for key in ("name", "type", "domain", "category")
-            ).lower()
-            match = needle in hay
-            item.setHidden(not match)
-            return match
-
-        visible_children = 0
-        for i in range(item.childCount()):
-            child = item.child(i)
-            if self._filter_item(child, needle):
-                visible_children += 1
-        item.setHidden(needle != "" and visible_children == 0)
-        return visible_children > 0
+    def _open_picker(self):
+        """Show the component picker over the canvas."""
+        self._show_editor()
+        self._picker.show()
+        self._picker.raise_()
+        self._picker.activateWindow()
 
     def _build_system(self, nodes: list[NodeItem]) -> dict:
         components: dict[str, dict] = {}

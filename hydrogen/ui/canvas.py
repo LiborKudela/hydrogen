@@ -1,6 +1,6 @@
 """Right pane: the :class:`Canvas` graphics view.
 
-Accepts drops from the catalogue tree, owns the placed :class:`NodeItem`s and
+Accepts drops from the component picker, owns the placed :class:`NodeItem`s and
 the :class:`ConnectionItem` wires between their ports, and drives the
 interaction loop (drag-to-wire, zoom/pan, per-node context menu, selection).
 """
@@ -12,7 +12,7 @@ import re
 
 from ..serialization.registry import is_external_block_type
 from . import theme
-from .catalog import MIME_TYPE
+from .picker import MIME_TYPE, PLOT_MIME
 from .history import diff, plain, wire_name
 from .introspect import fem_fields
 from .items import ConnectionItem, NodeItem, PortItem, display_type_name
@@ -89,7 +89,7 @@ def _transform_icon(kind: str) -> QtGui.QIcon:
 
 
 class Canvas(QtWidgets.QGraphicsView):
-    """Graphics canvas that accepts drops from the catalogue tree."""
+    """Graphics canvas that accepts drops from the component picker."""
 
     def __init__(self, by_type: dict[str, dict], on_status):
         super().__init__()
@@ -255,6 +255,12 @@ class Canvas(QtWidgets.QGraphicsView):
             self.setCursor(QtCore.Qt.ClosedHandCursor)
             event.accept()
             return
+        if event.button() == QtCore.Qt.LeftButton:
+            # Moving nodes, drawing wires, rubber-band: repaint the whole view
+            # while the button is down.  The minimal update clears only the
+            # items' boxes, and label glyphs drawn a pixel past theirs (zoomed,
+            # software rendering) left traces of text behind.
+            self.begin_live_update()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -276,6 +282,8 @@ class Canvas(QtWidgets.QGraphicsView):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        if event.button() == QtCore.Qt.LeftButton:
+            self.end_live_update()
         self._touched()
 
     # --- canvas grid backdrop ---------------------------------------------- #
@@ -301,7 +309,8 @@ class Canvas(QtWidgets.QGraphicsView):
     # --- drop handling ------------------------------------------------------ #
     def _accepts(self, event) -> bool:
         md = event.mimeData()
-        return md.hasFormat(MIME_TYPE) or md.hasFormat(VARIABLE_MIME) or md.hasText()
+        return (md.hasFormat(MIME_TYPE) or md.hasFormat(PLOT_MIME)
+                or md.hasFormat(VARIABLE_MIME) or md.hasText())
 
     def dragEnterEvent(self, event):
         if self._accepts(event):
@@ -339,6 +348,11 @@ class Canvas(QtWidgets.QGraphicsView):
                     f"Added {len(payloads)} variable(s) to "
                     f"'{overlay.content.title()}'")
             self._objects_changed()
+            event.acceptProposedAction()
+            return
+        if md.hasFormat(PLOT_MIME):                # a plot tile from the picker
+            kind = bytes(md.data(PLOT_MIME)).decode("utf-8")
+            self.add_object(kind, self.mapToScene(drop_point(event)))
             event.acceptProposedAction()
             return
         if md.hasFormat(MIME_TYPE):

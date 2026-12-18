@@ -666,9 +666,9 @@ def test_shortcuts_and_text_fields(win):
     keys = [k.toString() for k in win._redo_act.shortcuts()]
     assert "Ctrl+Z" in [k.toString() for k in win._undo_act.shortcuts()]
     assert "Ctrl+Y" in keys and "Ctrl+Shift+Z" in keys
-    win.activateWindow()
+    win._open_picker()                       # (its search is a text field)
     QtTest.QTest.qWait(50)
-    field, test = win._filter, QtTest.QTest
+    field, test = win._picker.search, QtTest.QTest
     field.setFocus()
     test.keyClicks(field, "abc")
     ctrl = QtCore.Qt.ControlModifier
@@ -686,6 +686,7 @@ def test_shortcuts_and_text_fields(win):
     win._canvas.setFocus()
     test.keyClick(win._canvas, QtCore.Qt.Key_Y, ctrl)
     assert len(win._canvas.nodes()) == 1
+    win._picker.close()
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -806,3 +807,16 @@ def test_ports_that_go_take_only_their_own_wires(win):
     assert wires == {f"{weather.comp_id}.T", f"{pv.comp_id}.weather"}
     assert all(w.scene() is c.scene() for w in c.connections())
     assert sum(isinstance(i, type(c.connections()[0])) for i in c.scene().items()) == 2
+
+
+def test_dragging_a_node_repaints_the_whole_view_until_release(win):
+    node = _add(win, VALVE)
+    canvas, vp = win._canvas, win._canvas.viewport()
+    minimal = canvas.viewportUpdateMode()
+    at = canvas.mapFromScene(node.mapToScene(node.rect().center()))
+    QtTest.QTest.mousePress(vp, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, at)
+    assert canvas.viewportUpdateMode() == QtWidgets.QGraphicsView.FullViewportUpdate
+    QtTest.QTest.mouseMove(vp, at + QtCore.QPoint(30, 20))
+    QtTest.QTest.mouseRelease(vp, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier,
+                              at + QtCore.QPoint(30, 20))
+    assert canvas.viewportUpdateMode() == minimal

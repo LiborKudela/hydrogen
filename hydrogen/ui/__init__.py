@@ -1,4 +1,4 @@
-"""Qt authoring UI for hydrogen: a drag-and-drop component palette -> canvas,
+"""Qt authoring UI for hydrogen: a component picker (Place) -> canvas,
 with per-node property editing and a "simulate via the hydrogen host" action.
 
 Structured by functionality:
@@ -7,7 +7,7 @@ Structured by functionality:
   * :mod:`~hydrogen.ui.style`      -- canvas colours + port-side conventions.
   * :mod:`~hydrogen.ui.forms`      -- ``component_spec``-driven parameter forms.
   * :mod:`~hydrogen.ui.introspect` -- read a component's ports by building it.
-  * :mod:`~hydrogen.ui.catalog`    -- the catalogue tree (drag source).
+  * :mod:`~hydrogen.ui.picker`     -- the component picker: tiles, sections, search.
   * :mod:`~hydrogen.ui.items`      -- canvas scene items (ports/nodes/wires).
   * :mod:`~hydrogen.ui.canvas`     -- the canvas view + interaction loop.
   * :mod:`~hydrogen.ui.properties` -- per-node parameter dialog.
