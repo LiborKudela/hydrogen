@@ -522,3 +522,32 @@ def test_a_killed_mesh_job_leaves_nothing_behind(tmp_path):
     again = _mesh_job(tmp_path, tmp_path / "a.npz", mesh_around=24)
     said = again.stdout.read()
     assert again.wait() == 0 and "Waiting" not in said and "Meshing 1D" in said
+
+
+def test_surroundings_by_signal_give_the_same_battery(plant):
+    """A room temperature wired in does what the parameter does."""
+    spec = _spec(ambient_signal=True)
+    spec["components"]["room"] = {"type": "hydrogen.control.Constant", "params": {"k": 293.15}}
+    spec["connections"].append({"from": "room.y", "to": "battery.T_ambient"})
+    m = hd.from_dict(spec)
+    m.instantiate(aditional_modules=m["battery"].medium.modules, max_remove_trival_passes=5)
+    m.initialise()
+    m.run(dt=10.0, dt_start=10.0, dt_max=900.0, **RUN)
+    for name in ("E_stored", "Q_loss", "T_sand"):
+        assert m.series(f"battery.{name}")[-1] == pytest.approx(
+            plant.series(f"battery.{name}")[-1], rel=1e-3), name
+
+
+def test_a_warmer_room_cools_the_battery_less():
+    def loss(T):
+        spec = _spec(power=0.0, ambient_signal=True, T_init=373.15)
+        spec["components"]["room"] = {"type": "hydrogen.control.Ramp", "params": {
+            "offset": 293.15, "height": T - 293.15, "duration": 60.0}}
+        spec["connections"].append({"from": "room.y", "to": "battery.T_ambient"})
+        m = hd.from_dict(spec)
+        m.instantiate(aditional_modules=m["battery"].medium.modules, max_remove_trival_passes=5)
+        m.initialise()
+        m.run(dt=10.0, dt_start=10.0, dt_max=900.0, **{**RUN, "stop_time": 3600.0})
+        return m.series("battery.Q_loss")[-1]
+    cool, warm = loss(293.15), loss(333.15)
+    assert 0 < warm < 0.8 * cool

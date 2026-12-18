@@ -16,6 +16,8 @@ module wires them into ready-to-use objects so a user model collapses to
     sizing flow by the liquid Kv or gas expansion-factor law.  The fluid
     `inlet` / `outlet` and the `opening` signal are the only ports the user
     wires.
+  * `ThreeWayValve` -- a mixing valve: two `ThrottleValve`s driven against each
+    other by one `opening` signal, and a `Merger` behind them.
   * `LocalLoss` -- a single-cell local (minor) pressure loss wrapped, like a
     one-segment `Pipe`, in an equivalent cylindrical metal `WallLayer` stack,
     so a fitting can exchange heat and gas permeation.  Its drop is set by a
@@ -49,6 +51,7 @@ from ...model import Model, Parameter, Variable
 from ...paramspec import ParamSpec
 from ..control.control_components import RealSignal
 from ..materials import WallMaterial
+from .ducts import Merger
 from .flow import (
     ThrottleValve,
     VALVE_FLOW_LAW_ALIASES,
@@ -1101,6 +1104,70 @@ class Valve(Model):
         if self.any_leaky and K > 0:
             eqs.append(self['m_dot_leak_env'].symbol + env_flow)
         return eqs
+
+
+class ThreeWayValve(Model):
+    """Mixing valve: two inlets, one outlet, and a signal that sets the share of each.
+
+    Made of two `ThrottleValve`s that work against each other and a `Merger` behind them: the one
+    of ``inlet_a`` is open by ``opening``, the one of ``inlet_b`` by ``1 - opening``.  So 1 lets only
+    stream a through and 0 only stream b.  To keep a temperature, put a `TemperatureSensor` behind
+    the valve and let a `PID` set ``opening``.
+
+    The shares of the *flow* follow from the pressures at the inlets too: where one branch resists
+    more, its share is smaller than its opening, unless the valve itself resists most.  Both streams
+    must flow towards the outlet."""
+
+    UI_ICON = "three_way_valve.svg"
+    UI_PORT_HINTS = {"opening": "1 = only inlet_a, 0 = only inlet_b"}
+
+    def __init__(
+        self,
+        medium: CoolPropMedium,
+        Kv: Annotated[float, ParamSpec("Metric flow coefficient of each way when fully open "
+                     "(m^3/h of water at 1 bar pressure drop).", unit="m^3/h")] = 1.0,
+        D: Annotated[float, ParamSpec("Connecting diameter.", unit="m")] = 0.01,
+        flow_law: Annotated[str, ParamSpec("'liquid': the Kv law, also right for a gas that loses "
+                           "little of its pressure. 'gas': with expansion and choking.",
+                           choices=VALVE_FLOW_LAWS, structural=True)] = "liquid",
+        opening: Annotated[float, ParamSpec("Opening of inlet_a to start the calculation "
+                          "from.")] = 0.5,
+        trim_exp: Annotated[float, ParamSpec("Exponent n of the characteristic Kv * opening^n: "
+                           "1 = linear.", structural=True)] = 1.0,
+        p_init: Annotated[float, ParamSpec("Pressure to start the calculation from.",
+                         unit="Pa")] = 101325.0,
+        T_init: Annotated[float, ParamSpec("Temperature to start the calculation from.",
+                         unit="K")] = 293.15,
+    ):
+        self.medium = medium
+        self.Kv, self.D, self.flow_law, self.opening = Kv, D, flow_law, opening
+        self.trim_exp, self.p_init, self.T_init = trim_exp, p_init, T_init
+        super().__init__()
+
+    def declare_components(self):
+        for way, opening in (("a", self.opening), ("b", 1.0 - self.opening)):
+            valve = ThrottleValve(
+                self.medium, Kv=self.Kv, D=self.D, flow_law=self.flow_law, opening=opening,
+                trim_exp=self.trim_exp, p_init=self.p_init)
+            self.add_component(f"valve_{way}", valve)
+            valve.ports["opening"].require_connection = False
+            self.add_port(f"inlet_{way}", FluidPort_phm(
+                self, channels={"p": valve["p_0"], "h": valve["h_0"], "m_dot": valve["m_dot_in"]},
+                flow_orientation="in", medium=self.medium))
+        self.add_component("merger", Merger(self.medium, p_init=self.p_init, T_init=self.T_init))
+        merger = self["merger"]
+        self.add_port("outlet", FluidPort_phm(
+            self, channels={c: merger[f"{c}_outlet"] for c in ("p", "h", "m_dot")},
+            flow_orientation="in", medium=self.medium))
+        self.add_component("opening", Variable(self.opening, "-"))
+        self.add_port("opening", RealSignal.as_input(self, self["opening"], name="opening"))
+
+    def declare_equations(self):
+        a, b = self["valve_a"], self["valve_b"]
+        self.connect(a.ports["outlet"], self["merger"].ports["inlet_0"])
+        self.connect(b.ports["outlet"], self["merger"].ports["inlet_1"])
+        self.add_connection(self["opening"], a["opening"])
+        return [self["opening"].symbol + b["opening"].symbol - 1]
 
 
 class LocalLoss(Model):

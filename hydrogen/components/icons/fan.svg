@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fan: a circle with three blades. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" fill="none"
+     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="40" cy="40" r="28" fill="#eaf1f7"/>
+  <g fill="#8fb3cf"><path d="M40 40c-9-5-9-17 0-21 8 4 8 15 0 21z"/>
+    <path d="M40 40c-9-5-9-17 0-21 8 4 8 15 0 21z" transform="rotate(120 40 40)"/>
+    <path d="M40 40c-9-5-9-17 0-21 8 4 8 15 0 21z" transform="rotate(240 40 40)"/></g>
+  <circle cx="40" cy="40" r="3.5" fill="#1b1b1b"/>
+</svg>

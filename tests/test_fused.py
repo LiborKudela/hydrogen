@@ -238,7 +238,8 @@ def test_rare_templates_of_a_real_model_agree_to_rounding(cache_dir, monkeypatch
     ref, _ = _fill_model(monkeypatch, True)
     v = np.asarray(ref.values, dtype=float)
     a, b = m._lambdified_jac_values(v), ref._lambdified_jac_values(v)
-    np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-300)
+    # (friction at rest leaves entries of 1e-28: what rounding makes of a 0)
+    np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-24)
     (s, x), (s0, x0) = _run(m, so), _run(ref, so)
     assert s["steps"] == s0["steps"]
     n = m.n_v

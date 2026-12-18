@@ -15,6 +15,8 @@ Currently shipped domains:
   * `power/` -- coupled (conjugate) power-engineering models composed from the
     thermofluid domain.  Exposes `ConjugatePipe` (a flow pipe wrapped
     segment-by-segment in a cylindrical metal wall).
+  * `building/` -- buildings under real weather: indoor temperature, heating and
+    cooling demand (`house`).  Driven by the weather components of `power`.
   * `control/` -- Modelica.Blocks-style signal blocks (sources, maths,
     controllers) wired through the `RealSignal` connector.  Used to build
     setpoints / feedback controllers that drive actuators in other domains.

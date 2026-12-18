@@ -86,7 +86,7 @@ def record_between(model, times, start, previous):
             x[:] = sum(w * n[1] for w, n in zip(_weights(ts, t), nodes))
             _keep_within_bounds(model, (1.0 - s) * x0 + s * saved[:nv])
             model.set_t(t)                        # the inputs at t
-            model.record_state()
+            model.record_state(step_size=t1 - t0, step=model._run_step + 1)
     finally:
         model.values[:] = saved
         model._refresh_inputs()

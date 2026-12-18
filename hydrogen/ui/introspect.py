@@ -31,6 +31,9 @@ def _build(type_name: str, medium: str | None, params: dict | None):
             name = medium or "Hydrogen"
             template["medium"] = name
             media[name] = {"fluid": name}
+        elif spec.get("medium_optional") and medium:
+            template["medium"] = medium
+            media[medium] = {"fluid": medium}
         with describe_only():
             system = hd.from_dict({
                 "hydrogen_version": hd.__version__, "schema_version": SCHEMA_VERSION,

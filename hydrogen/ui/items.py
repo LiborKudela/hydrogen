@@ -45,26 +45,50 @@ def display_type_name(entry: dict) -> str:
         return f"{head}.{category}.{cls}"
     return type_name
 
-#: One parsed :class:`QSvgRenderer` per icon path, shared across all nodes.
-_ICON_RENDERERS: dict[str, "QtSvg.QSvgRenderer"] = {}
+#: One parsed :class:`QSvgRenderer` per icon path and turn, shared across all nodes.
+_ICON_RENDERERS: dict[tuple, "QtSvg.QSvgRenderer"] = {}
+
+#: The part of a symbol that holds its letters (see :func:`icon_renderer`).
+_UPRIGHT = '<g id="upright">'
 
 
-def icon_renderer(icon: str | None):
+def _turn_back(rot: int, mirror_x: bool, mirror_y: bool) -> QtGui.QTransform:
+    """Undoes the turn and mirroring of a block, about the origin."""
+    t = QtGui.QTransform()
+    t.scale(-1 if mirror_x else 1, -1 if mirror_y else 1)
+    t.rotate(-rot)
+    return t
+
+
+def icon_renderer(icon: str | None, turn: tuple = (0, False, False)):
     """A cached SVG renderer for a component's ``UI_ICON`` filename (as surfaced
     by the catalog's ``"icon"`` field), or ``None`` if there's no icon, the file
     is missing, or the Qt binding lacks ``QtSvg`` -- in which case the node falls
-    back to the generic box drawing."""
+    back to the generic box drawing.
+
+    ``turn``: (rotation, mirrored in x, in y) of a block whose symbol turns with
+    it.  Letters in such a symbol, a ``<g id="upright">``, are turned back about
+    their own middle, so they stay readable."""
     if QtSvg is None:
         return None
     path = icon_path(icon)
     if not path:
         return None
-    renderer = _ICON_RENDERERS.get(path)
+    renderer = _ICON_RENDERERS.get((path, turn))
     if renderer is None:
         renderer = QtSvg.QSvgRenderer(path)
         if not renderer.isValid():
             return None
-        _ICON_RENDERERS[path] = renderer
+        if turn != (0, False, False) and renderer.elementExists("upright"):
+            with open(path, encoding="utf-8") as file:
+                text = file.read()
+            c, t = renderer.boundsOnElement("upright").center(), _turn_back(*turn)
+            text = text.replace(_UPRIGHT, (
+                f'<g id="upright" transform="translate({c.x()} {c.y()}) '
+                f'matrix({t.m11()} {t.m12()} {t.m21()} {t.m22()} 0 0) '
+                f'translate({-c.x()} {-c.y()})">'))
+            renderer = QtSvg.QSvgRenderer(QtCore.QByteArray(text.encode()))
+        _ICON_RENDERERS[(path, turn)] = renderer
     return renderer
 
 
@@ -348,6 +372,9 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         self._fill = domain_color(entry["domain"])
         self._icon = icon_renderer(entry.get("icon"))   # None -> generic box render
         self._is_control = entry.get("domain") == "control"
+        # Pipes, valves ... show where the flow goes, so their symbols turn with
+        # the block.  Any other symbol is a picture or has text: always upright.
+        self._icon_turns = entry.get("domain") == "thermofluid"
         self._right_ports = frozenset(entry.get("right_ports") or ())
         # A component that names its ``UI_RIGHT_PORTS`` gets a tall card with a
         # header; any other with a symbol a small one, with the symbol between
@@ -456,15 +483,15 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
 
     def rebuild_ports(self, specs: list[tuple[str, str]] | None = None,
                       keep_wires: bool = False):
-        """Make the ports anew.  Their wires go, unless ``keep_wires`` (only if
-        the new ports have the same names)."""
+        """Make the ports anew.  Their wires go, unless ``keep_wires``: then
+        only the wires of ports that are gone (or of another kind now) go."""
         self.refresh_param_labels()
         scene = self.scene()
         kept = []
         for pi in self.port_items:
             for conn in list(pi.connections):
                 if keep_wires:
-                    kept.append((conn, "src" if conn.src is pi else "dst", pi.pname))
+                    kept.append((conn, "src" if conn.src is pi else "dst", pi.pname, pi.kind))
                 else:
                     conn.remove()
             if scene is not None:
@@ -489,7 +516,8 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
                 height = max(height, self.ROW_H * (rows + 1))
         else:
             width = max(190.0, self._title.boundingRect().width() + 28)
-            height = self.HEADER_H + rows * self.ROW_H + 6
+            # (the margin holds half a name at the ends when the block is turned)
+            height = self.HEADER_H + rows * self.ROW_H + 16
             if self._icon is not None:           # give the symbol room to breathe
                 height = max(height, self.HEADER_H + self.ICON_BODY_H)
             if self._right_ports:                # long names beside the symbol
@@ -517,9 +545,12 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             self._place_side(left, x=0.0, align_left=True)
             self._place_side(right, x=width, align_left=False)
         ports = {port.pname: port for port in self.port_items}
-        for conn, end, name in kept:
-            setattr(conn, end, ports[name])
-            ports[name].connections.append(conn)
+        for conn, end, name, kind in kept:
+            if name in ports and ports[name].kind == kind:
+                setattr(conn, end, ports[name])
+                ports[name].connections.append(conn)
+            elif conn.scene() is not None:   # (both ends may be here: once)
+                conn.remove()
         for port in self.port_items:     # moved when the block had another size
             if port.pname in self._port_layout:
                 port.setPos(nearest_on_rect(self.rect(), port.pos()))
@@ -663,7 +694,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         self._set_dynamics(is_dyn, diffs)
         if {(p.pname, p.kind) for p in self.port_items} == set(new):
             return False
-        self.rebuild_ports(new)
+        self.rebuild_ports(new, keep_wires=True)  # (the wires of the ports that stay stay)
         return True
 
     # --- dynamic / quasi-static categorisation ----------------------------- #
@@ -787,12 +818,9 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             texts.append(pi._label)
         for it in texts:
             tc = it.boundingRect().center()
-            tt = QtGui.QTransform()
-            tt.translate(tc.x(), tc.y())
-            tt.scale(-1 if self._mirror_x else 1, -1 if self._mirror_y else 1)
-            tt.rotate(-self._rot)
-            tt.translate(-tc.x(), -tc.y())
-            it.setTransform(tt)
+            back = _turn_back(self._rot, self._mirror_x, self._mirror_y)
+            it.setTransform(QtGui.QTransform.fromTranslate(-tc.x(), -tc.y()) * back
+                            * QtGui.QTransform.fromTranslate(tc.x(), tc.y()))
         names = []
         for pi in self.port_items:
             names.append(pi._reposition_label(names))
@@ -955,6 +983,28 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             inv.map(QtCore.QPointF(bbox.right() - 6.0, y)),
         )
 
+    def _turn_painter_back(self, painter, rect: QtCore.QRectF) -> QtCore.QRectF:
+        """Make ``painter`` draw upright on a turned or mirrored block.  Gives the
+        place of ``rect`` (local) to draw at: around the new origin, its middle."""
+        painter.translate(rect.center())
+        painter.setTransform(_turn_back(self._rot, self._mirror_x, self._mirror_y), True)
+        w, h = rect.width(), rect.height()
+        if self._rot % 180:
+            w, h = h, w
+        return QtCore.QRectF(-w / 2, -h / 2, w, h)
+
+    def _draw_icon(self, painter):
+        body = self._visual_icon_rect(self._icon.defaultSize())
+        if body is None:
+            return
+        if self._icon_turns:
+            turn = (self._rot, self._mirror_x, self._mirror_y)
+            icon_renderer(self.entry.get("icon"), turn).render(painter, body)
+            return
+        painter.save()
+        self._icon.render(painter, self._turn_painter_back(painter, body))
+        painter.restore()
+
     def _visual_icon_rect(self, icon_size) -> QtCore.QRectF | None:
         """Icon slot centred below the visual title/header line."""
         inv, ok = self.sceneTransform().inverted()
@@ -976,27 +1026,25 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
                 body.setBottom(min(body.bottom(), bbox.bottom() - room))
         if body.width() < 12.0 or body.height() < 12.0:
             body = free
-        # The icon still rotates with the block. For quarter-turns, local width
-        # becomes visual height and local height becomes visual width.
-        if self._rot % 180:
+        # For quarter-turns of a symbol that turns with the block, its width
+        # becomes visual height and its height becomes visual width.
+        quarter = bool(self._rot % 180)
+        if quarter and self._icon_turns:
             available = QtCore.QRectF(0.0, 0.0, body.height(), body.width())
         else:
             available = QtCore.QRectF(0.0, 0.0, body.width(), body.height())
         fitted = self._fit(icon_size, available)
         # in the middle of the block as far as the names allow
         wide, high = fitted.width(), fitted.height()
-        if self._rot % 180:
+        if quarter and self._icon_turns:
             wide, high = high, wide
         middle = QtCore.QPointF(
             min(max(free.center().x(), body.left() + wide / 2), body.right() - wide / 2),
             min(max(free.center().y(), body.top() + high / 2), body.bottom() - high / 2))
         center = inv.map(middle)
-        return QtCore.QRectF(
-            center.x() - fitted.width() / 2.0,
-            center.y() - fitted.height() / 2.0,
-            fitted.width(),
-            fitted.height(),
-        )
+        if quarter:                            # back to the block's own axes
+            wide, high = high, wide
+        return QtCore.QRectF(center.x() - wide / 2, center.y() - high / 2, wide, high)
 
     def rotate_by(self, degrees: int):
         self._rot = (self._rot + degrees) % 360
@@ -1248,8 +1296,9 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             return
         text, part, failed = self._progress
         c = theme.current()
-        strip = QtCore.QRectF(rect.left() + 8, rect.bottom() - 24, rect.width() - 16, 20)
         painter.save()
+        rect = self._turn_painter_back(painter, rect)
+        strip = QtCore.QRectF(rect.left() + 8, rect.bottom() - 24, rect.width() - 16, 20)
         painter.setPen(QtCore.Qt.NoPen)
         painter.setBrush(QtGui.QColor(c.node_card))
         painter.drawRect(strip)
@@ -1307,9 +1356,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
                 painter.setBrush(QtGui.QColor(c.node_card_hover if self._hovered
                                               else c.node_card))
                 painter.drawRoundedRect(rect, 9, 9)
-                body = self._visual_icon_rect(self._icon.defaultSize())
-                if body is not None:
-                    self._icon.render(painter, body)
+                self._draw_icon(painter)
                 self._draw_dynamic_badge(painter, rect)
                 self._draw_warning_badge(painter, rect)
                 self._draw_progress(painter, rect)
@@ -1326,9 +1373,7 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             header_line = self._visual_header_line()
             if header_line is not None:
                 painter.drawLine(*header_line)
-            body = self._visual_icon_rect(self._icon.defaultSize())
-            if body is not None:
-                self._icon.render(painter, body)
+            self._draw_icon(painter)
             self._draw_dynamic_badge(painter, rect)
             self._draw_warning_badge(painter, rect)
             self._draw_progress(painter, rect)

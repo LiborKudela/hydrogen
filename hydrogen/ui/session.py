@@ -16,6 +16,7 @@ editor.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
@@ -25,7 +26,7 @@ from typing import Callable
 import hydrogen as hd
 from hydrogen.serialization.registry import has_external_blocks
 
-__all__ = ["structural_param_names", "SimulationSession"]
+__all__ = ["structural_param_names", "SimulationSession", "Cancelled"]
 
 #: A log sink: ``log(message, level)`` where level is one of
 #: ``status`` / ``host`` / ``warning`` / ``error`` (mirrors :class:`LogPanel`).
@@ -58,6 +59,15 @@ def structural_param_names(type_name: str) -> frozenset[str]:
 STATUS_INTERVAL_S = 1.0
 
 
+class Cancelled(RuntimeError):
+    """What was under way was stopped by the user."""
+
+
+#: Seconds the host may take to leave an initialisation (or to free a model)
+#: before its process is ended; one solver iteration has to fit in.
+STOP_GRACE_S = 15.0
+
+
 class SimulationSession:
     """Owns the host connection + the currently-built model.
 
@@ -65,6 +75,11 @@ class SimulationSession:
     live model (optionally pushing changed pure parameters) and a full rebuild.
     The session outlives any single dialog so the model stays warm between runs;
     :meth:`shutdown` tears the host down (e.g. on app exit).
+
+    Builds, initialisations and launches block: run them on a worker thread.
+    Everything the GUI thread calls returns at once -- :meth:`stop`,
+    :meth:`abort`, :meth:`reset`, the run controls, :meth:`poll_logs` -- so
+    ``_lock`` is never held during a call to the host.
     """
 
     def __init__(self, host_workers: int = 1, threads=0):
@@ -126,6 +141,16 @@ class SimulationSession:
         # finishes *after* it was aborted discards its (now-dead) result.
         self._lock = threading.RLock()
         self._gen = 0
+        # What a worker thread is doing: "starting" (between the parts of an
+        # operation), "building", "initialising" or None; `_op_done` is set
+        # when the part is over, `_cancel` while the user wants it stopped.
+        self._activity: str | None = None
+        self._op_done = threading.Event()
+        self._cancel = threading.Event()
+        self._held = 0                    # operations open (`begin` / `end`)
+        # (give up the start, it is over) of a host being started
+        self._host_start: tuple | None = None
+        self._teardown: list[threading.Thread] = []   # hosts / models being ended
         # Per-component modelling warnings raised by the host during build/run
         # (``{comp_id: [message, ...]}``), plus a monotonic version so a poller
         # can cheaply tell when the set changed.  Populated from host WARNING
@@ -320,6 +345,110 @@ class SimulationSession:
             return None
         return (end - now) * (wall - first[0]) / (now - first[which])
 
+    # --- stopping what is under way ---------------------------------------- #
+    @property
+    def activity(self) -> str | None:
+        """What a worker thread is doing with the host: ``"starting"``,
+        ``"building"``, ``"initialising"``; None when nothing is prepared."""
+        return self._activity
+
+    def begin(self):
+        """An operation of several calls (build, initialise, launch) begins;
+        from here to :meth:`end`, :meth:`stop` ends all that is left of it.
+        Call it before its worker thread starts."""
+        with self._lock:
+            if not self._held:
+                self._cancel.clear()
+                self._activity = "starting"
+            self._held += 1
+
+    def end(self):
+        with self._lock:
+            self._held = max(0, self._held - 1)
+            if not self._held:
+                self._activity = None
+                self._cancel.clear()
+
+    @contextlib.contextmanager
+    def _doing(self, what: str):
+        """One blocking part of an operation.  What fails after the user
+        stopped it raises :class:`Cancelled`."""
+        with self._lock:
+            self._check_wanted()
+            before, self._activity = self._activity, what
+            self._op_done = done = threading.Event()
+        try:
+            yield
+        except Cancelled:
+            raise
+        except Exception as exc:
+            if self._cancel.is_set():
+                raise Cancelled("stopped") from exc
+            raise
+        finally:
+            done.set()
+            with self._lock:
+                if self._held:
+                    self._activity = before
+                else:
+                    self._activity = None
+                    self._cancel.clear()
+
+    def _check_wanted(self, gen: int | None = None):
+        if self._cancel.is_set() or gen is not None and gen != self._gen:
+            raise Cancelled("stopped")
+
+    def stop(self) -> str | None:
+        """Stop whatever is under way: a build, an initialisation or a run.
+        Does not wait for it.
+
+        An initialisation and a run end at the next solver iteration and the
+        model stays built (``"stopping"``).  A build cannot be left that way,
+        so the host process is ended and the next build starts a new one
+        (``"ended"``); the same for an initialisation that has not reacted
+        after `STOP_GRACE_S`, and for anything on a second call.  None when
+        there is nothing to stop."""
+        with self._lock:
+            act, done = self._activity, self._op_done
+            if act is None and not self.run_active:
+                return None
+            again = self._stopping if act is None else self._cancel.is_set()
+            if act is not None:
+                self._cancel.set()
+            if act == "building" or again:
+                self.abort()
+                return "ended"
+            self._stopping = act is None
+            sysp = self._sysp
+        self._dispatch_run_cmd("stop")
+        if act == "initialising":
+            def watch():
+                if not done.wait(STOP_GRACE_S) and self._sysp is sysp:
+                    self.abort()
+            threading.Thread(target=watch, name="hydrogen-stop-watch",
+                             daemon=True).start()
+        return "stopping"
+
+    def _later(self, fn, *args):
+        """Run ``fn`` in the background; the next build waits for it."""
+        thread = threading.Thread(target=fn, args=args, daemon=True,
+                                  name="hydrogen-teardown")
+        with self._lock:
+            self._teardown = [t for t in self._teardown if t.is_alive()] + [thread]
+            thread.start()
+
+    def _free(self, service, sysp):
+        """Close a model on the host; a host that does not react is ended."""
+        try:
+            sysp.close(timeout=STOP_GRACE_S)
+        except TimeoutError:
+            service.terminate()
+            with self._lock:
+                if self._service is service:
+                    self._service = None
+        except Exception:
+            pass                             # already gone
+
     # --- structural classification ----------------------------------------- #
     @staticmethod
     def _structural_signature(system: dict, inst_kw: dict) -> str:
@@ -423,9 +552,8 @@ class SimulationSession:
         """
         if self._sysp is None:
             raise RuntimeError("no model has been built")
-        log(f"initialising with {init_kw} …", "status")
-        self._sysp.initialise(**init_kw)
-        self._drain(log)
+        with self._doing("initialising"):
+            self._initialise(init_kw, log)
         # State is back at t=0 and no run is in flight anymore.
         self._run_phase = None
         self._run_step = 0
@@ -457,48 +585,42 @@ class SimulationSession:
         # A (re)build produces a fresh set of warnings; drop the previous
         # model's so stale badges don't linger on the canvas.
         self.clear_warnings()
-        # Snapshot the generation + service under the lock, then run the slow,
-        # blocking host calls WITHOUT holding it -- otherwise abort() couldn't
-        # interrupt us (it needs the lock to tear the host down).
-        with self._lock:
-            gen = self._gen
-            if self._sysp is not None:
-                try:
-                    self._sysp.close()
-                except Exception:
-                    pass
-                self._sysp = None
-            self._ensure_service(log, self._workers_for(system))
-            service = self._service
-
-        text = json.dumps(system)
-        sysp = service.load_json(text)
-        # Publish the in-flight proxy so the UI's log pump can stream the host's
-        # `instantiate` diagnostics live while we block in the call below.
-        with self._lock:
-            self._inflight = sysp
-        try:
-            log(f"instantiating model with {inst_kw} … (compiling DAE)", "status")
-            host_kw = dict(inst_kw)
-            host_kw["threads"] = self._threads
-            sysp.instantiate(**host_kw)    # blocking; abort() kills the host -> raises
-
-            # Commit only if we weren't aborted/reset while compiling; otherwise
-            # the host is gone and this proxy is dead, so discard it.
+        # The lock guards only the bookkeeping, never a host call: `abort` (and
+        # the GUI's log poller) need it while this thread waits for the host.
+        with self._doing("building"):
             with self._lock:
-                if self._gen != gen:
-                    try:
-                        sysp.close()
-                    except Exception:
-                        pass
-                    raise RuntimeError("build cancelled")
-                self._sysp = sysp
-                self._sig = sig
-                self._inst_kw = dict(inst_kw)
-                self._params = self._pure_params(system)
-        finally:
+                gen, service = self._gen, self._service
+                old, self._sysp = self._sysp, None
+            if old is not None:
+                self._free(service, old)
+            for thread in list(self._teardown):
+                while thread.is_alive():     # (a model that still runs, say)
+                    thread.join(0.1)
+                    self._check_wanted(gen)
+            service = self._ensure_service(log, self._workers_for(system), gen)
+            sysp = service.load_json(json.dumps(system))
+            # Publish the in-flight proxy so the UI's log pump can stream the
+            # host's `instantiate` diagnostics live while we block below.
             with self._lock:
-                self._inflight = None
+                self._check_wanted(gen)
+                self._inflight = sysp
+            try:
+                log(f"instantiating model with {inst_kw} … (compiling DAE)", "status")
+                host_kw = dict(inst_kw)
+                host_kw["threads"] = self._threads
+                sysp.instantiate(**host_kw)
+                # Commit only if we weren't aborted/reset while compiling;
+                # otherwise the host is gone and this proxy is dead.
+                with self._lock:
+                    self._check_wanted(gen)
+                    self._sysp = sysp
+                    self._sig = sig
+                    self._inst_kw = dict(inst_kw)
+                    self._params = self._pure_params(system)
+            finally:
+                with self._lock:
+                    if self._inflight is sysp:
+                        self._inflight = None
         self._drain(log)
         log("model built and kept alive on the host.", "status")
 
@@ -509,23 +631,39 @@ class SimulationSession:
             return 1
         return self._host_workers if has_external_blocks(system) else 1
 
-    def _ensure_service(self, log: LogFn, n: int):
+    def _ensure_service(self, log: LogFn, n: int, gen: int):
         """A running host with ``n`` ranks (a host with another rank count is
-        stopped first).  Caller holds the lock, with no live model."""
-        if self._service is not None and self._service_workers != n:
-            try:
-                self._service.shutdown()
-            except Exception:
-                pass
-            self._service = None
-        if self._service is None:
-            if n == 1 and self._host_workers > 1:
-                log("model without FEM blocks: one process (MPI ranks apply to FEM "
-                    "models only; threads speed up 1-D models)", "status")
-            log("starting hydrogen host …" if n == 1
-                else f"starting MPI hydrogen host ({n} ranks) …", "status")
-            self._service = hd.start_host(workers=n)
-            self._service_workers = n
+        stopped first); there is no live model.  Blocks."""
+        with self._lock:
+            self._check_wanted(gen)
+            service = self._service
+            if service is not None and self._service_workers != n:
+                self._service = None
+        if service is not None:
+            if self._service_workers == n:
+                return service
+            service.shutdown()
+        if n == 1 and self._host_workers > 1:
+            log("model without FEM blocks: one process (MPI ranks apply to FEM "
+                "models only; threads speed up 1-D models)", "status")
+        log("starting hydrogen host …" if n == 1
+            else f"starting MPI hydrogen host ({n} ranks) …", "status")
+        with self._lock:
+            self._check_wanted(gen)
+            give_up, over = self._host_start = (threading.Event(), threading.Event())
+        try:
+            service = hd.start_host(workers=n, cancel=give_up)
+            with self._lock:
+                wanted = gen == self._gen and not self._cancel.is_set()
+                if wanted:
+                    self._service, self._service_workers = service, n
+            if not wanted:
+                service.terminate()
+                raise Cancelled("stopped")
+            return service
+        finally:
+            over.set()
+            self._host_start = None
 
     # --- host type ---------------------------------------------------------- #
     @property
@@ -545,7 +683,7 @@ class SimulationSession:
         changed = False
         if workers != self._host_workers:
             self._host_workers = workers
-            self.shutdown()
+            self.shutdown(wait=False)
             changed = True
         if threads is not None and threads != self._threads:
             self._threads = threads
@@ -568,9 +706,28 @@ class SimulationSession:
         """
         if self._sysp is None:
             raise RuntimeError("no model has been built")
+        with self._doing("initialising"):
+            sysp = self._initialise(init_kw, log)
+            return self._launch(sysp, run_kw, log)
+
+    def _initialise(self, init_kw: dict, log: LogFn):
+        """Initialise the model on the host; its proxy."""
+        with self._lock:
+            sysp, gen = self._sysp, self._gen
         log(f"initialising with {init_kw} …", "status")
-        self._sysp.initialise(**init_kw)
-        self._drain(log)
+        try:
+            self._check_wanted()
+            sysp.initialise(**init_kw)
+            self._check_wanted(gen)
+        except Exception:
+            if self._cancel.is_set() and gen == self._gen:
+                self._launch_failed()       # built, but with no state to go on from
+            raise
+        finally:
+            self._drain(log)
+        return sysp
+
+    def _launch(self, sysp, run_kw: dict, log: LogFn):
         # Force streaming so run() returns after the host ack instead of
         # blocking to completion; throttle status progress events (the live data
         # arrives over vars_stream, so status is only needed for phase/progress).
@@ -592,10 +749,13 @@ class SimulationSession:
         log(f"starting run with {run_kw} … (streaming; keeps running in the "
             f"background)", "status")
         try:
-            ack = self._sysp.run(**stream_kw)
+            ack = sysp.run(**stream_kw)
         except Exception:
             self._launch_failed()           # nothing runs: no event will come
             raise
+        if self._cancel.is_set():           # stopped just before it was launched
+            self._stopping = True
+            sysp.stop()
         self._drain(log)
         return ack
 
@@ -607,8 +767,8 @@ class SimulationSession:
         """Send a run-control command (``pause`` / ``resume`` / ``stop``) off the
         GUI thread.
 
-        The host honours it at the next step boundary and replies then, so the
-        call can briefly block; running it on a throwaway daemon thread keeps the
+        The host may honour it only at the next step boundary and reply then, so
+        the call can block; running it on a throwaway daemon thread keeps the
         UI responsive.  The resulting phase change comes back via events.
         """
         sysp = self._sysp
@@ -634,19 +794,23 @@ class SimulationSession:
 
     def stop_and_drain(self, log: LogFn):
         """Cooperatively stop a running/paused stream and wait for confirmation."""
-        if self._sysp is None:
-            return
-        if self._run_phase not in ("running", "paused"):
+        sysp = self._sysp
+        if sysp is None or not self.run_active:
             return
         self._stopping = True
         try:
-            self._sysp.stop()
+            sysp.stop()
         except Exception:
             pass
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + STOP_GRACE_S
+        while self._sysp is sysp:
             self._drain(log)
-            if self._run_phase in (None, "stopped", "finished", "error"):
+            if not self.run_active:
+                break
+            self._check_wanted()
+            if time.monotonic() > deadline:
+                log("the run does not react — ending the host process.", "warning")
+                self._end_host(cancel=False)
                 break
             time.sleep(0.05)
         self._stopping = False
@@ -678,11 +842,13 @@ class SimulationSession:
                          daemon=True).start()
 
     def push_run_config(self, config: dict, log: LogFn | None = None):
-        """Push live simulate knobs to the host (pause / finished / stopped)."""
-        if self._sysp is None or not config:
+        """Push live simulate knobs to the host (pause / finished / stopped).
+        Blocks until the host answers."""
+        sysp = self._sysp
+        if sysp is None or not config:
             return
         try:
-            applied = self._sysp.update_run_config(**config)
+            applied = sysp.update_run_config(**config)
         except Exception as exc:
             if log is not None:
                 log(f"update_run_config failed: {type(exc).__name__}: {exc}",
@@ -702,23 +868,15 @@ class SimulationSession:
             if bits:
                 log("Live run config: " + ", ".join(bits), "status")
 
-    def stop_run(self):
-        if self.run_active:
-            self._stopping = True
-            self._dispatch_run_cmd("stop")
-
     # --- teardown ---------------------------------------------------------- #
-    def reset(self):
-        """Drop the built model (e.g. on new/open project) but keep the host up
-        so the next build doesn't pay the host start-up cost again."""
+    def _forget(self, cancel=True):
+        """Forget the model and any run, and cancel what is under way;
+        ``(service, model)`` as they were."""
         with self._lock:
             self._gen += 1            # invalidate any in-flight build's commit
-            if self._sysp is not None:
-                try:
-                    self._sysp.close()
-                except Exception:
-                    pass
-                self._sysp = None
+            if cancel and self._activity is not None:
+                self._cancel.set()
+            sysp, self._sysp = self._sysp, None
             self._inflight = None
             self._sig = None
             self._params = {}
@@ -733,52 +891,59 @@ class SimulationSession:
             self._continuable = False
             self._run_checkpoint = None
             self._run_stale = False
+            service = self._service
         self.clear_warnings()
+        return service, sysp
 
-    def shutdown(self):
-        """Close the model and stop the host process."""
-        self.reset()
-        if self._service is not None:
-            try:
-                self._service.shutdown()
-            except Exception:
-                pass
+    def reset(self):
+        """Drop the built model (e.g. on new/open project) but keep the host up
+        so the next build doesn't pay the host start-up cost again.  The host
+        frees the model in the background; a build is aborted."""
+        if self._activity == "building":
+            self.abort()
+            return
+        service, sysp = self._forget()
+        if sysp is not None:
+            self._later(self._free, service, sysp)
+
+    def shutdown(self, wait=True, timeout=3.0):
+        """Close the model and stop the host process; one that does not end by
+        itself within ``timeout`` is ended.  ``wait=False``: in the background."""
+        busy, start = self._activity == "building", self._host_start
+        service, _sysp = self._forget()
+        with self._lock:
             self._service = None
+        if start is not None:
+            start[0].set()
+        if service is not None:
+            if busy:
+                self._later(service.terminate)
+            else:
+                self._later(service.shutdown, timeout)
+        if wait:
+            if start is not None:
+                start[1].wait(timeout)
+            for thread in list(self._teardown):
+                thread.join(3.0 * timeout)
 
     def abort(self):
-        """Forcibly cancel an in-flight host operation.
+        """End the host process, whatever it is doing, without waiting.
 
-        ``instantiate`` / ``initialise`` aren't cooperatively interruptible (the
-        host is single-threaded and busy compiling), so we tear the host process
-        down: any blocked client call returns with a connection error -- the
-        caller should treat that as a *cancellation*, not a failure -- and a
-        fresh host is started on the next build.
+        Any blocked client call then fails (:class:`Cancelled` in a build, an
+        initialisation or a launch), and the next build starts a fresh host.
         """
         with self._lock:
-            self._gen += 1            # any in-flight build will discard its result
-            svc = self._service
+            start = self._host_start
+            self._end_host()
+        if start is not None:
+            start[0].set()
+
+    def _end_host(self, cancel=True):
+        with self._lock:
+            service, _sysp = self._forget(cancel)
             self._service = None
-            self._sysp = None
-            self._inflight = None
-            self._sig = None
-            self._params = {}
-            self._inst_kw = None
-            self._run_phase = None
-            self._stopping = False
-            self._run_step = 0
-            self._run_total = 0
-            self._run_t = 0.0
-            self._run_stop_time = None
-            self._reset_run_wall()
-            self._continuable = False
-            self._run_checkpoint = None
-            self._run_stale = False
-        self.clear_warnings()
-        if svc is not None:
-            try:
-                svc.terminate()       # kill outside the lock (it joins the process)
-            except Exception:
-                pass
+        if service is not None:
+            self._later(service.terminate)
 
     # --- events ------------------------------------------------------------ #
     def _forward_events(self, sysp, log: LogFn):

@@ -6,18 +6,63 @@ domains, so a PV system wires straight into a controller or a heater.
 
 | Component | Module | |
 |---|---|---|
+| `Weather` | `weather` | weather at a place, each group of signals from a source of your choice |
+| `Photovoltaics` | `photovoltaics` | photovoltaic power calculated from the weather wire, as PVGIS does |
 | `PhotovoltaicsPVGIS` | `photovoltaics` | photovoltaic power at a place, from PVGIS (EU) |
 | `PhotovoltaicsOpenMeteo` | `photovoltaics` | the same until yesterday, from Open-Meteo |
 | `WeatherOpenMeteo` | `weather` | weather at a place, from Open-Meteo (EU Copernicus data) |
 | `WeatherNASAPower` | `weather` | weather at a place, from NASA POWER |
+| `WeatherFile` | `weather` | weather from an EPW file on disk |
+| `WeatherFromSignals` | `weather` | weather put together from signals, e.g. measurements |
 | `SandBattery` | `sand_battery` | heat store with a 3-D field (pixi environment) |
 | `ConjugatePipe` | `power_components` | pipe with a metal wall |
 
 ## Components
 
-### Photovoltaics and weather from online services
+### One weather for everything: `Weather` and `Photovoltaics`
 
-There is one component per service, because each has options of its own. All its options are
+**`Weather`** is the single source of truth about the environment. It takes each group of
+signals from a source chosen in its properties:
+
+| Group | Signals | Sources |
+|---|---|---|
+| sunlight | `G`, `G_diffuse`, `G_beam` | NASA POWER, PVGIS, Open-Meteo, EPW file |
+| temperature | `T` | NASA POWER, PVGIS, Open-Meteo, EPW file |
+| humidity | `RH` | NASA POWER, Open-Meteo, EPW file |
+| pressure | `p` | NASA POWER, Open-Meteo, EPW file |
+| wind | `wind` | NASA POWER, PVGIS, Open-Meteo, EPW file |
+| sky | sky radiation or `clouds` (for the sky temperature) | NASA POWER, Open-Meteo, EPW file |
+| precipitation | `rain`, `snowfall` (mm of water per hour), `snow_depth` | NASA POWER, Open-Meteo, EPW file |
+| albedo | `albedo` of the ground | fixed (default 0.2, as PVGIS), from snow depth, NASA POWER |
+
+The default is NASA POWER for all, which is free for any use. PVGIS has the sharpest sunlight
+(satellite images, 5 km) but only 2005 to 2023. The options of a source show only when a
+group comes from it. The hills around shade the direct light (`shade`), from PVGIS's terrain
+map or a horizon of your own, for every reader of the wire alike.
+
+NASA POWER's snow depth comes from a weather model with cells of about 50 km: in Brno in
+2020 it keeps snow on the ground for most of January and December, which the town did
+not have. So the albedo is fixed by default.
+
+More sources are plugins: a subclass of `_sources.Source`, passed to `_sources.register`
+(see the docstring there).
+
+**`Photovoltaics`** takes the port `weather` and has no place or date of its own, so the panels
+see the same weather as the buildings. It calculates the power as PVGIS 5.3 does: angle of the
+sun to the panels (fixed or any of PVGIS's six kinds of tracking), the sky's light on a tilted
+surface (Muneer), the ground's light, reflection off the glass (Martin and Ruiz), cell
+temperature (Faiman) and power by technology (Huld), less the losses. Not done: PVGIS's
+correction for the colour of the light. With sunlight, temperature and wind from PVGIS, the
+yearly energy in Brno in 2020 is within 0.4 % of PVGIS's own for each technology, both
+mountings, three orientations and all six kinds of tracking; days differ by 0.1 to 0.3 kWh
+for 8 kW. With `snow`, snowfall covers the panels and the snow slides off when they are warm
+enough (Marion et al. 2013); PVGIS leaves snow to the losses. `peak_power` and `losses` can be
+changed during a run.
+
+### Photovoltaics and weather from one online service each
+
+These components each take everything from one service, with that service's own options.
+Kept for older projects and for comparison; in their wire, albedo is 0.2 and there is no snow. All its options are
 parameters; hover over a name in the properties window for what it means, and over a
 port for what it gives. None of the services needs an account.
 
@@ -56,6 +101,19 @@ replace the other. `more` adds any other signal of the service by name, each wit
 in SI units, e.g. `wind_gusts_10m, soil_temperature_28_to_100cm`. The two do not agree
 exactly: in Brno in 2020 the yearly sunlight on level ground differs by 4 %, the mean
 temperature by 0.4 K, the mean wind by a third.
+
+**`WeatherFile`** reads an EPW file, the usual format of typical years, and gives the same signals.
+Its year is used for any year. `start` is in the standard time of the place, not UTC.
+
+**`WeatherFromSignals`** makes the same from signals, such as a `CsvTable` of your own measurements.
+`signals` names what comes from a port; the rest are parameters. If only the total sunlight `G` is
+known, it is split into direct and diffuse light by the correlation of Erbs.
+
+**The port `weather`** of all weather components carries the weather in one wire, for a
+[`Building`](../building/README.md) and `Photovoltaics`: the signals above, the sun's position,
+the temperature of the sky and that of the ground, albedo, rain and snow. The sky comes from measured long-wave radiation in EPW files, otherwise
+it is estimated from temperature, humidity and clouds. The ground is a yearly wave
+fitted to the air temperature.
 
 ### Data from the internet
 
@@ -155,13 +213,17 @@ where the pipes pass the insulation (surface `bore_ends`) their wall is adiabati
   for (for 8 pipes and 6 rods: 2, 4 and 2). All variables, inside too, are those of the
   whole battery, and the 3-D view draws all of it.
 * `probes` adds points whose temperature is recorded as `T_<name>`.
+* `ambient_signal` makes `T_ambient` a port, for a battery in a room or outdoors. Wire `Q_loss` to
+  `Q_gain` of a `Building` to give the room the losses.
+* `p_init` is the pressure of the gas in the pipes at the start. Set it within about 500 Pa of what the battery is
+  connected to; a larger difference is a burst that the solver often cannot start with.
 * `T_ambient` and `h_ext` can be changed during a run; geometry and mesh
   parameters rebuild the model.
 * The mesh is cached by geometry in `local_results/fem_meshes/sand_battery`.
 * Running it needs the pixi environment; placing it in the UI and setting its
   parameters does not.
 
-Tutorial: `tutorials/sand_battery/`.
+Tutorials: `tutorials/sand_battery/`, and in a house `tutorials/house_sand_battery/`.
 
 ## Components that need something before a run
 

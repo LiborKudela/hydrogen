@@ -41,6 +41,7 @@ from .caching import (
     load_lambdified_source,
     save_lambdified_source,
 )
+from . import interrupt
 from . import parallel as _parallel
 from .kencarp import strategy_kencarp4
 from .saveat import SaveAt, record_between
@@ -501,6 +502,26 @@ def _find_external_blocks(model):
     return found
 
 
+#: How the run itself went, recorded with every step (``record['run']``, one
+#: row per recorded state) and read by these names like any variable, e.g.
+#: ``model.series("__sim_dt__")``; nan where there is nothing to tell.
+RUN_COLUMNS = (
+    "__sim_time__",          # simulation time [s]
+    "__sim_step__",          # steps taken since `initialise`
+    "__sim_dt__",            # size of the step the row lies in [s]
+    "__run_wall__",          # wall-clock time spent running, pauses excluded [s]
+    "__sim_progress__",      # [%]
+    "__run_remaining__",     # estimated wall-clock time to the end [s]
+    "__run_relative__",      # simulated time per wall-clock time
+)
+
+
+def run_column(name):
+    """Column number of a `RUN_COLUMNS` name (negative: not a variable), or
+    None for any other name."""
+    return -1 - RUN_COLUMNS.index(name) if name in RUN_COLUMNS else None
+
+
 def match_name_index(names, req):
     """First index in ``names`` matching ``req``: exact, else dotted-suffix,
     else bare-suffix.  Returns ``None`` if nothing matches.
@@ -508,8 +529,10 @@ def match_name_index(names, req):
     This is the shared name-resolution rule used both by recorded-variable
     lookups (:meth:`Model.resolve_vars`) and the service layer's parameter /
     variable matching, so a convenient suffix (``"wall_0_0.C_1"``) resolves the
-    same way everywhere.
+    same way everywhere.  `RUN_COLUMNS` names give a negative number.
     """
+    if (k := run_column(req)) is not None:
+        return k
     found = match_name_indices(names, req)
     # "y" means tank.y, also where der_y comes first
     return next((i for i in found if names[i] == req or names[i].endswith("." + req)),
@@ -524,6 +547,8 @@ def match_name_indices(names, req):
     Use this to gather a repeated, per-instance quantity -- e.g. every
     ``wall_*.m_dot_a_leak`` across a multi-segment pipe -- in one call.
     """
+    if (k := run_column(req)) is not None:
+        return [k]
     exact = [i for i, n in enumerate(names) if n == req]
     if exact:
         return exact
@@ -942,6 +967,7 @@ class Model:
             # `next_step()` call -- are recorded as `nan`.
             'step_wall_time': [],
             'step_error': [],
+            'run': [],           # `RUN_COLUMNS`
         }
 
     @property
@@ -5202,12 +5228,35 @@ class Model:
                 self._fused_probe(np.asarray(self.values, dtype=float))
             else:
                 self._residual_only_values(numpy_only=True)
+            self._probe_recorded()
         except Exception:                      # noqa: BLE001 - probing only
             pass
         finally:
             boxes = [med.end_probe() for med in media]
         grew = [med.grow_to(box) for med, box in zip(media, boxes)]
         return any(grew)
+
+    def _probe_recorded(self):
+        """The property calls of variables that are only recorded (removed from
+        the solve, e.g. the reading of a sensor nobody is wired to): the
+        residuals do not have them, but the tables must cover them, too."""
+        groups = getattr(self, "_raw_sub_groups", None)
+        if groups is None:
+            if self._raw_sub_dst.size:
+                self._raw_from_values(np.asarray(self.values, dtype=float))
+            return
+        cached = getattr(self, "_property_groups_cache", None)
+        if cached is None or cached[0] is not groups:
+            # (functions of SymPy itself are no property calls)
+            cached = self._property_groups_cache = (groups, [
+                k for k, (T, n, _pos, _idx) in enumerate(groups)
+                if n and any(not type(f).__module__.startswith("sympy.")
+                             for f in sp.sympify(T).atoms(sp.Function))])
+        if cached[1]:
+            fns, values = self._get_raw_sub_fns(), np.asarray(self.values, dtype=float)
+            for k in cached[1]:
+                idx = groups[k][3]
+                fns[k](*(values[idx[:, j]] for j in range(idx.shape[1])))
 
     def eval_residuals(self, vars):
         self.set_vars_values(vars)
@@ -5520,8 +5569,45 @@ class Model:
         buf[slots] = compact
         return self._raw_from_values(buf)
 
-    def record_state(self, step_wall_time=np.nan, step_error=np.nan):
-        """Record the current state.  Stores the solver-buffer slots the
+    #: bookkeeping of `RUN_COLUMNS` (`_run_row`): steps taken; wall time up to
+    #: the start of the present run and when that was; (step, time, wall time)
+    #: after the first step; the step count to reach, if the run has one
+    _run_step, _run_wall, _run_t0, _run_first, _run_total = 0, 0.0, None, None, None
+    _run_stop = None
+
+    def skip_run_time(self, seconds):
+        """Do not count ``seconds`` of pause as wall time of the present run."""
+        if self._run_t0 is not None:
+            self._run_t0 += seconds
+
+    def _run_row(self, step, dt):
+        """The `RUN_COLUMNS` of the state about to be recorded."""
+        nan, t = math.nan, self.get_t_value()
+        if self._run_t0 is not None:
+            wall = self._run_wall + time.perf_counter() - self._run_t0
+        else:
+            wall = nan if step else 0.0
+        now, end = t, (getattr(self, "_run_ctrl", None) or {}).get(
+            "stop_time") or self._run_stop
+        if self._run_total:
+            now, end = step, self._run_total
+        progress = left = nan
+        if end and end > 0:
+            progress = 100.0 * min(max(now / end, 0.0), 1.0)
+            first = self._run_first
+            if now >= end:
+                left = 0.0
+            elif first is not None:
+                done = now - first[0 if self._run_total else 1]
+                left = (end - now) * (wall - first[2]) / done if done > 0 else nan
+        if step and self._run_first is None and self._run_t0 is not None:
+            self._run_first = (step, t, wall)
+        return (t, step, dt, wall, progress, left, t / wall if wall > 0 else nan)
+
+    def record_state(self, step_wall_time=np.nan, step_error=np.nan, *,
+                     step_size=np.nan, step=None):
+        """Record the current state (of step number ``step``, by default the
+        last one taken).  Stores the solver-buffer slots the
         raw-variable reconstruction needs; the full row is built when
         ``record['state']`` is read (`_StateRecord`)."""
         self.record['time'].append(self.get_t_value())
@@ -5537,13 +5623,20 @@ class Model:
             st.append_slots((slots, self.values[slots]))
         self.record['step_wall_time'].append(float(step_wall_time))
         self.record['step_error'].append(float(step_error))
+        self.record['run'].append(
+            self._run_row(self._run_step if step is None else step, float(step_size)))
 
     def next_step(self, step_wall_time=np.nan, step_error=np.nan):
         self.set_prev_vars_values(self.get_vars_values())
+        # (nan for the states `initialise` records)
+        dt = self.get_t_value() - self.get_t_prev_value() or math.nan
+        if dt == dt:
+            self._run_step += 1
         self.set_t_prev(self.get_t_value())
         # Note: `solve_dae_step` already advanced `t` by `dt`. Advancing here too would
         # double-count, so we deliberately do not call `set_t` again.
-        self.record_state(step_wall_time=step_wall_time, step_error=step_error)
+        self.record_state(step_wall_time=step_wall_time, step_error=step_error,
+                          step_size=dt)
         # External blocks (FEM) advance their own field history to the state
         # just accepted.
         self._ext_call("_ext_commit")
@@ -5593,7 +5686,9 @@ class Model:
         row = self.latest_state()
         if row is None:
             return {}
-        return {name: float(row[i]) for name, i in self.resolve_vars(vars)}
+        found = self.resolve_vars(vars)
+        row = self.record_columns([i for _, i in found], [-1])[0]
+        return {name: float(v) for (name, _), v in zip(found, row)}
 
     def state_value(self, name):
         """Latest recorded value of the *first* variable matching ``name``
@@ -5609,7 +5704,7 @@ class Model:
         i = match_name_index(self.record.get('vars_names', []), name)
         if i is None:
             raise KeyError(f"no recorded variable matching {name!r}")
-        return float(row[i])
+        return float(self.record_columns([i], [-1])[0, 0])
 
     def state_values(self, name):
         """Latest recorded values of *all* variables matching ``name`` (suffix
@@ -5626,7 +5721,7 @@ class Model:
         idx = match_name_indices(self.record.get('vars_names', []), name)
         if not idx:
             raise KeyError(f"no recorded variable matching {name!r}")
-        return np.array([row[i] for i in idx])
+        return np.array(self.record_columns(idx, [-1])[0])
 
     # --- recorded-history (timeseries) access -----------------------------
     #
@@ -5640,7 +5735,21 @@ class Model:
     def record_columns(self, cols, rows=slice(None)):
         """Recorded values of the raw columns ``cols`` (rows = record rows
         ``rows``, a slice or index list).  Evaluates only those variables
-        (`_StateRecord.columns`)."""
+        (`_StateRecord.columns`).  Negative numbers are `RUN_COLUMNS`
+        (`run_column`)."""
+        cols = list(cols)
+        if any(c < 0 for c in cols):
+            run = self.record['run']
+            run = np.array(run[rows] if isinstance(rows, slice) else [run[r] for r in rows],
+                           dtype=float).reshape(-1, len(RUN_COLUMNS))
+            out = np.empty((len(run), len(cols)))
+            own = [k for k, c in enumerate(cols) if c >= 0]
+            if own:
+                out[:, own] = self.record_columns([cols[k] for k in own], rows)
+            for k, c in enumerate(cols):
+                if c < 0:
+                    out[:, k] = run[:, -1 - c]
+            return out
         st = self.record.get('state', [])
         if isinstance(st, _StateRecord):
             return st.columns(cols, rows)
@@ -5867,12 +5976,26 @@ class Model:
         the clock held at 0 (see the comment in the code); the fallback is
         recorded in ``self._init_note``.  ``init_dt=0`` disables it.
         """
+        try:
+            self._initialise(relaxation, tol, max_iter, line_search, steady,
+                             steady_dt, init_dt)
+        except interrupt.Interrupted:
+            # no start state: the model has to be initialised again
+            self.set_scheme_coeffs(*_CN_COEFFS)
+            self.set_t_values([0.0, 0.0, 0.0])
+            self._drop_kept_lu()
+            raise
+
+    def _initialise(self, relaxation, tol, max_iter, line_search, steady,
+                    steady_dt, init_dt):
         self.set_t_values([0.0, 0.0, 0.0])
         self._ext_call("_ext_reset")
         self._drop_kept_lu()
         # a run from here starts at its own `dt_start`, not at the step size
         # (and step history) the previous run ended with
         self.__dict__.pop("_dt_hint", None)
+        self._run_step, self._run_wall = 0, 0.0
+        self._run_t0 = self._run_first = self._run_total = self._run_stop = None
         self._kencarp = None
         self.__dict__.pop("_committed_params", None)
         for part in getattr(self, "_logic_parts", ()):
@@ -5924,6 +6047,15 @@ class Model:
                 break
             self.custom_solve(tol=tol, max_iter=max_iter, relaxation=relaxation,
                               line_search=line_search, error_estimate=False)
+        blocks = getattr(self, "_ext_blocks_list", ())
+        error = self._last_solve_error_norm
+        if blocks and not any(b._coupling == "nested" for b in blocks) and not error <= tol:
+            self._init_note = (
+                f"initialise: the t = 0 solve did not converge (error {error:.3g}); the run "
+                f"will probably fail.  Typical cause: start values of connected parts that do "
+                f"not fit together, e.g. p_init of a pipe or a battery and the pressure at its "
+                f"ends.")
+            print(self._init_note)
         self.next_step()
         if steady:
             self.set_scheme_coeffs(1.0, 0.0, 1.0, 0.0)   # implicit Euler
@@ -5998,6 +6130,9 @@ class Model:
                 np.array([param.value for param in self.raw_param_references]))
 
     def update_delta(self):
+        if interrupt.active():
+            blocks = getattr(self, "_ext_blocks_list", ())
+            interrupt.check(getattr(blocks[0], "comm", None) if blocks else None)
         # Monolithic external coupling (FEM fields solved inside this Newton
         # step): the external solver assembles and solves the bordered system
         # [[J, B], [C, A]] and fills `delta_values` (plus its own field step).
@@ -7749,13 +7884,21 @@ class Model:
             save = SaveAt(saveat)
             save.warn_if_large(t_start, stop_time, 8 * len(self._record_slots()))
             self._stage_nodes = []
+        if self.record['run'] and (wall := self.record['run'][-1][3]) == wall:
+            self._run_wall = wall
+        self._run_t0, self._run_stop = time.perf_counter(), stop_time
         try:
             yield from self._iter_steps(is_fixed, dt, stop_time, dt_max, dt_min,
                                         grow, shrink, max_retries, relaxation,
                                         tol, max_iter, line_search, strategy,
                                         init_target, boundaries, bptr, guard,
                                         event_eps, save)
+        except interrupt.Interrupted:
+            self._undo_step()
+            raise
         finally:
+            self.__dict__.pop("_before_step", None)
+            self._run_t0 = None
             self._stage_nodes = None
             look = self.__dict__.pop("_lookahead", None)
             self.lookahead_stats = {"limited": look.limited if look else 0}
@@ -7763,6 +7906,33 @@ class Model:
             if pred is not None:
                 self.predictor_stats = {"order": pred.order, "applied": pred.applied,
                                         "fallbacks": pred.fallbacks}
+
+    def _keep_step(self, parts=()):
+        """Remember the accepted state (``parts``: the logic blocks), so that
+        a run stopped within the next step ends there and can be continued."""
+        if interrupt.active():
+            self._before_step = (
+                self._snapshot_state(), self.__dict__.get("_committed_params"),
+                [(p, dict(p.__dict__)) for p in parts],
+                [(c, c.value) for p in parts for c in p.components.values()
+                 if isinstance(c, DiscreteParameter)])
+
+    def _undo_step(self):
+        """Back to the state of the last :meth:`_keep_step`."""
+        kept = self.__dict__.pop("_before_step", None)
+        self.set_scheme_coeffs(*_CN_COEFFS)
+        self._drop_kept_lu()
+        self._kencarp = None
+        if kept is None:
+            return
+        snap, params, parts, modes = kept
+        if params is not None:
+            self._committed_params = params
+        for p, state in parts:
+            p.__dict__.update(state)
+        for c, value in modes:
+            c.set_value(value)
+        self._restore_state(snap)
 
     def _iter_steps(self, is_fixed, dt, stop_time, dt_max, dt_min, grow, shrink,
                     max_retries, relaxation, tol, max_iter, line_search,
@@ -7824,6 +7994,7 @@ class Model:
                            grow=live_grow, shrink=live_shrink,
                            max_retries=live_max_retries, **newton)
             t_step0 = time.perf_counter()
+            self._keep_step(parts)
 
             def jump(to):
                 """Cross an event: everything stored stays, the rest is solved
@@ -7837,6 +8008,7 @@ class Model:
 
             if not is_fixed and self._apply_changed_params(**newton):
                 restart = True
+                self._keep_step(parts)
                 if logic is not None:
                     logic.restarted()
             if logic is not None and logic.pending(guard):
@@ -7852,6 +8024,7 @@ class Model:
                         return
                     if tiny:
                         self.next_step()
+                        self._keep_step(parts)
                     tiny += 1
                     self.solve_adaptive_step(2.0 * event_eps, dt_max=2.0 * event_eps,
                                              **step_kw)
@@ -7866,6 +8039,7 @@ class Model:
                         self.set_prev_vars_values(self.get_vars_values())
                         self._ext_call("_ext_commit", False)
                         self._committed_params = np.array(_constant_params(self))
+                        self._keep_step(parts)
                     else:
                         restart = True
                         yield commit(
@@ -8073,6 +8247,7 @@ class Model:
             input_tol=input_tol, saveat=saveat,
             jacobian=jacobian)
 
+        self._run_total = self._run_step + steps if steps else None
         n_steps = 0
         n_rej = 0
         reason = "stop_time"

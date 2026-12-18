@@ -231,3 +231,36 @@ def test_mpi_ranks_grow_identical_tables(tmp_path):
     assert out[0]["vals"] == out[1]["vals"]
     assert out[0]["grew"] and out[1]["grew"]
     assert not list((tmp_path / "cache").glob("*.tmp*"))
+
+
+def test_a_sensor_nobody_is_wired_to_makes_the_table_grow():
+    """Its reading is not part of the solve, so the residuals do not ask for it."""
+    from hydrogen.components.thermofluid.flow import MassSource, PressureOutlet
+    from hydrogen.components.thermofluid.sensors import TemperatureSensor
+    from hydrogen.model import Model
+    air = make_medium({"fluid": "Air", "tabulated": True})
+
+    class S(Model):
+        def declare_components(self):
+            self.add_component("source", MassSource(air, m_flow=0.1, T_source=500.0))
+            self.add_component("sensor", TemperatureSensor(air))
+            self.add_component("sink", PressureOutlet(air))
+
+        def declare_equations(self):
+            self.connect(self["source"].ports["outlet"], self["sensor"].ports["inlet"])
+            self.connect(self["sensor"].ports["outlet"], self["sink"].ports["inlet"])
+            return []
+
+    m = S()
+    m.instantiate(aditional_modules=air.modules)
+    m.initialise()
+    m.run(stop_time=20.0, dt=10.0)
+    assert np.allclose(m.series("sensor.y"), 500.0, atol=0.01)
+
+
+def test_a_failed_state_does_not_spoil_the_next_one(co2):
+    """The same good state asked for again after a bad one is set again."""
+    good = co2.eval_dh_pT_dT(1e5, 300.0)
+    with pytest.raises(Exception):
+        co2.eval_dh_pT_dT(1e5, 1.0)
+    assert co2.eval_dh_pT_dT(1e5, 300.0) == good

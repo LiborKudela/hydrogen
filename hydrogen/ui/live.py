@@ -21,13 +21,14 @@ an internal log batch), so all widget work still happens on the GUI thread.
 
 from __future__ import annotations
 
+import math
 import threading
 
 import numpy as np
 
 from .derived import compute_series, is_derived, resolve_regex_names
 from .plots import (
-    PROGRESS_KEY, RELATIVE_KEY, REMAINING_KEY, SPECIAL_KEYS, STEP_KEY, STEPSIZE_KEY,
+    PROGRESS_KEY, RELATIVE_KEY, REMAINING_KEY, STEP_KEY, STEPSIZE_KEY,
     TIME_KEY, WALLTIME_KEY)
 from .qt import QtCore, Signal
 
@@ -177,6 +178,12 @@ class LiveController(QtCore.QObject):
             self._publish_snapshot()
             self._refreshRequested.emit()
             return
+        if getattr(self._session, "activity", None):
+            # the host is being prepared and would answer only afterwards
+            self._drain_run_events()
+            self._publish_snapshot()
+            self._refreshRequested.emit()
+            return
         if self._force_reconnect or id(sysp) != self._sysp_key:
             self._close_stream()
             self._sysp_key = id(sysp)
@@ -245,14 +252,10 @@ class LiveController(QtCore.QObject):
                     latest[dfull] = float(ys[-1]) if len(ys) else None
                 except Exception:
                     pass
-            # The current simulation time + last step size dt, for the table's
-            # time / step-size rows (dt is the gap between the last two samples;
-            # a run restart's backward jump is ignored).
             if len(t):
                 latest[TIME_KEY] = float(t[-1])
-            if len(t) >= 2:
-                dt = float(t[-1] - t[-2])
-                latest[STEPSIZE_KEY] = dt if dt > 0 else None
+            if not math.isfinite(latest.get(STEPSIZE_KEY) or 0.0):
+                latest[STEPSIZE_KEY] = None          # the start: no step yet
         # Run-status rows (step / progress) come from the session, not the
         # stream, so they work even for a table with no watched variables.
         latest[STEP_KEY] = float(getattr(self._session, "run_step", 0) or 0)
@@ -369,7 +372,7 @@ class LiveController(QtCore.QObject):
         for c in contents:
             try:
                 for full in c.variable_names():
-                    if full in SPECIAL_KEYS or is_derived(full):
+                    if is_derived(full):
                         continue
                     needed.add(full)
                 specs = getattr(c, "derived_specs", None)
@@ -379,9 +382,40 @@ class LiveController(QtCore.QObject):
                 pass
         return needed, derived
 
+    def _watch_at_once(self, needed, derived):
+        """Ask the host for every variable still missing in one request.
+
+        A running host answers between two steps, so asking one by one (as
+        ``series`` does for a name it does not watch yet) takes a step each."""
+        want = [n for n in needed if n not in self._handles]
+        for dfull, agg in derived.items():
+            axis = agg.get("axis", "instances")
+            want += [n for n in agg.get("sources") or [] if n not in self._handles]
+            specs = []
+            if axis == "formula":
+                want += [n for n in (agg.get("variables") or {}).values()
+                         if n not in self._handles]
+                specs = [g for a, g in (agg.get("groups") or {}).items()
+                         if a not in self._formula_groups.get(dfull, {})]
+            elif axis != "time":
+                if agg.get("regex") is not None:
+                    specs = [agg] if dfull not in self._regex_handles else []
+                elif agg.get("pattern") and agg["pattern"] not in self._values_handles:
+                    want.append(agg["pattern"])
+            for g in specs:
+                self._ensure_var_names()
+                want += resolve_regex_names(
+                    self._all_var_names, g.get("regex", ""), g.get("scope"))
+        if want:
+            try:
+                self._stream.watch_all(want)
+            except Exception:
+                pass                         # asked for again one by one
+
     def _register_needed(self):
         needed, derived = self._collect_stream_requests()
         self._derived_specs = derived
+        self._watch_at_once(needed, derived)
 
         for full in needed - set(self._handles):
             try:

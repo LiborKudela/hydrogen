@@ -93,7 +93,7 @@ def _param_spec(cls):
         if pname == "self":
             continue
         if pname == "medium":
-            has_medium = True
+            has_medium = p.default is _EMPTY      # (else it may be left out)
             continue
         if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
             continue

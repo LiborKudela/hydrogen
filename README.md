@@ -117,6 +117,7 @@ print(f"max |y − cos(ωt)| = {np.max(np.abs(y - np.cos(2*np.pi*t))):.3e}")
 | **fluid** | `FluidPort_phm` `(p, h, m_dot)` | `AmbientInlet`, `AmbientOutlet`, `PressureSource`, `PressureOutlet`, `PressureVessel`, `LoopBuffer`, `Splitter`, `MixingJunction`, `TwoPortSegment`, `StraightPipe`, `AdiabaticPump`, `Valve`, `ThrottleValve` |
 | **thermal** | `ThermalPort_TQ` `(T, Q_dot)` | `FixedTemperature`, `FixedHeatFlow`, `ConvectiveBoundary`, `ThermalConductor`, `FlatWall`, `CylindricalWall` (`TwoNodeWall` base) |
 | **power** | (fluid + thermal) | `ConjugatePipe` — a fluid pipe wrapped segment-by-segment in a metal wall |
+| **building** | weather wire, `RealSignal` | `Building` — indoor temperature and heating and cooling demand under real weather |
 | **control** | `RealSignal` | `Constant`, `Step`, `Ramp`, `Sine`, `Gain`, `Add`, `Sum`, `Product`, `Feedback`, `Limiter`, `Integrator`, `FirstOrder`, `PID` |
 
 The fluid library uses a **`(p, h, m_dot)`** port convention: mass flow `m_dot`
@@ -219,8 +220,11 @@ while running:
 stream.list_watched_names()                   # ['…p_in', '…seg0.m_dot_a_leak', …]
 ```
 
-**Control the run** at step boundaries (never mid-solve): `system.pause()`,
-`system.resume()`, `system.stop()`.
+**Control the run**: `system.pause()` and `system.resume()` act between steps.
+`system.stop()` ends a run or a stuck `initialise` at the next solver iteration
+and takes the unfinished step back, so `continue_run` can go on from there.
+Building a model does not react to it; `service.terminate()` ends the host
+process, all its ranks included.
 
 **Discover variables for a picker** with `system.var_tree()` — a nested tree whose
 nodes have a unique `path` (use as the UI key), a `leaf` flag, a `count` of
@@ -421,6 +425,7 @@ under the git-ignored `local_results/tutorials/`, overridable via
 | `h2_permeation_pressurize/` | Author a model, save JSON, run it locally and via a host |
 | `fem_sand_battery.py` | 3-D FEM sand battery coupled to a 1-D air pipe and a PID heater (pixi env) |
 | `sand_battery/` | A sand battery charged by photovoltaics, in the UI: geometry, mesh, power limiter, 3-D view (pixi env, internet once) |
+| `house_sand_battery/` | That battery heats a house by air: one fan and a three-way valve that keeps the intake temperature, in the UI (pixi env, internet once) |
 
 ## Benchmarks
 
@@ -522,6 +527,12 @@ needle, roughly in impact order:
   the multiples of `saveat` (or at the times of a list), interpolated through
   the step's own stages.  No extra solves, and the steps do not change.  Models
   with FEM blocks step onto the points instead.
+- **Run status in the record**: every recorded row also holds the simulation
+  time, step number, step size, wall time, progress, estimated time to finish
+  and relative simulation time.  Read them like a variable under the names in
+  `hydrogen.model.RUN_COLUMNS`, e.g. `model.series("__sim_dt__")`.  In the UI
+  drag them from a table into a timeseries, or use *Add run status* in the
+  chart's menu.
 - **Inputs are never stepped over**: `run(...)` checks every time-dependent
   input over the whole coming step and shortens it when the method would miss a
   change (`input_tol=0.01`: 1 % of the input's range; 0 = off).  Table rows

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Merger: two streams become one. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" fill="none"
+     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 22h18l18 18-18 18H8M44 40h26" stroke="#8fb3cf" stroke-width="10"/>
+  <path d="M8 22h18l18 18-18 18H8M44 40h26M61 32l9 8-9 8"/>
+</svg>

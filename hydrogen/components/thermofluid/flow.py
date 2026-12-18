@@ -393,6 +393,21 @@ class ClosedEnd(Model):
         return [self['m_dot_in'].symbol] # m_dot_in = 0
 
 
+def _dynamic_pressure(rho, w, mu, Dh):
+    """Signed dynamic pressure ``rho*|w|*w/2`` that a friction factor taken at
+    ``Re = rho*|w|*Dh/mu + 1`` belongs to.
+
+    The + 1 keeps ``f = 64/Re`` finite at rest.  With the same ``Re`` here the
+    two cancel and the laminar drop ``32*mu*L*w/Dh**2`` is exact at any ``w``.
+    With the plain ``rho*|w|*w/2`` the drop fell off as ``w**2`` below
+    ``Re = 1``: no slope at rest, so the flow in a pipe behind a shut valve was
+    left to the rounding of the pressures.  (Turbulent: changes by 1/Re.)
+    ``mu=None`` (a friction factor that does not depend on Re): the plain one.
+    """
+    creep = 0 if mu is None else mu / Dh
+    return (rho * abs(w) + creep) * w / 2
+
+
 class TwoPortSegment(Model):
     """One discrete control volume of a duct with continuity, momentum, and energy.
 
@@ -659,7 +674,7 @@ class TwoPortSegment(Model):
             p_in=self['p_in'].symbol, p_out=self['p_out'].symbol,
             A_in=self['A_in'].symbol, A_out=self['A_out'].symbol, A_avg=A_avg,
             rho_avg=rho_avg, w_in=w_in, w_out=w_out, w_avg=w_avg,
-            m_dot_avg=m_dot_avg, f_avg=f_avg, Dh_avg=Dh_avg,
+            m_dot_avg=m_dot_avg, f_avg=f_avg, Dh_avg=Dh_avg, mu_avg=mu_avg,
         )
 
         # Total wall-contact area over the `count` parallel segments, so the
@@ -714,7 +729,8 @@ class TwoPortSegment(Model):
         return eqs
 
     def _momentum_eq(self, *, p_in, p_out, A_in, A_out, A_avg, rho_avg,
-                     w_in, w_out, w_avg, m_dot_avg, f_avg, Dh_avg):
+                     w_in, w_out, w_avg, m_dot_avg, f_avg, Dh_avg,
+                     mu_avg=None):
         """Default momentum residual: distributed duct balance.
 
         Force balance on the control volume in the axial direction:
@@ -728,7 +744,8 @@ class TwoPortSegment(Model):
         Subclasses (e.g. `ThrottleValve`) override this to substitute a different
         pressure/flow relation while reusing every other segment equation.
         """
-        delta_P_friction = f_avg * (self['L'].symbol / Dh_avg) * (rho_avg * abs(w_avg) * w_avg / 2)
+        delta_P_friction = f_avg * (self['L'].symbol / Dh_avg) * _dynamic_pressure(
+            rho_avg, w_avg, mu_avg, Dh_avg)
         momentum_flux = m_dot_avg * (w_out - w_in)
         buoyancy_force = -G_const * (self['z_out'].symbol - self['z_in'].symbol) * A_avg * rho_avg
         return p_in * A_in - p_out * A_out - delta_P_friction * A_avg - momentum_flux + buoyancy_force
@@ -1896,7 +1913,8 @@ class SegmentedChannel(Model):
         single channel can carry many cells.  Subclasses (valves / pumps)
         override to substitute a different pressure/flow relation.  ``mu_avg`` is
         supplied for overrides whose closure is Reynolds-dependent (a
-        velocity-dependent local-loss ``K``); the base duct balance ignores it.
+        velocity-dependent local-loss ``K``) and for the friction at rest
+        (`_dynamic_pressure`).
 
         The ``p_avg*(A_out - A_in)`` term is the axial component of the pressure
         force the (tapered) wall exerts on the control volume.  It is identically
@@ -1907,7 +1925,8 @@ class SegmentedChannel(Model):
         pressure, a nozzle accelerates the flow -- exact in the differential
         limit (refine ``N`` for a strong taper).
         """
-        delta_P_friction = f_avg * (L / Dh_avg) * (rho_avg * abs(w_avg) * w_avg / 2)
+        delta_P_friction = f_avg * (L / Dh_avg) * _dynamic_pressure(
+            rho_avg, w_avg, mu_avg, Dh_avg)
         momentum_flux = m_dot_avg * (w_out - w_in)
         buoyancy_force = -G_const * (z_out - z_in) * A_avg * rho_avg
         p_avg = (p_in + p_out) / 2
@@ -2381,7 +2400,7 @@ class SegmentedChannel(Model):
         faces)."""
         Re = rho * abs(w) * Dh / mu + 1
         f = self._corr_template(self.f_factor_func, 'f', (Re, self.epsilon, Dh))
-        dp_fric = f * (L_mom / Dh) * (rho * abs(w) * w / 2)
+        dp_fric = f * (L_mom / Dh) * _dynamic_pressure(rho, w, mu, Dh)
         dp_grav = G_const * (zR - zL) * rho
         if self._face_inertia and der_w is not None:
             dp_uf = 0
@@ -3865,6 +3884,9 @@ class PressureSource(Model):
         p_set (signal, if `p_control`) - commanded supply pressure [Pa]
     """
 
+    #: Pressure difference, relative to the source, below which the isentropic
+    #: relation is written without entropies.
+    _DP_REST = 1e-3
     #: Velocity scale [m/s] smoothing |w| in the signed dynamic head.
     _W_EPS = 1e-2
 
@@ -3941,7 +3963,16 @@ class PressureSource(Model):
         # stays axial forward, so the two have opposite physical signs and
         # sum to zero.
         eq_w = self['m_dot_out'].symbol + rho_out * self['w_out'].symbol * self['A'].symbol
-        eq_isentropic = s_total - s_out
+        # Isentropic from the reservoir to the port: T ds = dh - v dp = 0.  Near
+        # rest as dh = v dp (mean of both ends, exact to third order): there the
+        # entropies agree to more digits than they are known to, and in a
+        # liquid their last digits are worth 1e-4 Pa of outlet pressure.
+        p_out, h_out = self['p_out'].symbol, self['h_out'].symbol
+        dp = p_src - p_out
+        near = 1 / (1 + (dp / (self._DP_REST * p_src)) ** 2)
+        v_mean = (1 / self.medium.rho_ph(p_src, h_total) + 1 / rho_out) / 2
+        eq_isentropic = (near * (h_total - h_out - v_mean * dp)
+                         + (1 - near) * T_src * (s_total - s_out))
         # Signed dynamic head w*|w|/2 (|w| smoothed by `_W_EPS`): with w**2/2
         # the balance had a mirror root (-w: the same speed back into the
         # reservoir) meeting the forward one at w = 0, where the Jacobian was

@@ -44,6 +44,7 @@ class HourlyData(Block):
         self.latitude, self.longitude, self.start = float(latitude), float(longitude), start
         self._begin = parse_start(start)
         self._years: dict = {}               # year -> (times from start, {signal: values})
+        self._known = None                   # (from, to, what `_range` gives there)
 
     def prepared_file(self):
         from ...online import cached_file
@@ -63,6 +64,8 @@ class HourlyData(Block):
 
     def _range(self, t0, t1):
         """Times and values that cover ``[t0, t1]`` [s from the start]."""
+        if self._known and self._known[0] <= t0 and t1 <= self._known[1]:
+            return self._known[2]            # (most calls: well inside one year)
         # an hour more: the first value of a year can be some minutes into it
         years = [(self._begin + timedelta(seconds=float(t) + h)).year
                  for t, h in ((t0, -3600.0), (t1, 3600.0))]
@@ -74,6 +77,10 @@ class HourlyData(Block):
             except RuntimeError:
                 if here[0] <= year <= here[1]:
                     raise                    # (the hour beyond may be missing)
+        if len(parts) == 1:
+            begin, end = ((datetime(years[0] + k, 1, 1, tzinfo=timezone.utc)
+                           - self._begin).total_seconds() for k in (0, 1))
+            self._known = begin + 3600.0, end - 3601.0, parts
         return parts
 
     def _series(self, name, t0, t1):

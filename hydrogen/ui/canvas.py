@@ -123,7 +123,9 @@ class Canvas(QtWidgets.QGraphicsView):
         self._system_derived: list[dict] = []  # whole-system derived variables
         self._objects: list[PlotItem] = []  # plot/table scene items
         self._scene = QtWidgets.QGraphicsScene(self)
-        self._scene.setSceneRect(-2000, -2000, 6800, 5200)
+        # around 0, growing with what is on it in all directions (`_grow_scene`)
+        self._scene.setSceneRect(self._SCENE_MIN)
+        self._scene.changed.connect(self._grow_scene)
         # The default BSP index caches each item's scene bounds. When a node is
         # resized, its child ports move (setPos) and the node is repositioned to
         # keep the grabbed corner fixed; the index can then hold stale bounds and
@@ -173,13 +175,62 @@ class Canvas(QtWidgets.QGraphicsView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
 
-    def fit_view(self):
-        """Zoom/pan so every placed component *and* plot/table object fits."""
+    #: the scene at least: centred on 0 [scene units]
+    _SCENE_MIN = QtCore.QRectF(-4000, -4000, 8000, 8000)
+    #: room beyond the outermost item
+    _SCENE_MARGIN = 2000.0
+    #: the backdrop's grid: a recentring moves by whole steps of it
+    GRID = 24
+
+    def _scene_rect_for(self, items: QtCore.QRectF) -> QtCore.QRectF:
+        """Centred on 0 and covering ``items`` with a margin."""
+        m = self._SCENE_MARGIN
+        half_w = max(self._SCENE_MIN.width() / 2, abs(items.left()) + m, abs(items.right()) + m)
+        half_h = max(self._SCENE_MIN.height() / 2, abs(items.top()) + m,
+                     abs(items.bottom()) + m)
+        return QtCore.QRectF(-half_w, -half_h, 2 * half_w, 2 * half_h)
+
+    def _grow_scene(self, *_args):
+        """Let the scene grow so nothing is ever off it (it never shrinks while
+        working: the view would jump)."""
+        items = self._scene.itemsBoundingRect()
+        if items.isNull():
+            return
+        want = self._scene_rect_for(items)
+        have = self._scene.sceneRect()
+        if not have.contains(want):
+            self._scene.setSceneRect(have.united(want))
+
+    def recentre(self) -> bool:
+        """Move everything so the middle of the components (the mean of their
+        centres; of the plots if there are none) is at 0, in whole grid steps.
+        One step of the undo history.  True if anything moved."""
+        nodes, overlays = self.nodes(), self.overlays()
+        centres = [n.sceneBoundingRect().center() for n in nodes] or [
+            o.scene_rect().center() for o in overlays]
+        if not centres:
+            return False
+        mean_x = sum(c.x() for c in centres) / len(centres)
+        mean_y = sum(c.y() for c in centres) / len(centres)
+        dx, dy = (-self.GRID * round(v / self.GRID) for v in (mean_x, mean_y))
+        if not dx and not dy:
+            return False
+        self._new_gesture()
+        for item in (*nodes, *overlays):
+            item.moveBy(dx, dy)
+        self._touched()
+        return True
+
+    def fit_view(self, recentre: bool = False):
+        """Zoom/pan so every placed component *and* plot/table object fits;
+        with ``recentre``, first move them all so their middle is at 0."""
         nodes = self.nodes()
         overlays = self.overlays()
         if not nodes and not overlays:
             self._on_status("Nothing to fit — canvas is empty.")
             return
+        if recentre:
+            self.recentre()
         rect = QtCore.QRectF()
         for node in nodes:
             box = node.sceneBoundingRect()
@@ -188,6 +239,8 @@ class Canvas(QtWidgets.QGraphicsView):
             box = obj.scene_rect()
             rect = box if rect.isNull() else rect.united(box)
         rect.adjust(-40, -40, 40, 40)   # breathing room around the bounds
+        # (a fit is a fresh start: the scene may shrink back to what is there)
+        self._scene.setSceneRect(self._scene_rect_for(self._scene.itemsBoundingRect()))
         self.fitInView(rect, QtCore.Qt.KeepAspectRatio)
         self._zoom = self.transform().m11()  # keep wheel-zoom clamping in sync
         self._rerender_objects()
@@ -537,6 +590,11 @@ class Canvas(QtWidgets.QGraphicsView):
         """Bring the wires in line with ``target``: some are missing that were
         there, or went with a node or with its old ports."""
         have = {wire_name(self._wire_dict(c)): c for c in self._connections}
+        wanted = {wire_name(cn) for cn in target}
+        for name, conn in list(have.items()):
+            if name not in wanted:           # (kept when its node's ports changed)
+                conn.remove()
+                del have[name]
         by_id = {n.comp_id: n for n in self.nodes()}
         self._connections = [conn for cn in target if (
             conn := have.get(wire_name(cn)) or self._make_wire(by_id, cn)) is not None]
@@ -1149,7 +1207,8 @@ class Canvas(QtWidgets.QGraphicsView):
             changed = node.sync_ports()
             self._on_status(
                 f"Updated '{node.comp_id}'"
-                + ("  (ports changed -> wires reset)" if changed else ""))
+                + ("  (ports changed: wires of ports that are gone removed)"
+                   if changed else ""))
             self._model_changed()
             if self._on_edited is not None:
                 self._on_edited(node)

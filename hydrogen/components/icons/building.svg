@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Building: a house with windows, and the sun on its roof. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" fill="none"
+     stroke="#1b1b1b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+  <g stroke="#e0a100"><circle cx="66" cy="13" r="6" fill="#ffd34d"/>
+    <path d="M55 13h-2M58 21l-2 2M66 24v2"/></g>
+  <path d="M14 36v36h52V36" fill="#f3ede2"/>
+  <path d="M6 42 40 14l34 28z" fill="#c8553d"/>
+  <rect x="21" y="48" width="13" height="11" fill="#bcd8ee"/>
+  <rect x="45" y="48" width="13" height="24" fill="#9d755d"/>
+</svg>

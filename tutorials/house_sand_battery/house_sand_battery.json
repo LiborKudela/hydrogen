@@ -1,0 +1,1127 @@
+{
+  "format": "hydrogen-ui-project",
+  "version": 2,
+  "hydrogen_version": "0.1.0",
+  "canvas": {
+    "nodes": [
+      {
+        "comp_id": "weather",
+        "type": "hydrogen.power.Weather",
+        "x": -1085.80665993472,
+        "y": -624.6911153721555,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "latitude": 49.2247,
+          "longitude": 16.5746,
+          "start": "2020-03-22 00:00",
+          "sunlight": "PVGIS",
+          "temperature": "PVGIS",
+          "wind": "PVGIS"
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {},
+        "derived_variables": []
+      },
+      {
+        "comp_id": "pv",
+        "type": "hydrogen.power.Photovoltaics",
+        "x": -755.666952555737,
+        "y": -182.86703347341034,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "peak_power": 8000.0,
+          "technology": "crystSi",
+          "mounting": "free",
+          "losses": 14.0,
+          "tracking": "fixed",
+          "tilt": 35.0,
+          "azimuth": 0.0
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "P": [
+            150.0,
+            39.44751657527368,
+            1
+          ]
+        },
+        "derived_variables": []
+      },
+      {
+        "comp_id": "T_limit",
+        "type": "hydrogen.control.Constant",
+        "x": -946.0595079700031,
+        "y": -88.38505881325501,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "k": 773.15,
+          "unit": "K"
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {},
+        "derived_variables": []
+      },
+      {
+        "comp_id": "limiter",
+        "type": "hydrogen.control.PID",
+        "x": -758.8060361145842,
+        "y": -13.553242232581127,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "kp": 0.02,
+          "ki": 0.0001,
+          "Tf": 60.0,
+          "y_start": 1.0,
+          "limited": true,
+          "y_min": 0.0,
+          "y_max": 1.0,
+          "Ni": 50.0
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "y": [
+            164.89963083441526,
+            28.059144312112924,
+            1
+          ],
+          "feedback": [
+            164.89963083441526,
+            55.23855493097324,
+            1
+          ]
+        },
+        "derived_variables": [],
+        "w": 164.89963083441535,
+        "h": 103.28886372416537
+      },
+      {
+        "comp_id": "heater_power",
+        "type": "hydrogen.control.Product",
+        "x": -510.3169684339948,
+        "y": -168.2363804123549,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "unit": "W"
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {},
+        "derived_variables": []
+      },
+      {
+        "comp_id": "battery",
+        "type": "hydrogen.power.SandBattery",
+        "x": -313.4343920722065,
+        "y": -141.98468493058368,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": "Air",
+        "params": {
+          "d_sand": 1.0,
+          "h_sand": 1.0,
+          "t_insulation": 0.5,
+          "n_pipes": 6,
+          "d_pipe": 0.025,
+          "pipe_ring": 0.65,
+          "n_rods": 6,
+          "d_rod": 0.03,
+          "rod_length": 0.8,
+          "rod_ring": 0.35,
+          "rod_angle": null,
+          "rod_fins": 6,
+          "rod_fin_length": 0.02,
+          "pipe_fins": 6,
+          "pipe_fin_length": 0.02,
+          "pipe_fin_height": 0.9,
+          "fin_thickness": 0.005,
+          "slice_only": true,
+          "probes": [
+            {
+              "__type__": "ProbePoint",
+              "name": "core",
+              "r": 0.0,
+              "angle": 0.0,
+              "z": 0.5
+            },
+            {
+              "__type__": "ProbePoint",
+              "name": "edge",
+              "r": 0.3,
+              "angle": 0.0,
+              "z": 0.5
+            }
+          ],
+          "T_init": 293.15,
+          "T_ambient": 293.15,
+          "h_ext": 8.0,
+          "sand_rho": 1600.0,
+          "sand_cp": 758.0,
+          "sand_cp_slope": 0.4,
+          "sand_k": 0.26,
+          "sand_k_slope": 0.0003,
+          "insulation_rho": 120.0,
+          "insulation_cp": 840.0,
+          "insulation_k": 0.037,
+          "insulation_k_slope": 0.0001,
+          "rod_rho": 7800.0,
+          "rod_cp": 500.0,
+          "rod_k": 20.0,
+          "fin_rho": 7850.0,
+          "fin_cp": 450.0,
+          "fin_k": 16.0,
+          "epsilon": 1e-05,
+          "n_segments": 8,
+          "mesh_size": 0.12,
+          "mesh_around": 6,
+          "mesh_fins": null,
+          "mesh_growth": 0.5,
+          "linear_solver": "krylov",
+          "p_init": 99750.0,
+          "ambient_signal": true
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "T_heater": [
+            0.0,
+            175.7432950889305,
+            -1
+          ],
+          "T_ambient": [
+            280.0,
+            21.60960441906235,
+            1
+          ],
+          "inlet": [
+            43.494254934561695,
+            206.0,
+            -1
+          ]
+        },
+        "derived_variables": []
+      },
+      {
+        "comp_id": "T_intake",
+        "type": "hydrogen.control.Constant",
+        "x": 254.88783301176636,
+        "y": -80.62842355627528,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "k": 303.15,
+          "unit": "K"
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {},
+        "derived_variables": []
+      },
+      {
+        "comp_id": "valve_control",
+        "type": "hydrogen.control.PID",
+        "x": 434.5919104905013,
+        "y": -20.261216305763284,
+        "rot": 0,
+        "mirror_x": true,
+        "mirror_y": false,
+        "medium": null,
+        "params": {
+          "kp": 0.0,
+          "ki": 0.0002,
+          "Tf": 60.0,
+          "y_start": 0.0,
+          "limited": true,
+          "y_min": 0.0,
+          "y_max": 1.0,
+          "Ni": 50.0
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "reference": [
+            78.14285158223353,
+            0.0,
+            1
+          ]
+        },
+        "derived_variables": []
+      },
+      {
+        "comp_id": "fan",
+        "type": "hydrogen.thermofluid.Fan",
+        "x": 533.0424506591247,
+        "y": 233.9474181603399,
+        "rot": 0,
+        "mirror_x": true,
+        "mirror_y": false,
+        "medium": "Air",
+        "params": {
+          "m_flow": 0.08,
+          "p_init": 99750.0
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {},
+        "derived_variables": [],
+        "w": 280.0,
+        "h": 124.94531334295942
+      },
+      {
+        "comp_id": "split",
+        "type": "hydrogen.thermofluid.Splitter",
+        "x": 266.413061666299,
+        "y": 249.27380225815682,
+        "rot": 90,
+        "mirror_x": true,
+        "mirror_y": false,
+        "medium": "Air",
+        "params": {
+          "K": 2,
+          "p_init": 99750.0
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "outlet_1": [
+            131.05906450490858,
+            0.0,
+            1
+          ],
+          "outlet_0": [
+            142.1878741636704,
+            78.0,
+            1
+          ],
+          "inlet": [
+            44.254349166566385,
+            0.0,
+            -1
+          ]
+        },
+        "derived_variables": []
+      },
+      {
+        "comp_id": "valve",
+        "type": "hydrogen.thermofluid.ThreeWayValve",
+        "x": 351.6856447734576,
+        "y": 90.90478571569727,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": "Air",
+        "params": {
+          "Kv": 400.0,
+          "D": 0.15,
+          "p_init": 99750.0,
+          "opening": 0.0
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "opening": [
+            64.01788206016369,
+            0.0,
+            1
+          ],
+          "inlet_b": [
+            64.01788206016369,
+            96.30643347726495,
+            1
+          ]
+        },
+        "derived_variables": [],
+        "w": 150.0,
+        "h": 96.30643347726499
+      },
+      {
+        "comp_id": "house",
+        "type": "hydrogen.building.Building",
+        "x": 747.9602126539776,
+        "y": -171.60378363620612,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": "Air",
+        "params": {
+          "length": 10.0,
+          "width": 8.0,
+          "storeys": 2,
+          "storey_height": 2.7,
+          "azimuth": 0.0,
+          "U_wall": 0.25,
+          "U_roof": 0.18,
+          "U_floor": 0.3,
+          "mass": "medium",
+          "wall_layers": null,
+          "roof_layers": null,
+          "floor_layers": null,
+          "floor_on": "ground",
+          "inner_walls": 2.0,
+          "inner_mass": 70000.0,
+          "furniture": 10000.0,
+          "windows_front": 0.25,
+          "windows_right": 0.15,
+          "windows_back": 0.1,
+          "windows_left": 0.15,
+          "U_window": 1.1,
+          "g_window": 0.55,
+          "panes": 2,
+          "frame": 0.25,
+          "wall_absorbs": 0.5,
+          "roof_absorbs": 0.8,
+          "emissivity": 0.9,
+          "albedo": 0.2,
+          "floor_absorbs": 0.6,
+          "sun_to_air": 0.1,
+          "infiltration": "from n50",
+          "n50": 2.0,
+          "shelter": "suburb",
+          "air_change": 0.3,
+          "ventilation": 0.3,
+          "heat_recovery": 0.0,
+          "gains": 3.0,
+          "gains_profile": "home",
+          "gains_radiant": 0.5,
+          "T_heat": 293.15,
+          "T_heat_night": null,
+          "T_cool": null,
+          "night": "22:00-06:00",
+          "clock": "01:00",
+          "P_heat": null,
+          "P_cool": null,
+          "set_points": "parameters",
+          "n_supply": 1,
+          "n_extract": 1,
+          "n_heat": 0,
+          "gain_signal": false,
+          "heat_radiant": 0.3,
+          "T_init": 293.15,
+          "n_nodes": 5
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {
+          "extract_0": [
+            55.64376532571495,
+            316.0,
+            -1
+          ],
+          "weather": [
+            0.0,
+            28.33300466599482,
+            -1
+          ],
+          "T_room": [
+            0.0,
+            55.53995369784104,
+            -1
+          ]
+        },
+        "derived_variables": []
+      },
+      {
+        "comp_id": "intake_sensor",
+        "type": "hydrogen.thermofluid.TemperatureSensor",
+        "x": 535.516842085289,
+        "y": 99.9258330288684,
+        "rot": 0,
+        "mirror_x": false,
+        "mirror_y": false,
+        "medium": "Air",
+        "params": {
+          "D": 0.15
+        },
+        "lock_ports": false,
+        "label_offsets": {
+          "title": [
+            0.0,
+            0.0
+          ],
+          "params": [
+            0.0,
+            0.0
+          ]
+        },
+        "ports": {},
+        "derived_variables": []
+      }
+    ],
+    "connections": [
+      {
+        "from": "weather.weather",
+        "to": "house.weather"
+      },
+      {
+        "from": "pv.P",
+        "to": "heater_power.u1"
+      },
+      {
+        "from": "T_limit.y",
+        "to": "limiter.reference"
+      },
+      {
+        "from": "battery.T_heater",
+        "to": "limiter.feedback"
+      },
+      {
+        "from": "limiter.y",
+        "to": "heater_power.u2"
+      },
+      {
+        "from": "heater_power.y",
+        "to": "battery.P_heat"
+      },
+      {
+        "from": "house.T_room",
+        "to": "battery.T_ambient"
+      },
+      {
+        "from": "T_intake.y",
+        "to": "valve_control.reference"
+      },
+      {
+        "from": "intake_sensor.y",
+        "to": "valve_control.feedback"
+      },
+      {
+        "from": "valve_control.y",
+        "to": "valve.opening"
+      },
+      {
+        "from": "house.extract_0",
+        "to": "fan.inlet"
+      },
+      {
+        "from": "fan.outlet",
+        "to": "split.inlet"
+      },
+      {
+        "from": "split.outlet_0",
+        "to": "battery.inlet"
+      },
+      {
+        "from": "split.outlet_1",
+        "to": "valve.inlet_b"
+      },
+      {
+        "from": "battery.outlet",
+        "to": "valve.inlet_a"
+      },
+      {
+        "from": "valve.outlet",
+        "to": "intake_sensor.inlet"
+      },
+      {
+        "from": "intake_sensor.outlet",
+        "to": "house.supply_0"
+      },
+      {
+        "from": "weather.weather",
+        "to": "pv.weather"
+      }
+    ],
+    "objects": [
+      {
+        "kind": "timeseries",
+        "x": 488.24283501110153,
+        "y": -549.615544774713,
+        "w": 520.0,
+        "h": 330.0,
+        "content": {
+          "title": "Room",
+          "traces": [
+            {
+              "full": "__derived__:house_T_room",
+              "label": "room",
+              "color": "#d62728",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e-273.15",
+                "variables": {
+                  "e": "house.T_room"
+                }
+              }
+            },
+            {
+              "full": "__derived__:house_T_out",
+              "label": "outdoors",
+              "color": "#7f7f7f",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e-273.15",
+                "variables": {
+                  "e": "house.T_out"
+                }
+              }
+            }
+          ],
+          "settings": {
+            "title": "Room",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "\u00b0C",
+            "time_unit": "auto"
+          }
+        }
+      },
+      {
+        "kind": "timeseries",
+        "x": 1024.8361362283426,
+        "y": -549.6155447747128,
+        "w": 520.0,
+        "h": 330.0,
+        "content": {
+          "title": "Electric heating still needed",
+          "traces": [
+            {
+              "full": "house.Q_heat",
+              "label": "electric heating",
+              "color": "#d62728",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true
+            }
+          ],
+          "settings": {
+            "title": "Electric heating still needed",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "W",
+            "time_unit": "auto"
+          }
+        }
+      },
+      {
+        "kind": "timeseries",
+        "x": 1055.9430107903968,
+        "y": -202.36834733332302,
+        "w": 520.0,
+        "h": 330.0,
+        "content": {
+          "title": "Heating energy since the start",
+          "traces": [
+            {
+              "full": "__derived__:house_E_heat",
+              "label": "electric heating",
+              "color": "#d62728",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e/3.6e6",
+                "variables": {
+                  "e": "house.E_heat"
+                }
+              }
+            }
+          ],
+          "settings": {
+            "title": "Heating energy since the start",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "kWh",
+            "time_unit": "auto"
+          }
+        }
+      },
+      {
+        "kind": "timeseries",
+        "x": -1330.1489155914676,
+        "y": 134.85055727235235,
+        "w": 520.0,
+        "h": 330.0,
+        "content": {
+          "title": "Battery: temperatures",
+          "traces": [
+            {
+              "full": "__derived__:battery_T_heater",
+              "label": "rods",
+              "color": "#d62728",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e-273.15",
+                "variables": {
+                  "e": "battery.T_heater"
+                }
+              }
+            },
+            {
+              "full": "__derived__:battery_T_sand",
+              "label": "sand, mean",
+              "color": "#8c564b",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e-273.15",
+                "variables": {
+                  "e": "battery.T_sand"
+                }
+              }
+            },
+            {
+              "full": "__derived__:intake_sensor_y",
+              "label": "air into the room",
+              "color": "#1f77b4",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e-273.15",
+                "variables": {
+                  "e": "intake_sensor.y"
+                }
+              }
+            }
+          ],
+          "settings": {
+            "title": "Battery: temperatures",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "\u00b0C",
+            "time_unit": "auto"
+          }
+        }
+      },
+      {
+        "kind": "timeseries",
+        "x": -237.10589100696006,
+        "y": 125.07553826764467,
+        "w": 520.0,
+        "h": 330.0,
+        "content": {
+          "title": "Battery: power",
+          "traces": [
+            {
+              "full": "pv.P",
+              "label": "PV, available",
+              "color": "#e0a100",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true
+            },
+            {
+              "full": "battery.P_heat",
+              "label": "into the rods",
+              "color": "#d62728",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true
+            },
+            {
+              "full": "battery.Q_gas",
+              "label": "to the air",
+              "color": "#1f77b4",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true
+            },
+            {
+              "full": "battery.Q_loss",
+              "label": "lost to the room",
+              "color": "#7f7f7f",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true
+            }
+          ],
+          "settings": {
+            "title": "Battery: power",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "W",
+            "time_unit": "auto"
+          }
+        }
+      },
+      {
+        "kind": "timeseries",
+        "x": -789.4334000055458,
+        "y": 130.95524811257982,
+        "w": 520.0,
+        "h": 330.0,
+        "content": {
+          "title": "Battery: stored energy",
+          "traces": [
+            {
+              "full": "__derived__:battery_E_stored",
+              "label": "stored",
+              "color": "#8c564b",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true,
+              "agg": {
+                "op": "formula",
+                "axis": "formula",
+                "expr": "e/3.6e6",
+                "variables": {
+                  "e": "battery.E_stored"
+                }
+              }
+            }
+          ],
+          "settings": {
+            "title": "Battery: stored energy",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "kWh",
+            "time_unit": "auto"
+          }
+        }
+      },
+      {
+        "kind": "table",
+        "x": -698.1654679188734,
+        "y": -706.0676741163744,
+        "w": 526.9013470736356,
+        "h": 364.8726624921747,
+        "content": {
+          "title": "Run",
+          "rows": [
+            {
+              "full": "__sim_progress__",
+              "label": "progress",
+              "unit": "%",
+              "description": "run progress",
+              "value": null
+            },
+            {
+              "full": "__sim_time__",
+              "label": "time",
+              "unit": "s",
+              "description": "simulation time",
+              "value": null
+            },
+            {
+              "full": "__run_wall__",
+              "label": "wall time",
+              "unit": "s",
+              "description": "run wall-clock time",
+              "value": null
+            },
+            {
+              "full": "__run_remaining__",
+              "label": "time to finish",
+              "unit": "s",
+              "description": "estimated wall-clock time left, from the average speed so far",
+              "value": null
+            },
+            {
+              "full": "__sim_dt__",
+              "label": "step size",
+              "unit": "s",
+              "description": "last time step size (dt)",
+              "value": null
+            },
+            {
+              "full": "__run_relative__",
+              "label": "relative time",
+              "unit": "\u00d7",
+              "description": "simulated time per wall-clock time, over the whole run",
+              "value": null
+            },
+            {
+              "full": "__sim_step__",
+              "label": "step",
+              "unit": "",
+              "description": "solver step index",
+              "value": null
+            }
+          ]
+        }
+      },
+      {
+        "kind": "field3d",
+        "x": -163.09720489875622,
+        "y": -724.8754822609476,
+        "w": 520.0,
+        "h": 560.0,
+        "content": {
+          "title": "3-D view",
+          "block": "battery.solid",
+          "field": "",
+          "mesh_only": false,
+          "mesh_by": "regions",
+          "hidden_surfaces": [],
+          "hidden_bundles": [],
+          "whole": true,
+          "hidden": [],
+          "edges": false,
+          "cmap": "plasma",
+          "celsius": true,
+          "range": [
+            20.0,
+            550.0
+          ],
+          "cut": "z",
+          "cut_at": 0.0,
+          "cut_angle": 45.0,
+          "cut_keep": true,
+          "flip": false,
+          "camera": [
+            [
+              1.1645677067296063,
+              4.201444416112473,
+              5.883944205032688
+            ],
+            [
+              1.817941665649414e-06,
+              2.5391578674316406e-05,
+              0.5
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ],
+            1.0662774368970707
+          ],
+          "crinkle": false,
+          "crinkle_mesh": true,
+          "perspective": false
+        }
+      },
+      {
+        "kind": "timeseries",
+        "x": 902.4159633431875,
+        "y": 265.8292515660324,
+        "w": 577.7921087523912,
+        "h": 296.40099770894915,
+        "content": {
+          "title": "FAN",
+          "traces": [
+            {
+              "full": "fan.P_el",
+              "label": "fan.P_el",
+              "color": "#1f77b4",
+              "width": 2.0,
+              "dash": "solid",
+              "visible": true
+            }
+          ],
+          "settings": {
+            "title": "FAN",
+            "legend": true,
+            "legend_pos": "bottom",
+            "title_size": 12,
+            "axis_size": 9,
+            "x_title": "time [s]",
+            "y_title": "W",
+            "time_unit": "auto"
+          }
+        }
+      }
+    ],
+    "system_derived": []
+  },
+  "sim_options": {
+    "instantiate": {
+      "cse": true,
+      "enable_blt": true,
+      "enable_var_scaling": true,
+      "max_remove_trival_passes": 5,
+      "max_remove_duplicate_passes": 5,
+      "max_remove_linear_block_passes": 3,
+      "numba": true
+    },
+    "initialise": {
+      "n": 1,
+      "relaxation": 1.0,
+      "tol": 1e-06,
+      "max_iter": 200,
+      "line_search": false
+    },
+    "simulate": {
+      "strategy": "kencarp4",
+      "stop_time": 345600.0,
+      "dt_start": 10.0,
+      "dt_min": 1e-09,
+      "dt_max": 1800.0,
+      "grow": 3.0,
+      "shrink": 0.5,
+      "max_retries": 20,
+      "relaxation": 1.0,
+      "tol": 1e-06,
+      "max_iter": 200,
+      "line_search": false,
+      "tol_local": 0.001,
+      "atol": 1.0
+    }
+  },
+  "media": {
+    "Air": {
+      "fluid": "air",
+      "disable_warnings": true,
+      "backend": "BICUBIC&HEOS",
+      "scalar_cache_maxsize": 1000,
+      "batch": true,
+      "tabulated": true
+    }
+  }
+}

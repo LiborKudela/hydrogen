@@ -209,12 +209,14 @@ class FieldsForm(QtWidgets.QWidget):
         for f, toggles, _, _ in self._rows:
             cond = f.get("relevant_when")
             visible = True
-            if isinstance(cond, dict):  # {sibling: value | [values]}
-                visible = all(
+            # {sibling: value | [values]}, all of them; a list of such: any of them
+            if isinstance(cond, dict):
+                cond = [cond]
+            if isinstance(cond, list):
+                visible = any(all(
                     self._sibling_value(k)
                     in (v if isinstance(v, (list, tuple)) else [v])
-                    for k, v in cond.items()
-                )
+                    for k, v in one.items()) for one in cond)
             # named-predicate conditions (str) are advisory -> always shown.
             for w in toggles:
                 w.setVisible(visible)
@@ -388,6 +390,8 @@ class ListEditor(QtWidgets.QWidget):
     def __init__(self, field: dict):
         super().__init__()
         self._item = field.get("item") or {}
+        # a list that may be left out: empty means None, not an empty list
+        self._optional = bool(field.get("nullable")) and not field.get("required", False)
         self._entries: list[tuple] = []
 
         v = QtWidgets.QVBoxLayout(self)
@@ -398,7 +402,8 @@ class ListEditor(QtWidgets.QWidget):
         add.clicked.connect(lambda: self._add())
         v.addWidget(add, alignment=QtCore.Qt.AlignLeft)
 
-        self._add()  # seed one element, like spec_template does
+        if not self._optional:
+            self._add()  # seed one element, like spec_template does
 
     def _add(self, value=None):
         row = QtWidgets.QWidget()
@@ -440,6 +445,8 @@ class ListEditor(QtWidgets.QWidget):
         """Rebuild the rows from a serialized list so existing values (e.g. a
         Pipe's ``layers`` with their permeation models) round-trip back into the
         editor instead of falling back to the default seeded element."""
+        if values is None and self._optional:
+            values = []
         if not isinstance(values, list):
             return
         while self._entries:                       # drop the current rows
@@ -451,4 +458,4 @@ class ListEditor(QtWidgets.QWidget):
         self.changed.emit()
 
     def value(self):
-        return [getter() for _, getter in self._entries]
+        return [getter() for _, getter in self._entries] or (None if self._optional else [])

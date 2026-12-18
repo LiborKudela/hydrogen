@@ -754,3 +754,55 @@ def test_random_edits_back_and_forth(win, seed):
         win._redo_act.trigger()
         assert diff(win._project_state(), state) is None
     assert not win._redo_act.isEnabled()
+
+
+def test_fit_view_brings_the_middle_to_0_in_one_undo_step(win):
+    a, b, c = _system(win)
+    for node in (a, b, c):
+        node.moveBy(5000.0, -7000.0)             # far off the first size of the canvas
+    win._canvas._touched()
+    win._flush_edits()
+    canvas = win._canvas
+    QtWidgets.QApplication.processEvents()      # (the scene grows on its signal `changed`)
+    assert canvas.sceneRect().contains(canvas.scene().itemsBoundingRect())
+    _check(win, lambda: canvas.fit_view(recentre=True))
+    canvas.fit_view(recentre=True)
+    win._flush_edits()
+    centres = [n.sceneBoundingRect().center() for n in canvas.nodes()]
+    middle = sum(p.x() for p in centres) / 3, sum(p.y() for p in centres) / 3
+    assert all(abs(v) <= canvas.GRID / 2 for v in middle)
+    n = _entries(win)
+    canvas.fit_view(recentre=True)               # in the middle already: no edit
+    win._flush_edits()
+    assert _entries(win) == n
+    view = canvas.mapToScene(canvas.viewport().rect()).boundingRect()
+    for node in canvas.nodes():
+        assert view.contains(node.sceneBoundingRect())
+
+
+def test_ports_that_go_take_only_their_own_wires(win):
+    """Switching off one input of a block keeps the wires of its other ports."""
+    c = win._canvas
+    weather = _add(win, "hydrogen.power.WeatherFromSignals", 0)
+    t, g = _add(win, "hydrogen.control.Constant", -400, -100), \
+        _add(win, "hydrogen.control.Constant", -400, 100)
+    pv = _add(win, "hydrogen.power.Photovoltaics", 400)
+    for (a, pa), (b, pb) in (((t, "y"), (weather, "T")), ((g, "y"), (weather, "G")),
+                             ((weather, "weather"), (pv, "weather"))):
+        c.begin_connection(_port(a, pa), QtCore.QPointF())
+        c.finish_connection(_port(b, pb).scene_center())
+        win._flush_edits()
+    assert len(c.connections()) == 3
+
+    def only_T():
+        weather.params = {**(weather.params or {}), "signals": "T"}
+        assert weather.sync_ports()
+        c._model_changed()
+
+    _check(win, only_T)
+    only_T()
+    win._flush_edits()
+    wires = {c._wire_dict(w)["to"] for w in c.connections()}
+    assert wires == {f"{weather.comp_id}.T", f"{pv.comp_id}.weather"}
+    assert all(w.scene() is c.scene() for w in c.connections())
+    assert sum(isinstance(i, type(c.connections()[0])) for i in c.scene().items()) == 2

@@ -31,6 +31,7 @@ _JSON_SCALAR = (int, float, str, bool, type(None))
 
 def _value_classes() -> dict:
     """Lazy ``{__type__ name -> class}`` for every serializable value object."""
+    from ..components.building.house import BuildingLayer
     from ..components.materials import WallMaterial
     from ..components.power.sand_battery import ProbePoint
     from ..components.thermofluid.assemblies import WallLayer
@@ -59,6 +60,7 @@ def _value_classes() -> dict:
         SuddenExpansion,
         SuddenContraction,
         ProbePoint,
+        BuildingLayer,
     )
     return {c.__name__: c for c in classes}
 

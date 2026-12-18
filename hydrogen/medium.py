@@ -262,15 +262,29 @@ class CoolPropMedium:
 
     @functools.lru_cache(maxsize=1)
     def set_state_ph(self, p, h):
-        self.abstarct_state_ph.update(CP.HmassP_INPUTS, h, p)
+        try:
+            self.abstarct_state_ph.update(CP.HmassP_INPUTS, h, p)
+        except Exception:
+            # the state is now invalid: forget the last good one, or a repeat
+            # of it would be skipped
+            self.set_state_ph.cache_clear()
+            raise
 
     @functools.lru_cache(maxsize=1)
     def set_state_pT(self, p, T):
-        self.abstarct_state_pT.update(CP.PT_INPUTS, p, T)
+        try:
+            self.abstarct_state_pT.update(CP.PT_INPUTS, p, T)
+        except Exception:
+            self.set_state_pT.cache_clear()
+            raise
 
     @functools.lru_cache(maxsize=1)
     def set_state_ps(self, p, s):
-        self.abstarct_state_ps.update(CP.PSmass_INPUTS, p, s)
+        try:
+            self.abstarct_state_ps.update(CP.PSmass_INPUTS, p, s)
+        except Exception:
+            self.set_state_ps.cache_clear()
+            raise
 
     # --- batch infrastructure ---------------------------------------------------------
     #

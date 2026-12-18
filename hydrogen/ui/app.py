@@ -351,6 +351,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # A streaming run keeps advancing on the host even with every window
         # closed, so these stay meaningful. Driven by the pump's phaseChanged.
         self._starting = False              # a toolbar-launched run is building
+        self._launches = 0                  # the session's count before it
+        self._config_workers = set()        # sending settings to the host
         self._run_worker = None             # keep the launch worker alive
         self._diag_window = None            # solver diagnostics viewer (singleton)
         self._geometry_editors: list = []   # (at most one)
@@ -361,8 +363,9 @@ class MainWindow(QtWidgets.QMainWindow):
             "While running this pauses/resumes the live run.")
         self._runctl_btn.clicked.connect(self._on_runctl)
         self._stop_btn = QtWidgets.QPushButton("Stop")
-        self._stop_btn.setToolTip("Stop the running simulation (the built model "
-                                  "stays alive for another run).")
+        self._stop_btn.setToolTip("Stop the build, the initialisation or the run. "
+                                  "After a run or an initialisation the built model "
+                                  "stays alive for another run; a build starts over.")
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self._stop_run)
         self._live.phaseChanged.connect(self._on_run_phase)
@@ -372,8 +375,9 @@ class MainWindow(QtWidgets.QMainWindow):
         clear.clicked.connect(self._canvas.clear_nodes)
 
         fit = QtWidgets.QPushButton("Fit view")
-        fit.setToolTip("Zoom/pan so all placed components fit the view.")
-        fit.clicked.connect(self._canvas.fit_view)
+        fit.setToolTip("Move all components so their middle is the middle of the canvas, "
+                       "then zoom and pan so they all fit the view.")
+        fit.clicked.connect(lambda: self._canvas.fit_view(recentre=True))
 
         markers = QtWidgets.QToolButton()
         markers.setText("Markers ▾")
@@ -990,7 +994,7 @@ class MainWindow(QtWidgets.QMainWindow):
             template = dict(spec["template"])
             if node.params is not None:
                 template["params"] = node.params
-            if spec["needs_medium"]:
+            if spec["needs_medium"] or (spec.get("medium_optional") and node.medium):
                 key = node.medium or "Hydrogen"
                 template["medium"] = key
                 # Pull the shared definition from the project media table; a key
@@ -1017,8 +1021,11 @@ class MainWindow(QtWidgets.QMainWindow):
         """Medium keys currently referenced by canvas components."""
         keys: set[str] = set()
         for node in self._canvas.nodes():
-            if hd.component_spec(node.type_name)["needs_medium"]:
+            spec = hd.component_spec(node.type_name)
+            if spec["needs_medium"]:
                 keys.add(node.medium or "Hydrogen")
+            elif spec.get("medium_optional") and node.medium:
+                keys.add(node.medium)
         return keys
 
     def _media_from_nodes(self) -> dict:
@@ -1089,8 +1096,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if (self._session.built
                 and self._session.run_phase in ("paused", "finished", "stopped")):
             patch = run_config_patch(self._sim_options)
-            self._session.push_run_config(
-                patch, log=lambda m, level="status": self._record_log(m, level))
+            worker = _SessionWorker(        # (the host may take its time)
+                lambda log: self._session.push_run_config(patch, log=log))
+            worker.logged.connect(self._record_log)
+            # (it may be possible to go on afterwards)
+            worker.done.connect(lambda _result: self._update_runctl())
+            worker.finished.connect(lambda: self._config_workers.discard(worker))
+            worker.finished.connect(worker.deleteLater)
+            self._config_workers.add(worker)
+            worker.start()
         self._update_runctl()
 
     def _simulate(self):
@@ -1135,7 +1149,9 @@ class MainWindow(QtWidgets.QMainWindow):
                       and self._session.can_steering_resume(system, inst_kw))
         # Once the run is actually live, drop any 'starting' state so the button
         # flips straight to Pause (the launch worker's done signal may lag).
-        if phase in ("running", "paused"):
+        # (an earlier run may still be ending: only a new launch counts)
+        if (phase in ("running", "paused")
+                and self._session.run_serial != self._launches):
             self._starting = False
         # Settings: editable when idle, paused, or finished/stopped (continuable
         # or not — extending stop_time may enable resume).
@@ -1147,7 +1163,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._sim_settings_btn.setEnabled(True)
             self._sim_settings_btn.setToolTip(
                 "Edit instantiate / initialise / simulate options.")
-        if phase == "running":
+        if self._starting:
+            self._runctl_btn.setText("… Starting")
+            self._runctl_btn.setEnabled(False)
+            self._stop_btn.setEnabled(True)
+        elif phase == "running":
             self._runctl_btn.setText("Pause")
             self._runctl_btn.setEnabled(True)
             self._stop_btn.setEnabled(True)
@@ -1158,10 +1178,6 @@ class MainWindow(QtWidgets.QMainWindow):
         elif can_resume:
             self._runctl_btn.setText("Resume")
             self._runctl_btn.setEnabled(True)
-            self._stop_btn.setEnabled(False)
-        elif self._starting:
-            self._runctl_btn.setText("… Starting")
-            self._runctl_btn.setEnabled(False)
             self._stop_btn.setEnabled(False)
         else:                                # idle / stale / finished / stopped
             self._runctl_btn.setText("Run")
@@ -1208,7 +1224,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start_run_from_toolbar()
 
     def _stop_run(self):
-        self._session.stop_run()
+        """Stop a build, an initialisation or a run; never waits for the host."""
+        done = self._session.stop()
+        if done == "stopping":
+            self._set_status("Stopping… (press Stop again to end the simulation "
+                             "process at once; the model is then built anew)")
+        elif done == "ended":
+            self._record_log("simulation process ended — the next run builds the "
+                             "model anew.", "status")
+            self._set_status("Stopped. The next run builds the model anew.")
+            self._update_runctl()
 
     def _start_run_from_toolbar(self):
         """Build (if needed) and launch a streaming run straight from the
@@ -1253,6 +1278,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for node in nodes:                   # the run needs it too: show how it goes
             self._prepare(node)
         self._starting = True
+        self._launches = self._session.run_serial
+        self._session.begin()                # Stop works from here on
         self._update_runctl()
         self._set_status("Building / starting simulation…")
         self._record_log("\n— run launched from the toolbar —", "status")
@@ -1273,6 +1300,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._live.notify_model_ready()
 
     def _on_toolbar_run_started(self, _ack):
+        self._session.end()
         self._starting = False
         self._run_worker = None
         self._on_live_run_started()
@@ -1281,9 +1309,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_runctl()
 
     def _on_toolbar_run_failed(self, kind: str, message: str):
+        self._session.end()
         self._starting = False
         self._run_worker = None
-        self._set_status(f"Run failed: {kind}: {message}")
+        if kind == "Cancelled":
+            self._record_log("stopped before the run began.", "status")
+            self._set_status("Stopped." if self._session.built else
+                             "Stopped. The next run builds the model anew.")
+        else:
+            self._set_status(f"Run failed: {kind}: {message}")
         self._update_runctl()
 
     # --- solver diagnostics ----------------------------------------------- #
@@ -1345,6 +1379,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self._session.can_continue:
             return
         self._starting = True
+        self._launches = self._session.run_serial
+        self._session.begin()
         self._update_runctl()
         self._set_status("Continuing simulation…")
         self._record_log("\n— run continued from toolbar —", "status")
@@ -1355,6 +1391,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # continue_run is fire-and-forget on the host; poll handles phase.
         def done(_):
+            self._session.end()
             self._starting = False
             if self._session.run_active:            # a short run may be over
                 self._set_status("Simulation running — use Pause/Stop to steer it.")
@@ -1373,6 +1410,7 @@ class MainWindow(QtWidgets.QMainWindow):
             event.ignore()                   # it has an unsaved script
             return
         self._edit_timer.stop()
+        self.hide()                          # ending a busy host takes a moment
         self._preparer.shutdown()
         self._live.shutdown()
         self._session.shutdown()

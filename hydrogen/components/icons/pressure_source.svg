@@ -3,6 +3,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60" fill="none"
      stroke="#1b1b1b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
   <circle cx="28" cy="30" r="20" fill="#cfe2f3"/>
-  <text x="28" y="37" font-family="sans-serif" font-size="22" font-weight="bold" text-anchor="middle" fill="#2f6db5" stroke="none">p</text>
+  <g id="upright">
+    <text x="28" y="37" font-family="sans-serif" font-size="22" font-weight="bold" text-anchor="middle" fill="#2f6db5" stroke="none">p</text>
+  </g>
   <path d="M51 30H74M70 26L74 30L70 34" stroke="#2f6db5" stroke-width="2.4"/>
 </svg>

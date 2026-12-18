@@ -12,6 +12,7 @@ thermofluid/
 ├── __init__.py     # public API re-exports
 ├── ports.py        # typed connectors (FluidPort_phm, ThermalPort_TQ, PermeationPort_pN)
 ├── flow.py         # compressible-flow components
+├── ducts.py        # fan with a given flow, merger of streams
 ├── walls.py        # lumped wall conduction + thermal boundaries
 ├── permeation.py   # permeation materials, flux models + partial-pressure boundary
 ├── assemblies.py   # composites (Pipe = flow pipe + per-segment wall stack)
@@ -46,6 +47,17 @@ orthogonal flags that toggle structure: `multiphase`, `heat_port` (exposes a
 `wall` `ThermalPort_TQ`), and `leaky` (exposes a `leak` `PermeationPort_pN`).
 Per-segment ports are collected via `pipe.segment_wall_ports` /
 `pipe.segment_leak_ports`.
+
+## Ducts (`ducts.py`)
+
+- **`Fan`** moves a given mass flow (parameter, or signal `m_set`) of any gas against whatever
+  pressure the line needs, also none at all. For small pressure rises.
+- **`Merger`** joins `K` streams into one with the mixed enthalpy, the counterpart of `Splitter`. Flow
+  directions are fixed; for flows that reverse use `MixingJunction`.
+
+`ThreeWayValve` (in `assemblies.py`) mixes two streams by one `opening` signal: two `ThrottleValve`s,
+one open by `opening`, the other by `1 - opening`, and a `Merger`. To keep the temperature of the
+mixture, put a `TemperatureSensor` behind it and let a `PID` set `opening`; see `tutorials/house_sand_battery`.
 
 ## Walls (`walls.py`)
 

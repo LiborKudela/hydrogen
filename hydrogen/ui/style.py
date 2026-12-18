@@ -39,6 +39,7 @@ _KIND_COLORS = {
     "thermal_tq": "#d62728",     # red    -- thermal (T/Q)
     "permeation_pn": "#9467bd",  # purple -- permeation (p_partial/N)
     "signal_real": "#2ca02c",    # green  -- scalar control signal
+    "weather": "#e0a100",        # yellow -- all of the weather
 }
 _KIND_FALLBACK = ["#ff7f0e", "#17becf", "#8c564b", "#e377c2", "#7f7f7f"]
 _KIND_EXTRA: dict[str, str] = {}

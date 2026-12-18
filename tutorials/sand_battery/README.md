@@ -28,10 +28,12 @@ What happens in the 48 simulated hours:
 
 ## Where the power comes from
 
-`pv` is a `PhotovoltaicsPVGIS`: 5 kW of panels at the Faculty of Mechanical Engineering in Brno.
-PVGIS, a service of the European Commission, calculates from satellite images what they
-gave in each hour. Simulation time 0 is `start`, in UTC. Change `latitude`, `longitude`
-or `start` in the properties: the new data is fetched at once.
+`pv` is a `Photovoltaics`: 5 kW of panels at the Faculty of Mechanical Engineering in Brno,
+fixed, 35° to the south. It calculates what they give from the wire of `weather`, the way
+PVGIS (a service of the European Commission) does. `weather` takes the sunlight, temperature
+and wind from PVGIS, from satellite images, and the rest from NASA POWER; its properties have
+a source for each. Simulation time 0 is `start` of `weather`, in UTC. Change `latitude`,
+`longitude` or `start` there: the new data is fetched at once.
 
 The rods must not get too hot, so a controller throttles the power:
 
@@ -157,10 +159,10 @@ and `edge`.
 ## Things to try
 
 * More or longer rods (`n_rods`, `rod_length`): how much more of the solar power fits in?
-* A winter day: `start` of `pv` = `2020-12-20 06:00`.
+* A winter day: `start` of `weather` = `2020-12-20 06:00`.
 * A higher `T_limit`.
-* The weather of the same days: add `WeatherOpenMeteo` or `WeatherNASAPower` with the same `start` and drag its signals
-  into a chart.
+* The weather of the same days: drag the signals of `weather` into a chart.
+* Panels that turn with the sun: `tracking` of `pv`.
 * Half the pipes (`n_pipes` 4): how much slower is the discharge?
 * Less pressure (`p_source` of `air_supply`): below some flow the air in the pipes
   turns laminar and takes up much less heat.

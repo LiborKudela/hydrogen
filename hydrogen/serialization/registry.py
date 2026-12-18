@@ -775,7 +775,7 @@ def _constructor_info(cls: type):
         if pname == "self":
             continue
         if pname == "medium":
-            needs_medium = True
+            needs_medium = p.default is p.empty
             continue
         if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
             continue
@@ -862,6 +862,9 @@ def _component_entry(obj: type) -> dict:
         "category": category_of(obj),
         "summary": _first_doc_line(obj),
         "needs_medium": needs_medium,
+        # takes one for some of its functions only (its `medium` has a default)
+        "medium_optional": not needs_medium and "medium" in inspect.signature(
+            obj.__init__).parameters,
         # UI symbol declared on the class as ``UI_ICON`` (filename in
         # ``hydrogen/components/icons/``); ``None`` -> generic box rendering.
         "icon": getattr(obj, "UI_ICON", None),
@@ -1026,11 +1029,14 @@ def _field_placeholder(field: dict):
 
     Required scalars are ``None``; optional fields carry their default; object
     fields recurse into a nested :func:`value_template` (a required object) or
-    ``None`` (an optional/nullable one); list-of-object fields seed one element.
+    ``None`` (an optional/nullable one); list-of-object fields seed one element,
+    but not a nullable list: there an example would replace what ``None`` means.
     """
     ftype = field.get("type")
     required = field.get("required", False)
     if ftype == "list":
+        if field.get("nullable") and not required:
+            return field.get("default")
         item = field.get("item") or {}
         if item.get("type") == "object" and item.get("value_type"):
             return [value_template(item["value_type"])]

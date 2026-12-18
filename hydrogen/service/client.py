@@ -26,8 +26,9 @@ Design (actor / request-reply over one socket):
 * :class:`HostService` is the *connection*: it hands out :class:`SystemProxy`
   handles (one per loaded model) and owns ``shutdown``.
 * :class:`SystemProxy` mirrors the model lifecycle (``instantiate`` ->
-  ``initialise`` -> ``run``), in-flight run control (``stop`` / ``pause`` /
-  ``resume``, honoured at step boundaries), live parameter edits
+  ``initialise`` -> ``run``), control of what is under way (``stop``, honoured
+  within a solver iteration, also by ``initialise``; ``pause`` / ``resume``, at
+  step boundaries), live parameter edits
   (``set_param`` / ``set_params``, also honoured mid-run at step boundaries;
   discover names with ``list_params``) plus reads: streamed events
   (``events`` / ``poll_events``), on-demand variable streams (``vars_stream``
@@ -184,6 +185,8 @@ class _Conn:
         except OSError as exc:
             raise HostConnectionError(f"failed to send {cmd!r}: {exc}") from exc
         if not ev.wait(timeout):
+            with self._state_lock:
+                self._waiters.pop(mid, None)
             raise TimeoutError(f"timed out waiting for reply to {cmd!r}")
         msg = self._results.pop(mid)
         if msg.get("status") == "error":
@@ -258,6 +261,11 @@ class _Conn:
             yield msg
 
     def close(self):
+        try:
+            # (`close` alone tells the host nothing while the reader waits in recv)
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self._sock.close()
         except OSError:
@@ -477,6 +485,11 @@ class Stream:
             # see a frame where this column is still missing).
             self._drain_until(added)
         return added
+
+    def watch_all(self, names) -> list:
+        """Like :meth:`watch`, in one request.  A running host answers between
+        two steps, so this takes one step instead of one per name."""
+        return self._ensure_watched_many(names)
 
     def _ensure_watched_many(self, names) -> list:
         """Register several ``names`` on the host in a *single* round-trip.
@@ -782,7 +795,15 @@ class SystemProxy:
         )
 
     def stop(self):
-        """Request a cooperative stop; honoured at the next step boundary."""
+        """Stop what the host does with this model: an ``initialise``, a
+        ``step`` or a ``run``, at the next solver iteration.
+
+        Returns at once.  The stopped call raises :class:`HostError` with the
+        kind ``"Interrupted"``; a streamed run ends with its ``done`` event in
+        the phase ``"stopped"``, at its last accepted step, from where
+        ``continue_run`` can go on.  The model stays built.  ``load_json`` and
+        ``instantiate`` do not react: see :meth:`HostService.terminate`.
+        """
         return self._conn.call("stop", system_id=self.system_id)
 
     def pause(self):
@@ -822,9 +843,10 @@ class SystemProxy:
             "continue_run", system_id=self.system_id,
             stream=stream, every=every, delay=delay, **kw)
 
-    def close(self):
-        """Free this model on the host (the connection stays open)."""
-        return self._conn.call("close", system_id=self.system_id)
+    def close(self, timeout=None):
+        """Free this model on the host (the connection stays open), stopping
+        first what it does with it."""
+        return self._conn.call("close", timeout=timeout, system_id=self.system_id)
 
     # --- parameters -------------------------------------------------------
 
@@ -1058,7 +1080,8 @@ class HostService:
         return self._conn.call("list_systems")
 
     def shutdown(self, timeout=10.0):
-        """Tell the host to exit, close the socket, and reap the process."""
+        """Tell the host to exit, stopping what it does, close the socket and
+        reap the process; one that does not react is ended after ``timeout``."""
         try:
             self._conn.call("shutdown", timeout=timeout)
         except (HostError, HostConnectionError, TimeoutError):
@@ -1068,26 +1091,17 @@ class HostService:
             try:
                 self._proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                self.terminate()
 
     def terminate(self, timeout=5.0):
-        """Force-kill the host process immediately, without a graceful round-trip.
+        """End the host process (all its ranks) now, whatever it is doing.
 
-        Used to *abort* an in-flight, non-interruptible call (e.g. a long
-        ``instantiate``): the host handles one command at a time, so it can't
-        read a ``shutdown``/``stop`` while it is busy compiling.  Closing the
-        socket wakes any blocked client call (it returns a connection error),
-        and killing the process stops the compute.
+        For what does not react to ``stop``: building and compiling a model, or
+        a library call that takes too long.  Any blocked client call returns
+        with a connection error.
         """
-        self._conn.close()        # wakes blocked call()s with a connection error
-        try:
-            self._proc.kill()
-        except Exception:
-            pass
-        try:
-            self._proc.wait(timeout=timeout)
-        except Exception:
-            pass
+        self._conn.close()
+        _end_process(self._proc, self.workers, timeout)
 
     def __enter__(self):
         return self
@@ -1095,6 +1109,23 @@ class HostService:
     def __exit__(self, *exc):
         self.shutdown()
         return False
+
+
+def _end_process(proc, workers, timeout=5.0):
+    """End a host process at once."""
+    try:
+        if workers > 1:
+            # the launcher ends the ranks when told to; killed, it could not
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        proc.kill()
+        proc.wait(timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def start_host(
@@ -1107,6 +1138,7 @@ def start_host(
     env: dict | None = None,
     launcher_args: list | None = None,
     quiet: bool = True,
+    cancel: threading.Event | None = None,
 ) -> HostService:
     """Start a hydrogen host process and return a connected :class:`HostService`.
 
@@ -1124,6 +1156,9 @@ def start_host(
     avoids them being echoed twice.  Set ``quiet=False`` to also see the host
     console directly.  Host stderr is always inherited so tracebacks are visible
     if it crashes during startup.
+
+    Setting ``cancel`` from another thread gives up the start: the process is
+    ended and :class:`HostConnectionError` raised.
     """
     python = python or sys.executable
 
@@ -1164,8 +1199,11 @@ def start_host(
                         f"hydrogen host exited (code {proc.returncode}) before "
                         f"accepting a connection; command was: {' '.join(cmd)}"
                     )
+                if cancel is not None and cancel.is_set():
+                    _end_process(proc, workers)
+                    raise HostConnectionError("the start of the host was cancelled")
                 if time.time() > deadline:
-                    proc.kill()
+                    _end_process(proc, workers)
                     raise TimeoutError(
                         f"hydrogen host did not start within {connect_timeout}s"
                     )

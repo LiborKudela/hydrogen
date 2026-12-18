@@ -5,6 +5,9 @@ Architecture (the actor model from the design discussion):
 * **One model-owning thread** (the main thread on rank 0) drives every model:
   it reads commands, executes them, and -- crucially -- is the *only* thread
   that touches model state.  This is what keeps the whole thing MPI-safe.
+* **One reader thread** (`_Inbox`) always listens to the client, also while the
+  main thread solves.  It answers ``stop`` at once and marks the work that was
+  asked for before it as no longer wanted; everything else waits its turn.
 * **One writer thread** (`_EventBus`) owns all socket *writes*.  Replies,
   status, logs, and variable-stream chunks are pushed onto a queue from the
   main thread and serialised out by the writer.  Nothing else writes to the
@@ -14,10 +17,13 @@ Architecture (the actor model from the design discussion):
   flushes each stream's newly-recorded rows (with time points) every step, so a
   UI can chart any data at any moment.  ``scope="all"`` backfills history first,
   ``scope="new"`` streams only from the open point onward.
-* **Cooperative control**: a `run` honours `stop` / `pause` / `resume` only at
-  step boundaries.  The run loop polls the command socket between steps (never
-  mid-solve); a pause parks the loop there (model state frozen) until a resume
-  or stop arrives, so the same rule extends cleanly to MPI collectives later.
+* **Cooperative control**: ``stop`` ends an `initialise`, a `step` or a `run`
+  at the next Newton iteration (`hydrogen.interrupt`; a step cut short is taken
+  back, so a run can be continued).  `pause` / `resume` act between steps: a
+  pause parks the loop there (model state frozen) until a resume or stop.
+  Building a model and compiling cannot be stopped from inside; for those, and
+  for anything else that does not react, the client ends the process.
+* **No orphans**: a host whose client is gone ends itself, whatever it is doing.
 
 MPI seam
 --------
@@ -34,11 +40,11 @@ this engages and the host is a plain single process.
 from __future__ import annotations
 
 import argparse
+import collections
 import logging
 import json
 import os
 import re
-import selectors
 import socket
 import sys
 import threading
@@ -48,6 +54,7 @@ import queue as _queue
 
 import numpy as np
 
+from .. import interrupt
 from ..model import Model, match_name_index, match_name_indices
 from .protocol import ProtocolError, pack_array, recv_msg, send_msg
 
@@ -111,6 +118,84 @@ class _EventBus:
     def close(self):
         self._q.put(None)
         self._thread.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# Inbound commands (a thread of its own reads the socket)
+# ---------------------------------------------------------------------------
+
+#: Seconds a host whose client is gone may take to finish by itself.
+ORPHAN_S = 10.0
+#: Seconds a new host waits for its client.
+ACCEPT_S = 120.0
+
+
+class _Inbox:
+    """The client's commands in order, and which of them it took back.
+
+    ``stop`` and ``close`` take back all that was asked for the same system
+    before them, ``shutdown`` and a lost connection all of it: the work going
+    on (:meth:`start`) sees it at once in :meth:`stop_asked`."""
+
+    def __init__(self, sock: socket.socket, bus: _EventBus):
+        self._sock, self._bus = sock, bus
+        self._messages: collections.deque = collections.deque()
+        self._news = threading.Condition()
+        self._count = 0
+        self._stops: dict = {}               # system id (None: all) -> number of the stop
+        self._work = (0, None)               # number and system of the present work
+        threading.Thread(target=self._read, name="hydrogen-host-reader",
+                         daemon=True).start()
+
+    def _read(self):
+        while True:
+            try:
+                msg = recv_msg(self._sock)
+            except (ProtocolError, OSError):
+                msg = None
+            cmd = None if msg is None else msg.get("cmd")
+            with self._news:
+                self._count += 1
+                if msg is None or cmd == "shutdown":
+                    self._stops[None] = self._count
+                elif cmd in ("stop", "close"):
+                    sid = (msg.get("args") or {}).get("system_id")
+                    self._stops[sid] = self._count
+                self._messages.append((self._count, msg))
+                self._news.notify_all()
+            if cmd == "stop":
+                self._bus.emit({"type": "reply", "id": msg.get("id"), "status": "ok",
+                                "result": {"stopping": sid}})
+            if msg is None:
+                # nobody is left to wait for what does not react to a stop
+                # (under mpirun the launcher then ends the other ranks)
+                time.sleep(ORPHAN_S)
+                os._exit(1)
+
+    def get(self, timeout=None):
+        """The next ``(number, message)``, the message None when the client is
+        gone; None if there is none within ``timeout``."""
+        with self._news:
+            if not self._news.wait_for(lambda: self._messages, timeout):
+                return None
+            return self._messages.popleft()
+
+    def put_back(self, entry):
+        with self._news:
+            self._messages.appendleft(entry)
+
+    def start(self, number, sid):
+        """The main thread begins with this message."""
+        self._work = (number, sid)
+
+    def stop_asked(self) -> bool:
+        number, sid = self._work
+        return max(self._stops.get(None, 0), self._stops.get(sid, 0)) > number
+
+    def sleep(self, seconds):
+        """Sleep, but not past a stop."""
+        with self._news:
+            self._news.wait_for(self.stop_asked, seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -420,11 +505,8 @@ class _SystemRuntime:
                 if i in seen:
                     continue
                 seen.add(i)
-                out.append((full[i], i))
+                out.append((full[i] if i >= 0 else req, i))
         return out
-
-    def latest_row(self):
-        return self.model.latest_state()
 
 
 def _match_index(full_names, req):
@@ -434,7 +516,8 @@ def _match_index(full_names, req):
     a different name list than the recorded variables) uses the same rule as
     :meth:`Model.resolve_vars`.
     """
-    return match_name_index(full_names, req)
+    i = match_name_index(full_names, req)
+    return i if i is not None and i >= 0 else None     # (not a run column)
 
 
 def _apply_params(model, assignments):
@@ -701,9 +784,9 @@ def _gather_modules(model):
 
 
 class _Engine:
-    def __init__(self, bus: _EventBus, sock: socket.socket, rank: int):
+    def __init__(self, bus: _EventBus, inbox: _Inbox, rank: int):
         self._bus = bus
-        self._sock = sock
+        self._inbox = inbox
         self._rank = rank
         self._systems: dict[str, _SystemRuntime] = {}
         self._fem_started = False
@@ -734,16 +817,23 @@ class _Engine:
 
     # --- top-level command handling --------------------------------------
 
-    def handle(self, msg: dict):
+    def handle(self, number: int, msg: dict):
         """Process one client request (called on the model-owning thread)."""
         req_id = msg.get("id")
         cmd = msg.get("cmd")
         args = msg.get("args", {}) or {}
+        if cmd == "stop":
+            return                           # answered and noted by the reader
+        self._inbox.start(number, args.get("system_id"))
         try:
+            if cmd in ("instantiate", "initialise", "step") and self._inbox.stop_asked():
+                raise interrupt.Interrupted("stopped")     # before it began
             handler = getattr(self, f"_cmd_{cmd}", None)
             if handler is None:
                 raise ValueError(f"unknown command {cmd!r}")
             handler(req_id, args)
+        except interrupt.Interrupted as exc:
+            self._reply_error(req_id, exc, kind="Interrupted")
         except KeyError as exc:
             self._reply_error(req_id, exc, kind="UnknownSystem")
         except Exception as exc:  # noqa: BLE001 - surface everything to the UI
@@ -819,9 +909,15 @@ class _Engine:
         kw = {k: args[k] for k in
               ("relaxation", "tol", "max_iter", "line_search") if k in args}
         self._broadcast({"op": "initialise", "sid": rt.id, "n": n, "kw": kw})
-        with _capture_logs(self._bus, rt.id, self._rank):
-            rt.model.initialise(n=n, **kw)
+        try:
+            with _capture_logs(self._bus, rt.id, self._rank), \
+                    interrupt.allowed(self._inbox.stop_asked):
+                rt.model.initialise(n=n, **kw)
             _record_start(rt.model, rt.recorders)
+        except interrupt.Interrupted:
+            # the model stays built, but there is no state to go on from
+            rt.phase, rt.run_stop_time, rt.continuable = "instantiated", None, False
+            raise
         rt.phase = "initialised"
         rt.step = 0
         self._reply(req_id, rt.status())
@@ -830,8 +926,8 @@ class _Engine:
         rt = self._require(args["system_id"])
         dt = args["dt"]
         self._broadcast({"op": "step", "sid": rt.id, "dt": dt})
-        rt.model.solve_dae_step(dt)
-        rt.model.next_step()
+        with interrupt.allowed(self._inbox.stop_asked):
+            _one_step(rt.model, dt)
         rt.step += 1
         self._flush_streams(rt)
         self._reply(req_id, rt.status())
@@ -881,12 +977,7 @@ class _Engine:
 
     def _cmd_get_state(self, req_id, args):
         rt = self._require(args["system_id"])
-        row = rt.latest_row()
-        if row is None:
-            self._reply(req_id, {})
-            return
-        cols = rt.resolve(args.get("vars"))
-        self._reply(req_id, {name: float(row[i]) for name, i in cols})
+        self._reply(req_id, rt.model.get_state(args.get("vars")))
 
     def _cmd_get_record(self, req_id, args):
         rt = self._require(args["system_id"])
@@ -1216,6 +1307,8 @@ class _Engine:
         # MPI followers run the same generator, one step per `go` control
         self._broadcast({"op": "run_start", "sid": rt.id, "kw": run_kw})
         steps_gen = model.iter_run(**run_kw)
+        model._run_total = (model._run_step + steps - int(continue_from or 0)
+                            if steps else None)
         try:
             return self._run_steps(rt, model, steps_gen, steps, every, delay,
                                    stream=stream, continue_from=continue_from)
@@ -1224,10 +1317,6 @@ class _Engine:
 
     def _run_steps(self, rt, model, steps_gen, steps, every, delay, *, stream,
                    continue_from):
-
-        sel = selectors.DefaultSelector()
-        if self._sock is not None:
-            sel.register(self._sock, selectors.EVENT_READ)
 
         def _done(k):
             st = rt.run_stop_time
@@ -1243,15 +1332,15 @@ class _Engine:
             k = int(continue_from or 0)
             rt.paused_s = 0.0
             interval = rt.run_status_interval
-            last_status = time.monotonic()
-            last_flush = float("-inf")           # the first step goes out at once
+            # the first step is told at once
+            last_status = last_flush = float("-inf")
             while not _done(k):
-                self._drain_during_run(sel, rt)
+                self._drain_during_run(rt)
                 # Honour a pause request at this step boundary: park here (still
                 # servicing resume/stop/status) until the UI resumes or stops.
                 if rt.pause_requested and not rt.stop_requested:
                     self._flush_streams(rt)
-                    self._wait_while_paused(sel, rt)
+                    self._wait_while_paused(rt)
                 go = self._broadcast_control(not rt.stop_requested)
                 if not go:
                     break
@@ -1259,8 +1348,12 @@ class _Engine:
                 # One accepted step from the shared kernel (dt selection +
                 # solve + commit live inside the generator).
                 try:
-                    next(steps_gen)
+                    with interrupt.allowed(self._inbox.stop_asked):
+                        next(steps_gen)
                 except StopIteration:
+                    break
+                except interrupt.Interrupted:
+                    rt.stop_requested = True     # (the step was taken back)
                     break
                 except Exception as exc:  # noqa: BLE001
                     rt.phase = "error"
@@ -1299,10 +1392,9 @@ class _Engine:
                 if delay:
                     remaining = delay - (time.monotonic() - step_start)
                     if remaining > 0:
-                        time.sleep(remaining)
+                        self._inbox.sleep(remaining)
             self._flush_streams(rt)              # rows since the last send
 
-        sel.close()
         model.clear_run_control()
         rt.phase = "stopped" if rt.stop_requested else "finished"
         rt._sync_continuable()
@@ -1310,25 +1402,22 @@ class _Engine:
             return rt.status()
         return None
 
-    def _drain_during_run(self, sel, rt):
-        """Read any commands that arrived mid-run; only stop/status are acted on."""
-        if self._sock is None:
-            return
-        while sel.select(timeout=0):
-            try:
-                msg = recv_msg(self._sock)
-            except (ProtocolError, OSError):
-                msg = None
-            if msg is None:
-                rt.stop_requested = True
-                self._shutdown = True
-                return
-            cmd = msg.get("cmd")
-            req_id = msg.get("id")
-            if cmd == "stop":
+    def _drain_during_run(self, rt, timeout=0.0):
+        """Act on the commands that arrived during a run, waiting up to
+        ``timeout`` seconds for the first."""
+        while (entry := self._inbox.get(timeout)) is not None:
+            timeout = 0.0
+            if self._inbox.stop_asked():
                 rt.stop_requested = True
                 rt.pause_requested = False  # stop wins over a pending pause
-                self._reply(req_id, {"stopping": rt.id})
+            msg = entry[1]
+            cmd = None if msg is None else msg.get("cmd")
+            if cmd in (None, "shutdown", "close") and rt.stop_requested:
+                self._inbox.put_back(entry)  # for after the run
+                return
+            req_id = msg.get("id")
+            if cmd == "stop":
+                pass
             elif cmd == "pause":
                 rt.pause_requested = True
                 self._reply(req_id, {"pausing": rt.id})
@@ -1399,7 +1488,7 @@ class _Engine:
                     kind="Busy",
                 )
 
-    def _wait_while_paused(self, sel, rt):
+    def _wait_while_paused(self, rt):
         """Park a running system at a step boundary until resumed or stopped.
 
         Blocks the run loop without advancing the model, so model state is held
@@ -1411,17 +1500,12 @@ class _Engine:
         rt.phase = "paused"
         t_pause = time.monotonic()
         self._bus.emit({"type": "status", **rt.status()})
-        # No socket means there is no way to receive a resume (e.g. an MPI
-        # follower, which never reaches this path) -- don't deadlock.
-        if self._sock is None:
-            rt.pause_requested = False
-        while rt.pause_requested and not rt.stop_requested and not self._shutdown:
-            # Block cheaply until a command arrives instead of busy-spinning;
-            # the timeout bounds how quickly we notice a shutdown.
-            if sel.select(timeout=0.2):
-                self._drain_during_run(sel, rt)
-        rt.paused_s += time.monotonic() - t_pause
-        if not rt.stop_requested and not self._shutdown:
+        while rt.pause_requested and not rt.stop_requested:
+            self._drain_during_run(rt, timeout=0.2)
+        paused = time.monotonic() - t_pause
+        rt.paused_s += paused
+        rt.model.skip_run_time(paused)
+        if not rt.stop_requested:
             rt.phase = "running"
             self._bus.emit({"type": "status", **rt.status()})
 
@@ -1524,6 +1608,17 @@ def _attach_recorders(model) -> dict:
     return attach_recorders(model)
 
 
+def _one_step(model, dt):
+    """One step of ``dt``; taken back when it is interrupted."""
+    model._keep_step()
+    try:
+        model.solve_dae_step(dt)
+    except interrupt.Interrupted:
+        model._undo_step()
+        raise
+    model.next_step()
+
+
 def _record_start(model, recorders):
     """The initial state is the first snapshot of a run.  Collective."""
     for rec in recorders.values():
@@ -1599,12 +1694,18 @@ def _follower_op(op, systems):
         pass                                 # a model rank 0 solves alone
     elif kind == "initialise":
         fs = systems[op["sid"]]
-        fs.model.initialise(n=op["n"], **op["kw"])
-        _record_start(fs.model, fs.recorders)
+        try:
+            with interrupt.allowed():
+                fs.model.initialise(n=op["n"], **op["kw"])
+            _record_start(fs.model, fs.recorders)
+        except interrupt.Interrupted:
+            pass                             # every rank left; on to the next op
     elif kind == "step":
-        m = systems[op["sid"]].model
-        m.solve_dae_step(op["dt"])
-        m.next_step()
+        try:
+            with interrupt.allowed():
+                _one_step(systems[op["sid"]].model, op["dt"])
+        except interrupt.Interrupted:
+            pass
     elif kind == "run_ctrl":
         m = systems[op["sid"]].model
         if op.get("ctrl"):
@@ -1635,8 +1736,9 @@ def _follower_run(systems, start):
                     return True
                 if alive:
                     try:
-                        next(gen)
-                    except StopIteration:
+                        with interrupt.allowed():
+                            next(gen)
+                    except (StopIteration, interrupt.Interrupted):
                         alive = False
                     except Exception:            # noqa: BLE001 - the lead reports it
                         alive = False
@@ -1678,24 +1780,25 @@ def _serve_lead(host: str, port: int, port_file=None):
         with open(port_file + ".part", "w") as f:
             f.write(str(listener.getsockname()[1]))
         os.replace(port_file + ".part", port_file)
-    conn, _peer = listener.accept()
+    listener.settimeout(ACCEPT_S)
+    try:
+        conn, _peer = listener.accept()
+    except TimeoutError:
+        os._exit(1)                          # whoever started this is gone
+    conn.settimeout(None)
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     listener.close()
 
     bus = _EventBus(conn)
-    engine = _Engine(bus, conn, _RANK)
+    inbox = _Inbox(conn, bus)
+    engine = _Engine(bus, inbox, _RANK)
     logging.getLogger("hydrogen").info("host ready (rank %d/%d)", _RANK, _SIZE)
     try:
-        while True:
-            try:
-                msg = recv_msg(conn)
-            except (ProtocolError, OSError):
-                break
+        while not engine.should_shutdown:
+            number, msg = inbox.get()
             if msg is None:
                 break
-            engine.handle(msg)
-            if engine.should_shutdown:
-                break
+            engine.handle(number, msg)
     finally:
         # Tell followers to exit if the client vanished without a clean shutdown.
         if _COMM is not None and _SIZE > 1 and not engine.should_shutdown:

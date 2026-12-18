@@ -225,7 +225,10 @@ class SandBatteryField(FEMModel):
     def declare_components(self):
         b = self.battery
         self.use_parameter("h_ext", b["h_ext"])
-        self.use_parameter("T_ambient", b["T_ambient"])
+        if b.ambient_signal:
+            self.add_input("T_ambient", b.T_ambient, "K", require_connection=False)
+        else:
+            self.use_parameter("T_ambient", b["T_ambient"])
         # wired by the battery itself (variable to variable, not port to port)
         self.add_input("P_heat", 0.0, "W", require_connection=False)
         for k, ((x, y), _) in enumerate(b._pipes):

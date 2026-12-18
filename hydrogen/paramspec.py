@@ -74,7 +74,8 @@ class ParamSpec:
         Conditional-applicability hints for a UI.  Either a ``{sibling_param:
         value_or_list}`` predicate (the field applies only when the sibling
         equals one of the values) or a named predicate string the component
-        documents (e.g. ``"any_layer_permeable"``).  ``relevant_when`` gates
+        documents (e.g. ``"any_layer_permeable"``), or a list of such
+        predicates, of which any one is enough.  ``relevant_when`` gates
         show/hide; ``required_when`` marks "must be filled under this condition".
         These are advisory: the constructor remains the hard validator.
     default : optional
@@ -95,7 +96,7 @@ class ParamSpec:
     unit: str | None = None
     choices: tuple | None = None
     structural: bool = False
-    relevant_when: "dict | str | None" = None
+    relevant_when: "dict | list | str | None" = None
     required_when: "dict | str | None" = None
     default: object = UNSET
     ui_label: bool = False

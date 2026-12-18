@@ -51,12 +51,11 @@ __all__ = [
 #: A JSON list of ``{full, label, name, unit, description, kind}`` dicts.
 VARIABLE_MIME = "application/x-hydrogen-variable"
 
-#: Reserved ``full`` names for a table's *run-status* rows (simulation time,
-#: solver step index, run progress...).  These are not recorded variables, so they
-#: are excluded from :meth:`VariableTable.variable_names` (the live pump never
-#: registers them as stream series) and are resolved by the live source's
-#: ``latest`` to the current run status.  Tables only -- a chart already has
-#: time on its X axis.
+#: Reserved ``full`` names for the *run status* (simulation time, solver step
+#: index, run progress...).  The host records them with every step
+#: (`hydrogen.model.RUN_COLUMNS`), so a chart plots them like any variable.  A
+#: table shows the live status instead, which also moves between steps
+#: (``latest`` of the live source).
 TIME_KEY = "__sim_time__"
 STEP_KEY = "__sim_step__"
 PROGRESS_KEY = "__sim_progress__"
@@ -79,7 +78,7 @@ DEFAULT_ROWS = [
      "simulated time per wall-clock time, over the whole run"),
 ]
 
-#: All reserved run-status keys (never watched as stream series / dragged out).
+#: All reserved run-status keys.
 SPECIAL_KEYS = frozenset(row[0] for row in DEFAULT_ROWS)
 
 #: Pen dash styles offered in the trace editor (label -> Qt.PenStyle name).
@@ -306,8 +305,10 @@ class VariableTable(QtWidgets.QWidget):
             self.changed.emit()
 
     def variable_names(self) -> list[str]:
-        # Run-status rows are resolved by the live source, not watched as series.
-        return [r["full"] for r in self._rows if r["full"] not in SPECIAL_KEYS]
+        # Run-status rows come from the live status, not from the record -- but
+        # for the step size, which only the record knows.
+        return [r["full"] for r in self._rows
+                if r["full"] not in SPECIAL_KEYS or r["full"] == STEPSIZE_KEY]
 
     def derived_specs(self) -> dict[str, dict]:
         """``{derived_full: agg}`` for client-side computed rows."""
@@ -410,9 +411,6 @@ class VariableTable(QtWidgets.QWidget):
         if not idx.isValid():
             return None
         row = idx.row()
-        # Run-status rows live in tables only -- never drag them out to a chart.
-        if 0 <= row < len(self._rows) and self._rows[row]["full"] in SPECIAL_KEYS:
-            return None
         self._table.selectRow(row)
         payload = self._row_payload(row)
         if not payload:
@@ -908,7 +906,12 @@ class TimeseriesChart(QtWidgets.QWidget):
             if n == 0:
                 series.replace([])
                 continue
-            xs, ys = xs[:n], ys[:n]
+            known = np.isfinite(ys[:n])      # (e.g. no step size at the start)
+            xs, ys = xs[:n][known], ys[:n][known]
+            n = xs.size
+            if n == 0:
+                series.replace([])
+                continue
             xd, yd = self._decimate(xs, ys, n)
             drawn.append((series, xd, yd))
             if t.get("visible", True):
@@ -1062,6 +1065,14 @@ class TimeseriesChart(QtWidgets.QWidget):
             return
         settings_act = menu.addAction("Chart settings…")
         settings_act.triggered.connect(self._edit_settings)
+        present = {t["full"] for t in self._traces}
+        status = menu.addMenu("Add run status")
+        for key, text, name, unit, description in DEFAULT_ROWS:
+            act = status.addAction(text)
+            act.setEnabled(key not in present)
+            act.triggered.connect(lambda _=False, p={
+                "full": key, "label": f"{name} [{unit}]" if unit else name}:
+                self.consume_payload([p]))
         if self._traces:
             traces_menu = menu.addMenu("Traces")
             for t in list(self._traces):

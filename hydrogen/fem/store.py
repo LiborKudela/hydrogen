@@ -32,6 +32,8 @@ from mpi4py import MPI
 import dolfinx
 from dolfinx import fem
 
+from ..model import RUN_COLUMNS
+
 __all__ = ["FieldStore", "read_snapshot", "save_checkpoint", "load_checkpoint"]
 
 CHECKPOINT_FORMAT = "hydrogen-fem-checkpoint"
@@ -268,6 +270,7 @@ def save_checkpoint(root, path, *, include_record: bool = True) -> Path:
             state["rec_state"] = np.asarray(rec["state"])
             state["rec_wall"] = np.asarray(rec["step_wall_time"])
             state["rec_err"] = np.asarray(rec["step_error"])
+            state["rec_run"] = np.asarray(rec["run"])
         np.savez_compressed(path / "hydrogen.npz", **state)
         manifest["n_values"] = int(np.asarray(root.values).size)
         manifest["vars_names"] = list(root.record["vars_names"])
@@ -298,6 +301,11 @@ def load_checkpoint(root, path, *, restore_record: bool = True) -> float:
         root.record["state"] = list(state["rec_state"])
         root.record["step_wall_time"] = list(state["rec_wall"])
         root.record["step_error"] = list(state["rec_err"])
+        # (a checkpoint from before these were recorded has none)
+        run = (state["rec_run"] if "rec_run" in state
+               else np.full((len(state["rec_time"]), len(RUN_COLUMNS)), np.nan))
+        root.record["run"] = [tuple(r) for r in run.tolist()]
+        root._run_step = int(np.nan_to_num(run[-1][1])) if len(run) else 0
     for bi, blk in enumerate(blocks):
         name = _block_path(root, blk)
         entry = manifest["blocks"].get(name)

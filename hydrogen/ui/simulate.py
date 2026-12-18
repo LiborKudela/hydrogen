@@ -613,7 +613,8 @@ class SimulateDialog(QtWidgets.QDialog):
         if busy:
             self._build_btn.setText(f"■ Cancel {self._op_label}")
             self._build_btn.setToolTip(
-                f"Cancel the {self._op_label} in progress (tears down the host).")
+                f"Cancel the {self._op_label} in progress. A build ends the host "
+                "process; an initialise keeps the model.")
         else:
             self._build_btn.setText(self._build_label)
             self._build_btn.setEnabled(True)
@@ -632,6 +633,7 @@ class SimulateDialog(QtWidgets.QDialog):
         self._op_label = op_label
         self._cancelling = False
         self._busy(True)
+        self._session.begin()              # Cancel works from here on
         worker = _SessionWorker(task)
         worker.logged.connect(self._log)                       # queued: GUI thread
         worker.done.connect(lambda result: self._worker_finished(on_done, result))
@@ -653,15 +655,18 @@ class SimulateDialog(QtWidgets.QDialog):
             self._on_build()
 
     def _cancel(self):
-        """Abort the in-flight operation by tearing down the host; the worker
-        then unblocks and finalises via :meth:`_worker_failed`."""
-        if not self._is_busy() or self._cancelling:
+        """Stop the in-flight operation (a second time: end the host process);
+        the worker then unblocks and finalises via :meth:`_worker_failed`."""
+        if not self._is_busy():
             return
+        if self._session.stop() == "ended":
+            self._build_btn.setEnabled(False)
+            self._log(f"\ncancelling {self._op_label} — ending the host process …",
+                      "status")
+        elif not self._cancelling:
+            self._log(f"\ncancelling {self._op_label} … (press again to end the "
+                      "host process at once)", "status")
         self._cancelling = True
-        self._build_btn.setEnabled(False)   # avoid a double-cancel while tearing down
-        self._log(f"\ncancelling {self._op_label} — tearing down the host …",
-                  "status")
-        self._session.abort()
 
     def _after_run_started(self, message: str):
         hook = self._on_run_started
@@ -687,6 +692,7 @@ class SimulateDialog(QtWidgets.QDialog):
         self._finalize_worker()
 
     def _finalize_worker(self):
+        self._session.end()
         self._log_pump.stop()
         self._pump_logs()                  # flush any stragglers since the last tick
         self._worker = None

@@ -62,6 +62,9 @@ class SandBattery(Model):
     the surroundings ``Q_loss``, and heat stored ``E_stored`` (above 20 degC,
     sand + insulation + rods).  Every entry of ``probes`` adds ``T_<name>``.
 
+    With ``ambient_signal`` the temperature of the surroundings comes from the port ``T_ambient``,
+    e.g. of the outdoor air or of the room the battery stands in.
+
     Pipes sit evenly on one ring and rods on another, both given as a fraction
     of the sand radius, so they follow a change of diameter.  Buoyancy of the
     gas is neglected.
@@ -132,8 +135,12 @@ class SandBattery(Model):
             "Points in the solid whose temperatures are recorded as T_<name>.")] = None,
         T_init: Annotated[float, ParamSpec("Initial temperature of the solid.",
                          unit="K")] = 293.15,
+        p_init: Annotated[float, ParamSpec("Initial pressure of the gas in the pipes: that of what "
+                         "the battery is connected to.", unit="Pa")] = 101325.0,
         T_ambient: Annotated[float, ParamSpec("Temperature of the surroundings.",
                             unit="K")] = 293.15,
+        ambient_signal: Annotated[bool, ParamSpec("Take the temperature of the surroundings from "
+                                 "the signal port T_ambient.", structural=True)] = False,
         h_ext: Annotated[float, ParamSpec("Heat transfer coefficient on the outer "
                         "surface.", unit="W/(m^2*K)")] = 8.0,
         sand_rho: Annotated[float, ParamSpec("Sand: bulk density.", unit="kg/m^3")] = 1600.0,
@@ -195,7 +202,7 @@ class SandBattery(Model):
         self._probe_names = tuple(p.name for p in self.probes)
         self._check()
         self._set_slice()
-        self._h_init = float(medium.eval_h_pT(101325.0, 293.15))
+        self._h_init = float(medium.eval_h_pT(self.p_init, 293.15))
         super().__init__()
 
     # ------------------------------------------------------------------ #
@@ -374,7 +381,12 @@ class SandBattery(Model):
         # on the battery itself (the field reads them there), so a change
         # reaches a running model as "battery.h_ext"
         spec = merged_param_specs(type(self))
-        for name in ("T_ambient", "h_ext"):
+        if self.ambient_signal:
+            self._add_variable("T_ambient", self.T_ambient, "K",
+                               "Temperature of the surroundings.")
+            self.add_port("T_ambient", RealSignal.as_input(self, self["T_ambient"],
+                                                           name="T_ambient"))
+        for name in ("h_ext",) if self.ambient_signal else ("T_ambient", "h_ext"):
             self.add_component(name, Parameter(getattr(self, name),
                                                **spec[name].param_kwargs()))
         self._add_variable("P_heat", 0.0, "W", "Electric power of all heater rods.")
@@ -390,23 +402,24 @@ class SandBattery(Model):
         # rods, so each has its own temperatures.  `count` is the number of real
         # pipes that are the mirror images of this one, itself included.
         n = len(self._pipes)
-        self.add_component("split", Splitter(self.medium, K=n))
+        self.add_component("split", Splitter(self.medium, K=n, p_init=self.p_init))
         for k in range(n):
             # 'compressible': gas standing in a closed pipe stores heat and
             # expands; the quasi-steady levels cannot represent zero flow
             self.add_component(f"pipe_{k}", SegmentedChannel(
                 self.medium, D=self.d_pipe, L=self.h_sand, epsilon=self.epsilon, z_in=0.0,
                 z_out=0.0, N=self.n_segments, heat_port=True, dynamic="compressible",
-                count=self._pipes[k][1]))
+                p_init=self.p_init, count=self._pipes[k][1]))
             # Wall heat flows are tens of watts when gas flows.  With the
             # default scale (1 W) Newton has to settle the few milliwatts of
             # standing gas to a microwatt, below the noise of the gas tables.
             for i in range(self.n_segments):
                 self[f"pipe_{k}"][f"q_inflow_{i}"].scale = self._Q_SCALE
-        self.add_component("merge", MixingJunction(self.medium, N=n + 1, dynamic=False))
+        self.add_component("merge", MixingJunction(self.medium, N=n + 1, dynamic=False,
+                                                    p_init=self.p_init))
         for side in ("inlet", "outlet"):
             s = side[:-3]        # "in" / "out"
-            self.add_component(f"p_{s}", Variable(101325.0, "Pa"))
+            self.add_component(f"p_{s}", Variable(self.p_init, "Pa"))
             self.add_component(f"h_{s}", Variable(self._h_init, "J/kg"))
             self.add_component(f"m_dot_{s}", Variable(0.0, "kg/s"))
             self.add_port(side, FluidPort_phm(
@@ -455,6 +468,8 @@ class SandBattery(Model):
                                    solid.bundle_ports(f"bore_{k}")):
                 self.connect(wall, patch)
         self.add_connection(self["P_heat"], solid["P_heat"])
+        if self.ambient_signal:
+            self.add_connection(self["T_ambient"], solid["T_ambient"])
         for name in ("T_sand", "T_heater", "Q_loss", "E_stored",
                      *(f"T_{p.name}" for p in self.probes)):
             self.add_connection(self[name], solid[name])

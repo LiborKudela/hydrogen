@@ -63,14 +63,15 @@ def net(tmp_path, monkeypatch):
                     b'{"header": "x", "messages": ["starts at 2001"]}'))
             d = {"properties": {"parameter": {
                 k: {f"{t:%Y%m%d%H}": 20.0 for t in hours} for k in q["parameters"].split(",")}}}
-            sun = d["properties"]["parameter"]["ALLSKY_SFC_SW_DWN"]
+            sun = d["properties"]["parameter"].get("ALLSKY_SFC_SW_DWN", {})
             for i, t in enumerate(sun):      # comes later than the rest; rises before
                 sun[t] = 10.0 * i if i < len(sun) - 48 else -999.0
         else:
             hours = list(_hours(q["start_date"], q["end_date"]))
             d = {"hourly": {"time": [t.timestamp() for t in hours],
                             **{n: [10.0] * len(hours) for n in q["hourly"].split(",")}}}
-            d["hourly"]["temperature_2m"][5] = None
+            if "temperature_2m" in d["hourly"]:
+                d["hourly"]["temperature_2m"][5] = None
             if "wind_direction_10m" in d["hourly"]:
                 d["hourly"]["wind_direction_10m"][:3] = [350.0, 10.0, 30.0]
         return io.BytesIO(json.dumps(d).encode())
@@ -140,7 +141,8 @@ def test_weather_from_the_other_service(net):
 def test_further_signals_get_ports_in_si_units(net):
     w = WeatherOpenMeteo(**PLACE, start="2020-01-01 00:30",
                          more="wind_direction_10m, vapour_pressure_deficit")
-    assert set(w.ports) == {*_SIGNALS, "wind_direction_10m", "vapour_pressure_deficit"}
+    assert set(w.ports) == {*_SIGNALS, "weather", "wind_direction_10m",
+                            "vapour_pressure_deficit"}
     assert w["vapour_pressure_deficit"].value == 1e4
     assert w["wind_direction_10m"].value == pytest.approx(0.0, abs=1e-9)  # 350 to 10 by north
     assert w.value("wind_direction_10m", 3600.0) == pytest.approx(20.0)
@@ -213,7 +215,7 @@ def test_without_network_the_reason_is_given_and_nothing_is_kept(net, monkeypatc
 def test_looking_at_a_component_downloads_nothing(net):
     with describe_only():
         assert "P" in PhotovoltaicsPVGIS(**PLACE).ports
-        assert set(WeatherOpenMeteo(**PLACE).ports) == set(_SIGNALS)
+        assert set(WeatherOpenMeteo(**PLACE).ports) == {*_SIGNALS, "weather"}
     assert not net
 
 

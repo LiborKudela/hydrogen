@@ -15,7 +15,7 @@ the composite, ``global`` across the whole design (collected by
 Resolution (`resolve_nets`, run by the composite once its children exist):
 
 * 2 ports: connected directly;
-* signal ports (``signal_real``): exactly one driver (an output, which may fan
+* signal ports (``signal_real``, ``weather``): exactly one driver (an output, which may fan
   out), any number of readers;
 * Kirchhoff connectors (``thermal_TQ``, ``permeation_pN``: one across value,
   one flow): 3+ ports meet at a visible `NetNode` component (common across
@@ -37,7 +37,7 @@ from .errors import SystemSpecError
 __all__ = ["NetNode", "resolve_nets", "validate_nets", "KIRCHHOFF_KINDS"]
 
 KIRCHHOFF_KINDS = ("thermal_TQ", "permeation_pN")
-SIGNAL_KINDS = ("signal_real",)
+SIGNAL_KINDS = ("signal_real", "weather")
 FLUID_KINDS = ("fluid_phm",)
 
 

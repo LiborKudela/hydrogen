@@ -47,21 +47,22 @@ class PropertiesDialog(QtWidgets.QDialog):
         body_layout = QtWidgets.QVBoxLayout(body)
 
         self._medium = None
-        if self._spec["needs_medium"]:
+        optional = self._spec.get("medium_optional")
+        if self._spec["needs_medium"] or optional:
             mrow = QtWidgets.QWidget()
             mform = QtWidgets.QFormLayout(mrow)
             self._medium = QtWidgets.QComboBox()
             self._medium.setEditable(True)            # allow typing a brand-new key
             keys = list(media_keys or [])
-            self._medium.addItems(keys)
-            current = node.medium or (keys[0] if keys else "Hydrogen")
+            self._medium.addItems([""] * bool(optional) + keys)
+            current = node.medium or ("" if optional else keys[0] if keys else "Hydrogen")
             self._medium.setCurrentText(current)
             self._medium.setToolTip(
                 "Medium key (the shared fluid this component uses). Manage "
                 "fluids, backends and caches in the Media dialog; type a new "
                 "key here to create one with default settings.")
             self._medium.currentTextChanged.connect(self._refresh_preview)
-            mform.addRow("medium *", self._medium)
+            mform.addRow("medium" if optional else "medium *", self._medium)
             body_layout.addWidget(mrow)
 
         self._params = FieldsForm(self._spec["parameters"])
@@ -105,7 +106,9 @@ class PropertiesDialog(QtWidgets.QDialog):
         template = dict(self._spec["template"])
         template["params"] = self._params.value()
         if self._medium is not None:
-            template["medium"] = self._medium.currentText().strip() or None
+            name = self._medium.currentText().strip() or None
+            if name or self._spec["needs_medium"]:
+                template["medium"] = name
         return template
 
     def _on_toggle(self, checked: bool):
