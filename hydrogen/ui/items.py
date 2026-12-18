@@ -157,8 +157,15 @@ class PortItem(QtWidgets.QGraphicsEllipseItem):
         else:
             hint = "Ctrl+drag to reposition"
         what = (self.node.entry.get("port_hints") or {}).get(self.pname)
-        self.setToolTip(f"{self.pname}  ·  {self.kind}  ({hint})"
+        way = {"in": "  ·  input (×)", "out": "  ·  output (•)"}.get(self.direction, "")
+        self.setToolTip(f"{self.pname}  ·  {self.kind}{way}  ({hint})"
                         + (f"\n{what}" if what else ""))
+
+    @property
+    def direction(self) -> str | None:
+        """"in" (drawn with a cross: comes into the block, like an arrow seen from
+        behind), "out" (a dot: an arrow's tip coming at you) or None."""
+        return getattr(self.node, "port_directions", {}).get(self.pname)
 
     def _reposition_label(self, taken=()) -> QtCore.QRectF:
         """Put the name inside the block, upright, beside the dot, whichever way
@@ -242,8 +249,23 @@ class PortItem(QtWidgets.QGraphicsEllipseItem):
                          else QtGui.QColor(c.port_border))
         pen.setWidth(2 if self._hovered else 1)
         painter.setPen(pen)
-        painter.setBrush(kind_color(self.kind))
+        fill = kind_color(self.kind)
+        painter.setBrush(fill)
         painter.drawEllipse(QtCore.QPointF(0, 0), r, r)
+        way = self.direction
+        if way is not None:                  # dark or light, whichever shows on the fill
+            ink = QtGui.QColor("#111111" if fill.lightnessF() > 0.55 else "#f4f4f4")
+            if way == "out":
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(ink)
+                painter.drawEllipse(QtCore.QPointF(0, 0), 0.32 * r, 0.32 * r)
+            else:
+                mark = QtGui.QPen(ink, 1.6)
+                mark.setCapStyle(QtCore.Qt.RoundCap)
+                painter.setPen(mark)
+                d = 0.45 * r
+                painter.drawLine(QtCore.QPointF(-d, -d), QtCore.QPointF(d, d))
+                painter.drawLine(QtCore.QPointF(-d, d), QtCore.QPointF(d, -d))
 
     def hoverEnterEvent(self, event):
         self._hovered = True
@@ -397,6 +419,8 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         self._label_drag_start_scene: QtCore.QPointF | None = None
         self._label_drag_start_offset: QtCore.QPointF | None = None
         self.port_items: list[PortItem] = []
+        #: port name -> "in", "out" or None (see `introspect.port_direction`)
+        self.port_directions: dict[str, str | None] = {}
         # Quasi-static vs dynamic categorisation (recomputed whenever the params
         # change): a component carrying any DifferentialVariable is *dynamic*.
         self._is_dynamic: bool = False
@@ -504,8 +528,10 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             # One build gives both the ports and the dynamic/quasi-static
             # categorisation, so node creation / load / param edits don't pay
             # for two introspection builds.
-            _ok, specs, is_dyn, diffs = introspect(self.type_name, self.medium, self.params)
+            _ok, specs, is_dyn, diffs, directions = introspect(
+                self.type_name, self.medium, self.params)
             self._set_dynamics(is_dyn, diffs)
+            self.port_directions = directions
         left = [s for s in specs if not self._on_right(s[0])]
         right = [s for s in specs if self._on_right(s[0])]
 
@@ -684,7 +710,8 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
         a component dynamic (e.g. a wall's `dynamic` toggle) without changing
         its ports."""
         self.refresh_param_labels()
-        ok, new, is_dyn, diffs = introspect(self.type_name, self.medium, self.params)
+        ok, new, is_dyn, diffs, directions = introspect(self.type_name, self.medium,
+                                                        self.params)
         if not ok:
             # The new params yield a component the model refuses to build (e.g. a
             # Pipe stripped of every wall layer).  Keep the existing ports + wires
@@ -692,6 +719,10 @@ class NodeItem(QtWidgets.QGraphicsRectItem):
             # is simply not valid yet.
             return False
         self._set_dynamics(is_dyn, diffs)
+        self.port_directions = directions
+        for port in self.port_items:
+            port._update_tooltip()
+            port.update()
         if {(p.pname, p.kind) for p in self.port_items} == set(new):
             return False
         self.rebuild_ports(new, keep_wires=True)  # (the wires of the ports that stay stay)

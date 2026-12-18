@@ -14,7 +14,8 @@ from hydrogen.describe import describe_only
 from hydrogen.serialization import SCHEMA_VERSION
 from hydrogen.serialization.registry import is_external_block_type
 
-__all__ = ["fem_fields", "introspect", "introspect_ports", "introspect_dynamics"]
+__all__ = ["fem_fields", "introspect", "introspect_ports", "introspect_dynamics",
+           "port_direction"]
 
 
 def _build(type_name: str, medium: str | None, params: dict | None):
@@ -44,9 +45,19 @@ def _build(type_name: str, medium: str | None, params: dict | None):
         return None
 
 
+def port_direction(port) -> str | None:
+    """"out" for a port that may feed several others (a signal output, the
+    weather of a weather component), "in" for one that takes one wire of such
+    (a signal input), None for one that carries flows both ways (fluid, heat)."""
+    if port.flow_channels:
+        return None
+    return "out" if port.allow_fanout else "in"
+
+
 def introspect(type_name: str, medium: str | None, params: dict | None
-               ) -> tuple[bool, list[tuple[str, str]], bool, list[str]]:
-    """``(ok, ports, is_dynamic, differential_vars)`` for a component, built ONCE.
+               ) -> tuple[bool, list[tuple[str, str]], bool, list[str], dict]:
+    """``(ok, ports, is_dynamic, differential_vars, directions)`` for a
+    component, built ONCE.
 
     * ``ok``      -- ``True`` if the component could be constructed with the
       given params.  ``False`` means the configuration is invalid or incomplete
@@ -58,18 +69,20 @@ def introspect(type_name: str, medium: str | None, params: dict | None
     * ``is_dynamic`` -- ``True`` if the component carries any differential
       state (dynamic); ``False`` if purely algebraic (quasi-static).
     * ``differential_vars`` -- dotted names of those differential states.
+    * ``directions`` -- ``{port_name: "in" | "out" | None}``, see `port_direction`.
 
-    Returns ``(False, [], False, [])`` if the component can't be built.
+    Returns ``(False, [], False, [], {})`` if the component can't be built.
     """
     comp = _build(type_name, medium, params)
     if comp is None:
-        return False, [], False, []
+        return False, [], False, [], {}
     try:
         ports = [(n, p.kind) for n, p in comp.ports.items()]
+        directions = {n: port_direction(p) for n, p in comp.ports.items()}
         diffs = comp.differential_variables()
-        return True, ports, bool(diffs), diffs
+        return True, ports, bool(diffs), diffs, directions
     except Exception:
-        return False, [], False, []
+        return False, [], False, [], {}
 
 
 def fem_fields(comp_id: str, type_name: str, medium: str | None,
@@ -95,5 +108,5 @@ def introspect_dynamics(type_name: str, medium: str | None,
                         params: dict | None) -> tuple[bool, list[str]]:
     """``(is_dynamic, differential_vars)`` for a component (see
     :func:`introspect`)."""
-    _ok, _ports, is_dynamic, diffs = introspect(type_name, medium, params)
+    _ok, _ports, is_dynamic, diffs, _directions = introspect(type_name, medium, params)
     return is_dynamic, diffs
